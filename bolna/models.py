@@ -16,6 +16,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from .providers import *
 from .enums import (
+    DecisionProvider,
     TelephonyProvider,
     SynthesizerProvider,
     TranscriberProvider,
@@ -243,6 +244,10 @@ class CustomTTSConfig(OpenAIConfig):
     # Merged into every speech request to the customer's server. Checked on the field's own type, so the
     # agent PATCH, which validates field by field, enforces it too.
     extra_body: Optional[Annotated[Dict[str, Any], AfterValidator(_no_reserved_tts_keys)]] = None
+    # "pcm" asks the server for raw 16-bit mono PCM and plays it as it arrives; "mp3" waits for each whole clip.
+    response_format: Literal["mp3", "pcm"] = "mp3"
+    # Rate of the server's PCM, which the format itself does not carry.
+    pcm_sample_rate: int = Field(default=24000, gt=0)
 
 
 class DeepgramConfig(BaseModel):
@@ -348,6 +353,11 @@ class NavanaConfig(StandardVoiceConfig):
     pass
 
 
+class BolnaTTSConfig(StandardVoiceConfig):
+    # voice_id is the name the server knows the voice by; model picks the server.
+    pass
+
+
 # The config class each provider's provider_config is validated against. Adding a provider means
 # one entry here.
 SYNTHESIZER_CONFIG_MODELS = {
@@ -367,6 +377,7 @@ SYNTHESIZER_CONFIG_MODELS = {
     SynthesizerProvider.SONIOX.value: SonioxConfig,
     SynthesizerProvider.NAVANA.value: NavanaConfig,
     SynthesizerProvider.CUSTOM.value: CustomTTSConfig,
+    SynthesizerProvider.BOLNA.value: BolnaTTSConfig,
 }
 
 
@@ -809,6 +820,20 @@ class GraphAgentConfig(Llm):
         None  # GPT-5 reasoning effort: "minimal", "low", "medium", "high"
     )
     routing_max_tokens: Optional[int] = None  # Max tokens for routing response
+
+    @model_validator(mode="after")
+    def validate_decision_routing_without_llm_settings(self):
+        """A decision model routes every node; a routing effort, or a node's routing model, only configures an LLM router."""
+        if self.routing_provider in DecisionProvider.all_values():
+            if self.routing_reasoning_effort is not None:
+                raise ValueError(f"A graph routed on {self.routing_provider} does not take a routing_reasoning_effort.")
+            for node in self.nodes:
+                if node.routing_model or node.routing_reasoning_effort is not None:
+                    raise ValueError(
+                        f"Node '{node.id}' sets its own routing model or effort, which a graph routed on "
+                        f"{self.routing_provider} does not take."
+                    )
+        return self
 
     @model_validator(mode="after")
     def validate_routing_reasoning_effort_for_model(self):

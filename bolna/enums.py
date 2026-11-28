@@ -71,6 +71,8 @@ class SynthesizerProvider(str, Enum):
     NAVANA = "navana"
     # A customer's own TTS server, over the OpenAI speech API.
     CUSTOM = "custom"
+    # Our own TTS servers, over the same API, at the endpoint in the server's environment.
+    BOLNA = "bolna"
 
     @classmethod
     def all_values(cls):
@@ -134,6 +136,18 @@ class LLMProvider(str, Enum):
         return [provider.value for provider in cls]
 
 
+class DecisionProvider(str, Enum):
+    """Decision-model APIs: they answer a choice question with one of its choices instead of text."""
+
+    TYPESAFE = "typesafe"
+    OPENAI_DECISIONS = "openai-decisions"
+    GEMINI_DECISIONS = "gemini-decisions"
+
+    @classmethod
+    def all_values(cls):
+        return [provider.value for provider in cls]
+
+
 class ReasoningEffort(str, Enum):
     NONE = "none"
     MINIMAL = "minimal"
@@ -179,7 +193,6 @@ class ResponseStreamEvent(str, Enum):
 
     # WebSocket client commands
     CREATE = "response.create"
-    CANCEL = "response.cancel"
 
     @classmethod
     def terminal_events(cls):
