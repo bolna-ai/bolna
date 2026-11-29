@@ -22,6 +22,7 @@ from bolna.helpers.language_switcher import (
 )
 from bolna.helpers.logger_config import configure_logger
 from bolna.llms import LiteLLM
+from bolna.helpers.ssl_context import tcp_connector
 
 logger = configure_logger(__name__)
 
@@ -679,7 +680,9 @@ class JevLanguageSwitcher(LanguageSwitcher):
 
     def _http(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(headers={"Authorization": f"Bearer {self._api_key}"})
+            self._session = aiohttp.ClientSession(
+                connector=tcp_connector(), headers={"Authorization": f"Bearer {self._api_key}"}
+            )
         return self._session
 
     def prewarm(self):

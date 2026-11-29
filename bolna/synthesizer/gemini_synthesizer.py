@@ -17,6 +17,7 @@ from bolna.helpers.gcp_auth import get_gcp_credentials
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import pcm_to_ulaw, pcm_to_wav_bytes, resample
 from bolna.memory.cache.inmemory_scalar_cache import InmemoryScalarCache
+from bolna.helpers.ssl_context import tcp_connector
 
 logger = configure_logger(__name__)
 
@@ -113,7 +114,7 @@ class GeminiSynthesizer(BaseSynthesizer):
         }
         timeout = aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with aiohttp.ClientSession(connector=tcp_connector(), timeout=timeout) as session:
                 async with session.post(
                     self._endpoint(project), headers=headers, json=self._build_payload(text)
                 ) as response:
