@@ -103,6 +103,7 @@ class OpenAITranscriber(BaseTranscriber):
         self._turn_committed = False
         # Timestamp of last committed turn (for utterance timeout)
         self._commit_time: Optional[float] = None
+        self._resample_state = None
 
         self._configure_audio_params()
 
@@ -126,9 +127,11 @@ class OpenAITranscriber(BaseTranscriber):
             return audio_bytes
 
         try:
-            resampled, _ = audioop.ratecv(audio_bytes, 2, 1, in_rate, 24000, None)
+            # Carry the fractional position and previous sample across packets.
+            resampled, self._resample_state = audioop.ratecv(audio_bytes, 2, 1, in_rate, 24000, self._resample_state)
             return resampled
         except Exception:
+            self._resample_state = None
             audio_np = np.frombuffer(audio_bytes, dtype=np.int16)
             gcd = int(np.gcd(in_rate, 24000))
             resampled_np = resample_poly(audio_np, 24000 // gcd, in_rate // gcd)
@@ -269,6 +272,7 @@ class OpenAITranscriber(BaseTranscriber):
             logger.error(f"Error in OpenAI utterance timeout monitor: {e}")
 
     async def sender_stream(self, ws: ClientConnection):
+        self._resample_state = None
         try:
             while True:
                 try:
