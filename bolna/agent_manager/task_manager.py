@@ -2304,6 +2304,11 @@ class TaskManager(BaseManager):
                 injected_cfg["compact_threshold"] = self.llm_config["compact_threshold"]
             injected_cfg["buffer_size"] = self.task_config["tools_config"]["synthesizer"].get("buffer_size")
             injected_cfg["language"] = self.language
+            # Same checks that set up the transcriber and synthesizer language pools.
+            transcriber_config = self.task_config["tools_config"].get("transcriber") or {}
+            injected_cfg["multilingual"] = bool(transcriber_config.get("multilingual")) or (
+                "multilingual" in self.task_config["tools_config"]["synthesizer"]
+            )
             injected_cfg["turn_based_conversation"] = self.turn_based_conversation
             if llm_config.get("static_start_opening"):
                 injected_cfg["opening_language"] = graph_opening_language(self.task_config)
@@ -3505,8 +3510,7 @@ class TaskManager(BaseManager):
                 select_message_by_language(target_node.get("static_message"), self.language) if target_node else ""
             )
             if static_text:
-                if self.context_data:
-                    static_text = update_prompt_with_context(static_text, self.context_data)
+                static_text = self.tools["llm_agent"].render_static_text(static_text)
                 self.conversation_history.append_assistant(static_text, sequence_id=-1)
                 meta_info = {
                     "io": self.tools["output"].get_provider(),
@@ -4408,6 +4412,7 @@ class TaskManager(BaseManager):
         """Fold in the rationale, confidence and usage that arrive after the routing decision."""
         node = routing_info.get("previous_node", "?")
         usage = {}
+        parameter_fill = None
         try:
             result = await tail
             # A deterministic hop that carries a declined intent call's telemetry keeps its
@@ -4425,6 +4430,9 @@ class TaskManager(BaseManager):
             for key in ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens"):
                 if usage.get(key) is not None:
                     entry[key] = usage[key]
+            parameter_fill = result.get("parameter_fill")
+            if parameter_fill:
+                entry["parameter_fill"] = parameter_fill
 
             # Only routing that followed the conversation onto its pool draws on that pool's capacity.
             overflowed = (routing_info.get("routing_usage") or {}).get("overflowed")
@@ -4438,6 +4446,14 @@ class TaskManager(BaseManager):
             # Deferred from the hop so the row carries the rationale and the token counts, but
             # a hop always gets a row even when the tail was cancelled at teardown.
             self._log_routing_response(routing_info, usage, meta_info)
+            if parameter_fill:
+                # A decision-routed hop's parameters are filled by a second model, which gets its own usage row.
+                fill_call = {
+                    **routing_info,
+                    "routing_model": parameter_fill["routing_model"],
+                    "routing_latency_ms": None,
+                }
+                self._log_routing_response(fill_call, parameter_fill["usage"], meta_info)
 
     async def __do_llm_generation(
         self, messages, meta_info, next_step, should_bypass_synth=False, should_trigger_function_call=False
