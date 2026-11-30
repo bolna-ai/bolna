@@ -268,3 +268,22 @@ async def test_a_graph_node_on_its_own_model_serves_until_it_fails_then_the_call
 
     await node.close()
     assert node_llm.closed and not backup.closed
+
+
+def test_a_graph_or_knowledge_base_agents_llm_fallbacks_survive_parsing_its_saved_config():
+    from bolna.models import LlmAgent
+
+    fallbacks = [{"provider": "openai", "model": "gpt-4o-mini"}]
+    graph = {
+        "model": "gpt-4.1-mini",
+        "provider": "openai",
+        "agent_information": "Recruiter",
+        "current_node_id": "start",
+        "nodes": [{"id": "start", "prompt": "Ask for the expected CTC.", "edges": []}],
+        "fallbacks": fallbacks,
+    }
+    knowledge_base = {"model": "gpt-4.1-mini", "provider": "openai", "fallbacks": fallbacks}
+
+    for agent_type, llm_config in (("graph_agent", graph), ("knowledgebase_agent", knowledge_base)):
+        parsed = LlmAgent(agent_flow_type="streaming", agent_type=agent_type, llm_config=llm_config)
+        assert parsed.model_dump()["llm_config"]["fallbacks"][0]["model"] == "gpt-4o-mini"
