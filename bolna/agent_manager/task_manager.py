@@ -110,6 +110,8 @@ from bolna.helpers.jev_language_switcher import build_language_switcher
 from bolna.transcriber.transcriber_pool import TranscriberPool
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 from bolna.helpers.utils import (
+    spoken_word_count,
+    word_tokens,
     structure_system_prompt,
     compute_function_pre_call_message,
     select_message_by_language,
@@ -250,7 +252,7 @@ def _inject_web_search_tool(api_tools, cfg: WebSearchConfig):
 
 def is_alphanumeric_readout(text: str) -> bool:
     """Code readout, not language evidence (rule 3a): ≥1 digit-bearing token, ≤2 others."""
-    tokens = re.findall(r"\w+", text or "", flags=re.UNICODE)
+    tokens = word_tokens(text)
     if not tokens:
         return False
     code_tokens = [t for t in tokens if any(ch.isdigit() for ch in t)]
@@ -1979,7 +1981,7 @@ class TaskManager(BaseManager):
                     LID_PROVIDER = self.task_config.get("tools_config", {}).get(
                         "language_switch_lid_provider"
                     ) or os.getenv("LID_PROVIDER", "sarvam")
-                    lid_config = {"telephony_provider": provider}
+                    lid_config = {"telephony_provider": provider, "labels": list(transcribers.keys())}
                     switch_enabled = self.__language_switch_enabled()
                     if switch_enabled:
                         # language_switch_llm (azure or jev flag) overrides the model; absent → default.
@@ -6430,7 +6432,7 @@ class TaskManager(BaseManager):
                         # Post-welcome interim → clear stale flag set by pre-welcome SpeechStarted (welcome-audio bleed).
                         self._speech_started_before_welcome = False
 
-                        interim_transcript_len += len(message["data"].get("content").strip().split(" "))
+                        interim_transcript_len += spoken_word_count(message["data"].get("content").strip())
                         transcript_content = message["data"].get("content", "")
 
                         # Re-delivery of an already-processed transcript isn't new speech, even while its reply plays.
@@ -6606,7 +6608,7 @@ class TaskManager(BaseManager):
                     elif isinstance(message.get("data"), dict) and message["data"].get("type", "") == "transcript":
                         logger.info(f"Received transcript, sending for further processing")
                         transcript_content = message["data"].get("content", "")
-                        word_count = len(transcript_content.strip().split(" "))
+                        word_count = spoken_word_count(transcript_content.strip())
                         logger.info(
                             "BOLNA_TRACE_TM final_transcript next=%s req=%s word_count=%s audio_playing=%s response_in_pipeline=%s text=%r",
                             next_task,
@@ -7081,6 +7083,14 @@ class TaskManager(BaseManager):
         """Detector-tail settle before draining its buffer. Shared with the hold budget."""
         return int(os.getenv("LANGUAGE_SWITCH_SETTLE_MS", str(LANGUAGE_SWITCH_SETTLE_MS)))
 
+    @staticmethod
+    def __detector_still_settling(pool, settle_s: float) -> bool:
+        """Whether the detector may still add this turn's speech: nothing buffered yet, a segment inside the
+        settle window, or an utterance it has not closed. Without the last, an old segment made the decision
+        skip the wait and judge the previous turn's words (Soniox closes an utterance after the main final)."""
+        detector_idle_s = pool.lid_buffer_age()
+        return detector_idle_s is None or detector_idle_s < settle_s or pool.lid_utterance_pending()
+
     def __switch_audio_gap_s(self) -> float:
         """Silence after cutting audible old-language audio. tools_config first (the gap
         depends on the carrier's clear semantics, so it is per-agent tunable), env fallback —
@@ -7404,13 +7414,12 @@ class TaskManager(BaseManager):
         # so the delay never blocks the caller-facing pipeline. Skipped on the idle-flush
         # path (no active_transcript): the buffer is already ≥ the idle threshold old, so
         # settling would only extend the lock hold for nothing.
-        # Also skipped when the detector has ALREADY been quiet longer than the settle window:
-        # nothing is in flight, so waiting cannot add a segment — it only holds the lock and
-        # delays the flip. Same reasoning as the idle-flush skip, applied to the turn path.
+        # Also skipped when the detector has ALREADY been quiet longer than the settle window
+        # and holds no unfinished utterance: nothing is in flight, so waiting cannot add a segment —
+        # it only holds the lock and delays the flip.
         settle_ms = self.__switch_settle_ms()
         if settle_ms > 0 and active_transcript:
-            detector_idle_s = pool.lid_buffer_age()
-            if detector_idle_s is None or detector_idle_s < settle_ms / 1000:
+            if self.__detector_still_settling(pool, settle_ms / 1000):
                 await asyncio.sleep(settle_ms / 1000)
                 # Call cleanup can run during the settle and clear conversation_history, which is read below.
                 if (

@@ -157,6 +157,9 @@ SONIOX_FINALIZE_DISCARD_S = 3.0
 # stream; hinting the relevant set sharpens accuracy over fully-open auto. No real-time as/od.
 SONIOX_DEFAULT_MULTILINGUAL_HINTS = ["en", "hi", "ta", "te", "kn", "ml", "mr", "bn", "gu", "pa", "ur"]
 SONIOX_AUTO_LANGUAGE_VALUES = {"", "multi", "auto", "multilingual", "unknown"}
+# CJK Unified Ideographs and Extension A. Chinese has no spaces between words, so word counts treat
+# each of these characters as a word.
+HAN_CHARACTER_RANGES = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF))
 
 # How each provider words a moderation rejection: OpenAI says "content policy", Azure says
 # "content management policy" and carries code content_filter.
@@ -315,6 +318,7 @@ LANGUAGE_NAMES = {
     "th": "Thai",
     "vi": "Vietnamese",
     "od": "Odia",
+    "zh": "Mandarin Chinese",
 }
 
 # Request fields the pipeline owns; a custom LLM's extra_body may not override them.

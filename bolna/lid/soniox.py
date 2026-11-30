@@ -42,7 +42,19 @@ class SonioxLID(LIDBackend):
             self._audio_format = "pcm_s16le"
             self._input_sr = int(config.get("sampling_rate", 16000))
         self.set_input_audio_format(self._audio_format, self._input_sr)
+        self.language_hints = self.hints_for(config.get("labels"))
         self._pending = self._empty_pending()
+        # Soniox's latest message still held unconfirmed words: the caller is mid-utterance.
+        self.hearing_speech = False
+
+    @staticmethod
+    def hints_for(labels) -> list:
+        """The agent's own languages when one is outside the default set (e.g. Mandarin), so Soniox isn't
+        steered toward languages the agent doesn't speak; otherwise the default set, as before."""
+        languages = list(dict.fromkeys((label or "").split("-")[0].lower() for label in labels or [] if label))
+        if languages and any(language not in SONIOX_DEFAULT_MULTILINGUAL_HINTS for language in languages):
+            return languages
+        return list(SONIOX_DEFAULT_MULTILINGUAL_HINTS)
 
     @staticmethod
     def _empty_pending() -> dict:
@@ -53,7 +65,7 @@ class SonioxLID(LIDBackend):
             self._MODEL,
             self._audio_format,
             self._input_sr,
-            language_hints=list(SONIOX_DEFAULT_MULTILINGUAL_HINTS),
+            language_hints=self.language_hints,
         )
 
     def _flush_pending_segment(self):
@@ -94,11 +106,25 @@ class SonioxLID(LIDBackend):
         if self.on_language is not None and lang:
             asyncio.create_task(self.on_language(lang, None))  # legacy per-segment signal
 
+    def _on_reconnect_reset(self):
+        # The unconfirmed words were the dead socket's; the new one has heard nothing yet.
+        self.hearing_speech = False
+
+    def utterance_pending(self) -> bool:
+        """An utterance is buffered only on <end>, which lands tens of ms after the main recognizer's final for
+        the same words; until then they are here, confirmed or not."""
+        return bool(self._pending["text"].strip()) or self.hearing_speech
+
     def _handle_message(self, data: dict):
         if data.get("error_code") is not None:
             raise ConnectionError(f"{data.get('error_code')}: {data.get('error_message')}")
+        tokens = data.get("tokens", [])
+        self.hearing_speech = any(
+            token.get("text") and token.get("text") != SONIOX_ENDPOINT_TOKEN and not token.get("is_final")
+            for token in tokens
+        )
         pending = self._pending
-        for token in data.get("tokens", []):
+        for token in tokens:
             text = token.get("text", "")
             if not text:
                 continue
