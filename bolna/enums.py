@@ -71,6 +71,8 @@ class SynthesizerProvider(str, Enum):
     NAVANA = "navana"
     # A customer's own TTS server, over the OpenAI speech API.
     CUSTOM = "custom"
+    # Our own TTS servers, over the same API, at the endpoint in the server's environment.
+    BOLNA = "bolna"
 
     @classmethod
     def all_values(cls):
@@ -133,6 +135,18 @@ class LLMProvider(str, Enum):
         return [provider.value for provider in cls]
 
 
+class DecisionProvider(str, Enum):
+    """Decision-model APIs: they answer a choice question with one of its choices instead of text."""
+
+    TYPESAFE = "typesafe"
+    OPENAI_DECISIONS = "openai-decisions"
+    GEMINI_DECISIONS = "gemini-decisions"
+
+    @classmethod
+    def all_values(cls):
+        return [provider.value for provider in cls]
+
+
 class ReasoningEffort(str, Enum):
     NONE = "none"
     MINIMAL = "minimal"
@@ -178,7 +192,6 @@ class ResponseStreamEvent(str, Enum):
 
     # WebSocket client commands
     CREATE = "response.create"
-    CANCEL = "response.cancel"
 
     @classmethod
     def terminal_events(cls):
@@ -228,6 +241,21 @@ class HangupReason(str, Enum):
     @classmethod
     def all_values(cls):
         return [r.value for r in cls]
+
+
+class FallbackComponent(str, Enum):
+    """The parts of a call that run on a provider and can move to a fallback."""
+
+    LLM = "llm"
+    TRANSCRIBER = "transcriber"
+    SYNTHESIZER = "synthesizer"
+
+
+class FallbackReason(str, Enum):
+    """Why a component moved off a provider; an LLM failure is named by its HTTP status or error type instead."""
+
+    PROVIDER_UNHEALTHY = "provider_unhealthy"
+    CONNECTION_ERROR = "connection_error"
 
 
 class LogComponent(str, Enum):

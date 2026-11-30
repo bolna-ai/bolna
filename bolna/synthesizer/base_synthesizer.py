@@ -11,6 +11,9 @@ logger = configure_logger(__name__)
 
 
 class BaseSynthesizer:
+    # Set where a one-shot render is verified to match the stream's voice and loudness, so a stored clip can replace it.
+    one_shot_matches_stream = False
+
     def __init__(self, task_manager_instance=None, stream=True, buffer_size=40, event_loop=None):
         self.stream = stream
         self.buffer_size = buffer_size
@@ -194,14 +197,20 @@ class BaseSynthesizer:
     # Text utilities
     # ------------------------------------------------------------------
 
+    def with_cut_space(self, text):
+        """Restore the space the LLM cut dropped; a piece with no space is treated as a long token cut mid-way."""
+        # shortcut: a one-word piece cut at a space (two long words filling a small buffer) still glues; exact once the wrappers mark their cuts.
+        return text + " " if text and " " in text else text
+
     def text_chunker(self, text):
-        """Split text into chunks, ensuring to not break sentences."""
+        """Split text into word-sized chunks, each ending in one space."""
         splitters = (".", ",", "?", "!", ";", ":", "—", "-", "(", ")", "[", "]", "}", " ")
 
         buffer = ""
-        for char in text:
+        for i, char in enumerate(text):
             buffer += char
-            if char in splitters:
+            # Punctuation breaks only at the end of a word, so "3.5", "2,50,000" and "i.e." stay whole.
+            if char in splitters and (char == " " or i + 1 == len(text) or text[i + 1].isspace()):
                 if buffer != " ":
                     yield buffer.strip() + " "
                 buffer = ""

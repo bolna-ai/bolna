@@ -69,9 +69,9 @@ def _make_tm(mode, *, has_transfer, provider="trunk"):
     tm._synthesis_awaiting_first_audio = False
     tm.repeat_after_silence_seconds = cfg["repeat"]
     tm.opening_node = None
+    tm.fixed_line_categories = set()
     tm.max_silence_repeats = DEFAULT_MAX_SILENCE_REPEATS
     tm._silence_repeats_sent = 0
-    tm._silence_period = None
     tm.hang_conversation_after = cfg["hang_after"]
     tm.trigger_user_online_message_after = cfg["trigger_online"]
     tm.asked_if_user_is_still_there = False
@@ -192,7 +192,7 @@ class _FakeSession:
     async def __aexit__(self, *exc):
         return False
 
-    def post(self, url, json=None):
+    def post(self, url, json=None, **kwargs):
         self.posted = json
         return _FakeResponse(self.status, self.body)
 
@@ -200,6 +200,7 @@ class _FakeSession:
 @pytest.fixture
 def transfer_webhook(fast_clock, monkeypatch):
     monkeypatch.setattr(task_manager_module, "convert_to_request_log", MagicMock())
+    monkeypatch.setenv("CALL_TRANSFER_WEBHOOK_URL", "http://backend/process_transfer")
 
     def _install(**kwargs):
         session = _FakeSession(**kwargs)
@@ -212,7 +213,7 @@ def transfer_webhook(fast_clock, monkeypatch):
 async def _call_transfer_tool(tm):
     """The LLM's transfer_call, down the same tool-call path a live turn takes."""
     await tm._TaskManager__execute_function_call(
-        "http://backend/process_transfer",
+        None,
         "POST",
         None,
         None,
@@ -272,3 +273,20 @@ async def test_stopping_a_fork_the_node_already_dropped_closes_nothing(client_st
 
     assert handler.websocket.close.await_count == (client_state == WebSocketState.CONNECTED)
     assert handler.running is False
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["ringing", "refused"])
+async def test_no_hangup_closes_the_fork_while_a_trunk_transfer_rings(refused):
+    # A refused transfer dialled nothing, so its hangup still goes through.
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    tm.has_transfer = True
+    tm._trunk_transfer_refused = refused
+    tm._hangup_processing = False
+    tm.hangup_decision_at = None
+    tm.call_hangup_message_config = None
+    tm._TaskManager__end_without_goodbye = AsyncMock()
+
+    await tm.process_call_hangup()
+
+    assert tm._TaskManager__end_without_goodbye.await_count == refused
+    assert tm.hangup_triggered is refused

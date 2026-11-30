@@ -28,6 +28,7 @@ EXPECTED_FIELDS = {
         "similarity_boost": False,
         "speed": False,
         "style": False,
+        "clone_strength": False,
         "pronunciation_dictionary_locators": False,
     },
     "openai": {"voice": True, "model": True, "speed": False},
@@ -93,7 +94,15 @@ EXPECTED_FIELDS = {
         "chunk_length_schedule": False,
     },
     "navana": {"voice": True, "voice_id": True, "model": True, "language": True},
-    "custom": {"voice": True, "model": True, "speed": False, "extra_body": False},
+    "bolna": {"voice": True, "voice_id": True, "model": True, "language": True},
+    "custom": {
+        "voice": True,
+        "model": True,
+        "speed": False,
+        "extra_body": False,
+        "response_format": False,
+        "pcm_sample_rate": False,
+    },
 }
 
 
@@ -142,6 +151,7 @@ def test_elevenlabs_control_defaults_are_stable():
     assert config.similarity_boost == 0.75
     assert config.speed == 1.0
     assert config.style == 0.0
+    assert config.clone_strength is None
 
 
 @pytest.mark.parametrize(
@@ -155,6 +165,8 @@ def test_elevenlabs_control_defaults_are_stable():
         ("speed", 1.21),
         ("style", -0.01),
         ("style", 1.01),
+        ("clone_strength", -0.01),
+        ("clone_strength", 1.01),
     ],
 )
 def test_elevenlabs_rejects_out_of_range_controls(field, value):

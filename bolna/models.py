@@ -16,6 +16,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from .providers import *
 from .enums import (
+    DecisionProvider,
     TelephonyProvider,
     SynthesizerProvider,
     TranscriberProvider,
@@ -68,6 +69,13 @@ def validate_attribute(value, allowed_values, value_type="provider"):
     if value not in allowed_values:
         raise ValueError(f"Invalid value for {value_type}:'{value}' provided. Supported values: {allowed_values}.")
     return value
+
+
+def no_nested_fallbacks(entries):
+    """A fallback entry is a single provider; only the primary carries the list."""
+    if any(entry.fallbacks for entry in entries or []):
+        raise ValueError("A fallback entry cannot have fallbacks of its own.")
+    return entries
 
 
 def validate_reasoning_effort_for_model(model: str, reasoning_effort: str) -> None:
@@ -218,6 +226,8 @@ class ElevenLabsConfig(BaseModel):
     similarity_boost: Optional[float] = Field(default=0.75, ge=0.0, le=1.0)
     speed: Optional[float] = Field(default=1.0, ge=0.7, le=1.2)
     style: Optional[float] = Field(default=0.0, ge=0.0, le=1.0)
+    # No default: a v4 request that leaves it out uses the strength saved on the voice, which 0 would override.
+    clone_strength: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     # Applied in order. Phoneme rules only take effect on eleven_flash_v2, eleven_v3 and eleven_v4.
     pronunciation_dictionary_locators: Optional[List[PronunciationDictionaryLocator]] = Field(
         default=None, max_length=ELEVENLABS_MAX_PRONUNCIATION_DICTIONARIES
@@ -241,6 +251,10 @@ class CustomTTSConfig(OpenAIConfig):
     # Merged into every speech request to the customer's server. Checked on the field's own type, so the
     # agent PATCH, which validates field by field, enforces it too.
     extra_body: Optional[Annotated[Dict[str, Any], AfterValidator(_no_reserved_tts_keys)]] = None
+    # "pcm" asks the server for raw 16-bit mono PCM and plays it as it arrives; "mp3" waits for each whole clip.
+    response_format: Literal["mp3", "pcm"] = "mp3"
+    # Rate of the server's PCM, which the format itself does not carry.
+    pcm_sample_rate: int = Field(default=24000, gt=0)
 
 
 class DeepgramConfig(BaseModel):
@@ -346,6 +360,11 @@ class NavanaConfig(StandardVoiceConfig):
     pass
 
 
+class BolnaTTSConfig(StandardVoiceConfig):
+    # voice_id is the name the server knows the voice by; model picks the server.
+    pass
+
+
 # The config class each provider's provider_config is validated against. Adding a provider means
 # one entry here.
 SYNTHESIZER_CONFIG_MODELS = {
@@ -365,6 +384,7 @@ SYNTHESIZER_CONFIG_MODELS = {
     SynthesizerProvider.SONIOX.value: SonioxConfig,
     SynthesizerProvider.NAVANA.value: NavanaConfig,
     SynthesizerProvider.CUSTOM.value: CustomTTSConfig,
+    SynthesizerProvider.BOLNA.value: BolnaTTSConfig,
 }
 
 
@@ -417,10 +437,18 @@ class Transcriber(BaseModel):
     vad_threshold: Optional[float] = 0.5
     vad_prefix_padding_ms: Optional[int] = 300
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
+    # Tried in order when the provider in use fails mid-call.
+    fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
 
     @field_validator("provider")
     def validate_model(cls, value):
         return validate_attribute(value, TranscriberProvider.all_values())
+
+    @model_validator(mode="after")
+    def fallbacks_belong_to_a_language(self):
+        if self.fallbacks and self.multilingual:
+            raise ValueError("A multilingual transcriber sets fallbacks per language, inside multilingual.")
+        return self
 
 
 class PronunciationRule(BaseModel):
@@ -456,6 +484,8 @@ class Synthesizer(BaseModel):
     caching: Optional[bool] = True
     # Word -> say-as pairs to build a provider dictionary from; synthesis applies dictionaries by ID only.
     pronunciation_rules: Optional[PronunciationRules] = None
+    # Tried in order when the provider in use fails mid-call.
+    fallbacks: Optional[Annotated[List["Synthesizer"], AfterValidator(no_nested_fallbacks)]] = None
 
     @model_validator(mode="before")
     def preprocess(cls, values):
@@ -470,7 +500,8 @@ class Synthesizer(BaseModel):
 
         config_model = SYNTHESIZER_CONFIG_MODELS.get(provider)
         if config_model:
-            values["provider_config"] = config_model(**config)
+            # A copy, so the dict being validated is left as its caller holds it.
+            values = {**values, "provider_config": config_model(**config)}
 
         return values
 
@@ -607,10 +638,31 @@ class Llm(BaseModel):
         return self
 
 
+class LlmFallback(BaseModel):
+    """Another model to serve the conversation; every other LLM setting stays the agent's own."""
+
+    provider: str
+    model: str
+    reasoning_effort: Optional[ReasoningEffort] = None
+    verbosity: Optional[Verbosity] = None
+
+    @field_validator("provider")
+    def validate_provider(cls, value):
+        return validate_attribute(value, LLMProvider.all_values())
+
+    @model_validator(mode="after")
+    def validate_reasoning_effort_for_model(self):
+        if self.reasoning_effort is not None:
+            validate_reasoning_effort_for_model(self.model, self.reasoning_effort.value)
+        return self
+
+
 class SimpleLlmAgent(Llm):
     agent_flow_type: Optional[str] = "streaming"  # It is used for backwards compatibility
     extraction_details: Optional[str] = None
     summarization_details: Optional[str] = None
+    # Tried in order when a turn fails before any output.
+    fallbacks: Optional[List[LlmFallback]] = None
 
 
 class Node(BaseModel):
@@ -809,6 +861,20 @@ class GraphAgentConfig(Llm):
         None  # GPT-5 reasoning effort: "minimal", "low", "medium", "high"
     )
     routing_max_tokens: Optional[int] = None  # Max tokens for routing response
+
+    @model_validator(mode="after")
+    def validate_decision_routing_without_llm_settings(self):
+        """A decision model routes every node; a routing effort, or a node's routing model, only configures an LLM router."""
+        if self.routing_provider in DecisionProvider.all_values():
+            if self.routing_reasoning_effort is not None:
+                raise ValueError(f"A graph routed on {self.routing_provider} does not take a routing_reasoning_effort.")
+            for node in self.nodes:
+                if node.routing_model or node.routing_reasoning_effort is not None:
+                    raise ValueError(
+                        f"Node '{node.id}' sets its own routing model or effort, which a graph routed on "
+                        f"{self.routing_provider} does not take."
+                    )
+        return self
 
     @model_validator(mode="after")
     def validate_routing_reasoning_effort_for_model(self):
