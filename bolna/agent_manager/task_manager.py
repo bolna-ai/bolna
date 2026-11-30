@@ -2203,6 +2203,9 @@ class TaskManager(BaseManager):
                 synthesizers = {label: start.instance for label, start in starts.items()}
                 fallbacks = {label: start.fallbacks for label, start in starts.items()}
                 multilingual = {label: start.entry.config for label, start in starts.items()}
+                self.fixed_line_voices.update(
+                    {label: self.__leg_voice_identity(cfg) for label, cfg in multilingual.items()}
+                )
 
                 # Use active synth's provider/voice for logging metadata, and buffer_size
                 # Note that in the current state, buffer_size of other synth configs is ignored
@@ -2307,6 +2310,10 @@ class TaskManager(BaseManager):
             self.__synthesizer_fallback_entries(fallbacks, synthesizer_kwargs),
         )
         serving = start.entry.config
+        primary_voice = self.fixed_line_voices.pop(None)
+        self.fixed_line_voices[label] = (
+            primary_voice if serving is primary_config else self.__leg_voice_identity(serving)
+        )
         if serving is not primary_config:
             self.__set_synthesizer_identity(
                 serving["provider"],
@@ -2324,6 +2331,22 @@ class TaskManager(BaseManager):
         )
         logger.info(f"Synthesizer {self.synthesizer_provider} with fallbacks for '{label}'")
 
+    def __plays_at_web_rate(self):
+        """Web + FreeSWITCH play raw PCM at a fixed 24kHz, so every pool leg and fallback voice renders at it.
+
+        Telephony and chat are untouched. Otherwise non-24k languages drift (e.g. Hindi too slow).
+        """
+        return self.is_web_based_call or (
+            self.task_config["tools_config"]["output"]["provider"] == TelephonyProvider.FREESWITCH.value
+        )
+
+    def __leg_voice_identity(self, cfg):
+        """The stored-clip key of a voice built by __build_synthesizer_leg, at the rate it plays."""
+        provider_config = cfg["provider_config"]
+        if self.__plays_at_web_rate():
+            provider_config = {**provider_config, "sampling_rate": WEBCALL_TTS_SAMPLE_RATE}
+        return tts_voice_identity(cfg["provider"], provider_config, cfg.get("pronunciation_rules"))
+
     def __build_synthesizer_leg(self, cfg, synthesizer_kwargs, fallback=False):
         """A synthesizer as a pool leg or fallback entry runs."""
         cfg = {key: value for key, value in cfg.items() if key != "fallbacks"}
@@ -2331,11 +2354,7 @@ class TaskManager(BaseManager):
         provider_name = cfg.pop("provider")
         provider_config = cfg.pop("provider_config")
 
-        # Web + FreeSWITCH play raw PCM at a fixed 24kHz; force every language synth to
-        # match (telephony/chat untouched). Else non-24k languages drift (e.g. Hindi too slow).
-        if self.is_web_based_call or (
-            self.task_config["tools_config"]["output"]["provider"] == TelephonyProvider.FREESWITCH.value
-        ):
+        if self.__plays_at_web_rate():
             provider_config = dict(provider_config)  # don't mutate the cached agent config
             provider_config["sampling_rate"] = WEBCALL_TTS_SAMPLE_RATE
             cfg.pop("sampling_rate", None)  # avoid passing sampling_rate twice to the synth
@@ -2377,6 +2396,8 @@ class TaskManager(BaseManager):
             entry.config.get("pronunciation_rules"),
             on_platform_key=not self.provider_api_keys.get(entry.provider),
         )
+        # Clips the fallback renders are its own, never stored under the voice that failed.
+        self.fixed_line_voices[label] = self.__leg_voice_identity(entry.config)
         self._cb_synthesizer_connect_reported = False
 
     def __setup_llm(self, llm_config, task_id=0):

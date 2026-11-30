@@ -10,13 +10,6 @@ logger = configure_logger(__name__)
 _SWITCH_SENTINEL = object()
 
 
-class _GenerateFailed:
-    """Carries a synthesizer failure with no fallback left through _output_queue, so generate() raises it."""
-
-    def __init__(self, error):
-        self.error = error
-
-
 class SynthesizerPool:
     """
     Holds multiple pre-warmed synthesizer connections and routes text/audio
@@ -189,7 +182,7 @@ class SynthesizerPool:
                 async for message in synth.generate():
                     self.settle_open_turn(message)
                     self._output_queue.put_nowait(message)
-                await asyncio.sleep(0)
+                await asyncio.sleep(0.01)
         except asyncio.CancelledError:
             logger.info(f"SynthesizerPool: _run_generate cancelled for '{label}'")
         except Exception as e:
@@ -202,7 +195,8 @@ class SynthesizerPool:
                 logger.error(f"SynthesizerPool: moving '{label}' to its fallback failed: {fallback_error}")
                 recovered = False
             if not recovered:
-                self._output_queue.put_nowait(_GenerateFailed(e))
+                # Carried through _output_queue so generate() raises it in the call's synthesizer task.
+                self._output_queue.put_nowait(e)
 
     def settle_open_turn(self, message):
         """The turn's last audio has come back, so nothing of it is left to resend."""
@@ -268,8 +262,8 @@ class SynthesizerPool:
             if message is _SWITCH_SENTINEL:
                 logger.info("SynthesizerPool: generate() received SWITCH_SENTINEL, returning")
                 return
-            if isinstance(message, _GenerateFailed):
-                raise message.error
+            if isinstance(message, Exception):
+                raise message
             yield message
 
     # ------------------------------------------------------------------

@@ -35,6 +35,7 @@ def setup_tm(task_config, kwargs=None, provider_api_keys=None):
     tm.kwargs = kwargs or {}
     tm.provider_api_keys = provider_api_keys or {}
     tm.unhealthy_providers = {}
+    tm.fixed_line_voices = {}
     tm.llm_latencies = MagicMock(turn_latencies=[])
     tm.fallback_recorder = FallbackRecorder(0, lambda: tm.llm_latencies.turn_latencies)
     bind(
@@ -48,6 +49,8 @@ def setup_tm(task_config, kwargs=None, provider_api_keys=None):
         "_TaskManager__build_synthesizer_leg",
         "_TaskManager__synthesizer_fallback_entries",
         "_TaskManager__set_synthesizer_identity",
+        "_TaskManager__plays_at_web_rate",
+        "_TaskManager__leg_voice_identity",
     )
     return tm
 
@@ -275,7 +278,7 @@ def test_each_llm_fallback_is_credited_with_the_turns_logged_after_it_took_over(
 
 
 async def test_a_tts_switch_names_both_voices_as_request_logs_do_and_the_call_speaks_as_the_new_one():
-    tm = setup_tm({})
+    tm = setup_tm({"tools_config": {"output": {"provider": "plivo"}}})
     tm.synthesizer_provider = "cartesia"
     tm._report_provider_health = AsyncMock()
     tm._cb_tasks = set()
@@ -297,6 +300,20 @@ async def test_a_tts_switch_names_both_voices_as_request_logs_do_and_the_call_sp
     )
     assert event["served_usage"] == {"characters": 310}
     assert (tm.synthesizer_provider, tm.synthesizer_voice_id) == ("sarvam", "priya")
+
+
+def test_clips_rendered_after_a_tts_switch_are_stored_under_the_fallback_voice():
+    tm = setup_tm({"tools_config": {"output": {"provider": "plivo"}}})
+    tm.synthesizer_provider = "cartesia"
+    tm._cb_tasks = set()
+    tm.fixed_line_voices = {"hi": tmmod.tts_voice_identity("cartesia", {"voice": "Riya", "model": "sonic-3"})}
+    bind(tm, "_TaskManager__on_synthesizer_fallback")
+    config = {"provider": "sarvam", "provider_config": {"voice": "Priya", "voice_id": "priya", "model": "bulbul:v3"}}
+    entry = MagicMock(provider="sarvam", model="bulbul:v3", config=config)
+
+    tm._TaskManager__on_synthesizer_fallback("hi", MagicMock(), MagicMock(), entry, RuntimeError("HTTP 429"))
+
+    assert tm.fixed_line_voices == {"hi": tmmod.tts_voice_identity("sarvam", config["provider_config"], None)}
 
 
 async def test_a_one_language_pool_is_left_alone_when_the_other_side_switches_language():
@@ -417,6 +434,31 @@ def test_a_voice_marked_unhealthy_is_passed_over_and_the_call_speaks_as_its_fall
     (last_resort,) = pool_kwargs["fallbacks"]["hi"]
     assert last_resort.provider == "cartesia"
     assert [event["reason"] for event in tm.fallback_recorder.events] == ["provider_unhealthy"]
+
+
+def test_a_voice_that_starts_on_its_fallback_stores_its_clips_as_the_fallback_voice(monkeypatch):
+    monkeypatch.setattr(tmmod, "SUPPORTED_SYNTHESIZER_MODELS", {"cartesia": MagicMock(), "sarvam": MagicMock()})
+    monkeypatch.setattr(tmmod, "SynthesizerPool", MagicMock())
+    cartesia_voice = {"voice": "Riya", "voice_id": "riya-id", "model": "sonic-3", "language": "hi"}
+    sarvam_voice = {"voice": "Anushka", "voice_id": "anushka", "model": "bulbul:v3", "language": "hi"}
+    synthesizer = {
+        "provider": "cartesia",
+        "provider_config": cartesia_voice,
+        "stream": True,
+        "fallbacks": [{"provider": "sarvam", "provider_config": sarvam_voice}],
+    }
+    tools_config = {"transcriber": {"language": "hi"}, "output": {"provider": "plivo"}, "llm_agent": None}
+
+    healthy = setup_tm({"tools_config": {**tools_config, "synthesizer": dict(synthesizer)}})
+    healthy.language = "hi"
+    TaskManager._TaskManager__setup_synthesizer.__get__(healthy, TaskManager)()
+    unhealthy = setup_tm({"tools_config": {**tools_config, "synthesizer": dict(synthesizer)}})
+    unhealthy.language = "hi"
+    unhealthy.unhealthy_providers = {"synthesizer": {("cartesia", "sonic-3")}}
+    TaskManager._TaskManager__setup_synthesizer.__get__(unhealthy, TaskManager)()
+
+    assert healthy.fixed_line_voices == {"hi": tmmod.tts_voice_identity("cartesia", cartesia_voice, None)}
+    assert unhealthy.fixed_line_voices == {"hi": tmmod.tts_voice_identity("sarvam", sarvam_voice, None)}
 
 
 async def test_an_llm_marked_unhealthy_is_passed_over_without_counting_against_it(monkeypatch):
