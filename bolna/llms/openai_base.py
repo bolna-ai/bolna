@@ -19,7 +19,12 @@ from bolna.helpers.utils import (
     now_ms,
     SERVER_OWNED_CALL_IDENTIFIERS,
 )
-from .first_chunk_deadline import FirstChunkTimeout, read_first_chunk
+from .first_chunk_deadline import (
+    FirstChunkTimeout,
+    chat_chunk_has_output,
+    read_first_chunk,
+    responses_event_has_output,
+)
 from .llm import BaseLLM
 from .message_models import MessageFormatAdapter, strip_internal_keys
 from .routing_stream import read_routing_stream, responses_as_chat_chunks
@@ -320,15 +325,15 @@ class OpenAICompatibleLLM(BaseLLM):
         if timeout_s > 0 and not is_reasoning_model(self.model_family):
             self._first_chunk_timeout_s = timeout_s
 
-    async def _open_stream_with_deadline(self, open_stream, reissue, meta_info):
-        """open_stream(), or reissue() once when it sends nothing within the first-chunk deadline."""
+    async def _open_stream_with_deadline(self, open_stream, reissue, meta_info, has_output=chat_chunk_has_output):
+        """open_stream(), or reissue() once when it sends no model output within the first-chunk deadline."""
         if not self._first_chunk_timeout_s:
             return await open_stream()
         try:
-            return await read_first_chunk(open_stream, self._first_chunk_timeout_s)
+            return await read_first_chunk(open_stream, self._first_chunk_timeout_s, has_output)
         except FirstChunkTimeout as e:
             logger.warning(
-                f"LLM sent nothing within {self._first_chunk_timeout_s}s, re-issuing the turn "
+                f"LLM sent no output within {self._first_chunk_timeout_s}s, re-issuing the turn "
                 f"model={self.request_log_model} run_id={getattr(self, 'run_id', None)}"
             )
             if isinstance(meta_info, dict):
@@ -681,7 +686,9 @@ class OpenAICompatibleLLM(BaseLLM):
             return self._responses_client.responses.create(**create_kwargs)
 
         try:
-            stream = await self._open_stream_with_deadline(open_stream, open_stream, meta_info)
+            stream = await self._open_stream_with_deadline(
+                open_stream, open_stream, meta_info, responses_event_has_output
+            )
         except Exception as e:
             if self.previous_response_id and self._is_stale_response_error(e):
                 logger.warning(f"Stale previous_response_id, retrying with full history: {e}")

@@ -1,19 +1,39 @@
 import asyncio
 
+from bolna.enums import ResponseStreamEvent
+
+_RESPONSES_PREAMBLE = (ResponseStreamEvent.CREATED, ResponseStreamEvent.IN_PROGRESS)
+
 
 class FirstChunkTimeout(Exception):
-    """The provider sent nothing within the first-chunk deadline."""
+    """The provider sent no model output within the first-chunk deadline."""
+
+
+def chat_chunk_has_output(chunk):
+    """False for a chunk with no choice, such as Azure's leading prompt-filter chunk."""
+    return bool(getattr(chunk, "choices", None))
+
+
+def responses_event_has_output(event):
+    """False for the events a response sends before the model produces anything."""
+    return event.type not in _RESPONSES_PREAMBLE
 
 
 class PrimedStream:
-    """A provider stream whose first chunk was read ahead; iterating replays it, then the rest."""
+    """A provider stream read ahead to its first output; iterating replays what was read, then the rest."""
 
-    def __init__(self, stream, iterator, first):
+    def __init__(self, stream, iterator, head, error=None, ended=False):
         self.response = getattr(stream, "response", None)
-        self._stream, self._iterator, self._first = stream, iterator, first
+        self._stream, self._iterator, self._head = stream, iterator, head
+        self._error, self._ended = error, ended
 
     async def __aiter__(self):
-        yield self._first
+        for chunk in self._head:
+            yield chunk
+        if self._error is not None:
+            raise self._error
+        if self._ended:
+            return
         async for chunk in self._iterator:
             yield chunk
 
@@ -21,19 +41,28 @@ class PrimedStream:
         await self._stream.close()
 
 
-async def read_first_chunk(open_stream, timeout_s):
-    """Open a stream and read its first chunk, closing it and raising FirstChunkTimeout past timeout_s."""
+async def read_first_chunk(open_stream, timeout_s, has_output):
+    """Open a stream and read up to its first output chunk, closing it and raising FirstChunkTimeout past timeout_s."""
 
     async def opened():
         stream = await open_stream()
         iterator = aiter(stream)
+        head, error, ended = [], None, False
         try:
-            return PrimedStream(stream, iterator, await anext(iterator))
+            while True:
+                chunk = await anext(iterator)
+                head.append(chunk)
+                if has_output(chunk):
+                    break
         except StopAsyncIteration:
-            return stream
+            ended = True
         except asyncio.CancelledError:
             await stream.close()
             raise
+        except Exception as e:
+            # Raised again when the stream is iterated, where a caller handles a stream that fails mid-way.
+            error = e
+        return PrimedStream(stream, iterator, head, error, ended)
 
     try:
         return await asyncio.wait_for(opened(), timeout_s)
