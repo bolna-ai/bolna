@@ -78,6 +78,7 @@ class SynthesizerPool:
 
         self.fallbacks = {label: list(builders) for label, builders in (fallbacks or {}).items() if builders}
         self.on_fallback = on_fallback
+        self._target_language: str | None = None
         # Synths a label has moved off; they still count toward the call's usage and turn order.
         self.retired = []
         self.retire_tasks = set()
@@ -132,9 +133,16 @@ class SynthesizerPool:
 
     async def set_target_language(self, language):
         """A single voice with fallbacks follows the detected language as it does outside a pool."""
-        set_language = getattr(self.synthesizers[self.active_label], "set_target_language", None)
-        if len(self.synthesizers) == 1 and set_language is not None:
-            await set_language(language)
+        if len(self.synthesizers) != 1 or not language:
+            return
+        async with self._switch_lock:
+            self._target_language = language
+            await self._apply_target_language(self.synthesizers[self.active_label])
+
+    async def _apply_target_language(self, synth):
+        set_language = getattr(synth, "set_target_language", None)
+        if self._target_language is not None and set_language is not None:
+            await set_language(self._target_language)
 
     async def flush_synthesizer_stream(self):
         await self.synthesizers[self.active_label].flush_synthesizer_stream()
@@ -226,6 +234,7 @@ class SynthesizerPool:
                 return False
             entry, replacement = built
             failed = self.synthesizers[label]
+            await self._apply_target_language(replacement)
             self.synthesizers[label] = replacement
             if entry.config is not None:
                 self._multilingual_config = {**self._multilingual_config, label: entry.config}
