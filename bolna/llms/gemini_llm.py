@@ -46,8 +46,8 @@ class GeminiLLM(BaseLLM):
             self.model = self.model[len("models/") :]
 
         self.temperature = temperature
-        api_key = kwargs.get("llm_key", os.getenv("GOOGLE_API_KEY"))
-        self.client = genai.Client(api_key=api_key)
+        self.api_key = kwargs.get("llm_key", os.getenv("GOOGLE_API_KEY"))
+        self.client = genai.Client(api_key=self.api_key)
 
         self.api_params = kwargs.get("api_tools", {}).get("tools_params", {})
         bolna_tools = kwargs.get("api_tools", {}).get("tools", [])
@@ -92,6 +92,12 @@ class GeminiLLM(BaseLLM):
         self._native_function_parts: dict[str, types.Part] = {}
         logger.info(
             f"[GeminiLLM] Initialized model={self.model} tools={[d.name for d in gemini_declarations] if gemini_declarations else None} thinking_budget={self.thinking_budget}"
+        )
+
+    def fail_fast(self):
+        self.client = genai.Client(
+            api_key=self.api_key,
+            http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
         )
 
     def _prepare_history(self, messages):

@@ -3,6 +3,7 @@ import random
 import time
 from typing import Callable, Optional
 
+import aiohttp
 import httpx
 from google.genai import errors as genai_errors
 from openai import APIConnectionError
@@ -37,6 +38,14 @@ MODEL_BOUND_LLM_SETTINGS = frozenset(
 # Statuses that say the provider cannot serve, whatever was asked: key, access, model, timeout or capacity.
 PROVIDER_FAULT_STATUSES = frozenset({401, 403, 404, 408, 429})
 
+CONNECTION_ERRORS = (
+    APIConnectionError,
+    httpx.TransportError,
+    aiohttp.ClientConnectionError,
+    ConnectionError,
+    asyncio.TimeoutError,
+)
+
 
 def fallback_llm_arguments(llm_config, kwargs, entry, credentials):
     """The config and kwargs a fallback entry is built with: the agent's LLM settings on the entry's model and backend."""
@@ -61,7 +70,7 @@ def is_transient(error):
     status = status_of(error)
     if status is not None:
         return status >= 500
-    return isinstance(error, (APIConnectionError, httpx.TransportError, ConnectionError, asyncio.TimeoutError))
+    return isinstance(error, CONNECTION_ERRORS)
 
 
 def is_provider_fault(error):
