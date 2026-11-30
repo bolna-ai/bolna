@@ -1272,18 +1272,15 @@ def get_date_time_from_timezone(timezone):
 
 
 def select_message_by_language(message_config: Union[str, dict], detected_language: Optional[str] = None) -> str:
-    """Select message by detected language, fallback to 'en'."""
+    """Pick the exact locale, its base language, English, or the first nonblank message."""
     if isinstance(message_config, str):
         return message_config
 
     if isinstance(message_config, dict):
-        lang_value = message_config.get(detected_language)
-        if lang_value and lang_value.strip():
-            return lang_value
-
-        en_value = message_config.get("en")
-        if en_value and en_value.strip():
-            return en_value
+        for key in (detected_language, message_language_key(detected_language), "en"):
+            value = message_config.get(key)
+            if value and value.strip():
+                return value
 
         return next((v for v in message_config.values() if v and v.strip()), "")
     return ""
