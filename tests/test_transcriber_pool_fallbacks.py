@@ -231,3 +231,18 @@ async def test_the_pool_names_the_provider_now_serving_a_language():
 
     assert pool.get_active_transcriber_info() == {"provider": "sarvam"}
     await pool.cleanup()
+
+
+async def test_a_provider_that_transcribed_again_after_a_reconnect_gets_a_reconnect_on_its_next_drop():
+    primary = FakeTranscriber("saaras:v3", connected_before=True)
+    pool, _, switches = await started_pool(primary, entry(FakeTranscriber("nova-3")))
+
+    assert await pool.recover_active("socket dropped") is True
+    await primary.emit({"type": "transcript", "content": "haan ji"})
+    await settle()
+    assert await pool.recover_active("socket dropped later in the call") is True
+    await settle()
+
+    assert pool.transcribers["hi"] is primary
+    assert switches == []
+    await pool.cleanup()

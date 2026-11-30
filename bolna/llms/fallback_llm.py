@@ -7,6 +7,7 @@ import httpx
 from google.genai import errors as genai_errors
 from openai import APIConnectionError
 
+from bolna.constants import RESPONSES_API_MODEL_PREFIXES
 from bolna.helpers.fallbacks import next_built
 from bolna.helpers.logger_config import configure_logger
 
@@ -41,6 +42,8 @@ def fallback_llm_arguments(llm_config, kwargs, entry, credentials):
     """The config and kwargs a fallback entry is built with: the agent's LLM settings on the entry's model and backend."""
     config = {key: value for key, value in llm_config.items() if key not in MODEL_BOUND_LLM_SETTINGS}
     config.update({key: value for key, value in entry.items() if value is not None})
+    if any(prefix in config["model"] for prefix in RESPONSES_API_MODEL_PREFIXES):
+        config["use_responses_api"] = True
     entry_kwargs = {key: value for key, value in kwargs.items() if key not in MODEL_BOUND_LLM_SETTINGS}
     entry_kwargs.update({key: value for key, value in (credentials or {}).items() if value is not None})
     return config, entry_kwargs

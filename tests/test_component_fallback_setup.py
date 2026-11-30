@@ -307,6 +307,7 @@ def test_clips_rendered_after_a_tts_switch_are_stored_under_the_fallback_voice()
     tm.synthesizer_provider = "cartesia"
     tm._cb_tasks = set()
     tm.fixed_line_voices = {"hi": tmmod.tts_voice_identity("cartesia", {"voice": "Riya", "model": "sonic-3"})}
+    tm._response_captures = {7: MagicMock()}
     bind(tm, "_TaskManager__on_synthesizer_fallback")
     config = {"provider": "sarvam", "provider_config": {"voice": "Priya", "voice_id": "priya", "model": "bulbul:v3"}}
     entry = MagicMock(provider="sarvam", model="bulbul:v3", config=config)
@@ -314,6 +315,8 @@ def test_clips_rendered_after_a_tts_switch_are_stored_under_the_fallback_voice()
     tm._TaskManager__on_synthesizer_fallback("hi", MagicMock(), MagicMock(), entry, RuntimeError("HTTP 429"))
 
     assert tm.fixed_line_voices == {"hi": tmmod.tts_voice_identity("sarvam", config["provider_config"], None)}
+    # The reply being learned was keyed by the failed voice, so the fallback's audio is not kept for it.
+    assert tm._response_captures == {}
 
 
 async def test_a_one_language_pool_is_left_alone_when_the_other_side_switches_language():

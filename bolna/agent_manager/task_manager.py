@@ -2398,6 +2398,7 @@ class TaskManager(BaseManager):
         )
         # Clips the fallback renders are its own, never stored under the voice that failed.
         self.fixed_line_voices[label] = self.__leg_voice_identity(entry.config)
+        self._response_captures.clear()
         self._cb_synthesizer_connect_reported = False
 
     def __setup_llm(self, llm_config, task_id=0):

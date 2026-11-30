@@ -178,7 +178,7 @@ class TranscriberPool:
         # Providers a label has moved off; they still count toward the call's usage and turn order.
         self.retired: list = []
         self.retire_tasks: set[asyncio.Task] = set()
-        # Labels whose current provider has already been reconnected once since it started serving.
+        # Labels whose current provider has been reconnected and has not transcribed anything since.
         self.reconnected_labels: set[str] = set()
         self.agent_context_source = None
 
@@ -319,6 +319,9 @@ class TranscriberPool:
                     if isinstance(packet, dict) and packet.get("data") == "transcriber_connection_closed":
                         # Names the provider that closed: the label may be served by another by the time it is read.
                         packet = {**packet, "transcriber": transcriber}
+                    elif isinstance(packet, dict) and isinstance(packet.get("data"), dict):
+                        # It is transcribing again, so its next drop is a new one and earns its own reconnect.
+                        self.reconnected_labels.discard(label)
                     self.output_queue.put_nowait(packet)
                     continue
                 data = packet.get("data") if isinstance(packet, dict) else None
@@ -624,10 +627,10 @@ class TranscriberPool:
     async def recover_active(self, error=None, closed=None) -> bool:
         """Bring the active language back after its connection died; False when the call should end.
 
-        Without a fallback the provider is reconnected as before. With one, a connection that had been working gets
-        a single reconnect, and a provider that never connected or failed again moves to the next fallback rather
-        than being retried: a capacity rejection would only repeat. `closed` is the provider that closed; a close
-        from one that no longer serves the active language needs no recovery.
+        Without a fallback the provider is reconnected. With one, a connection that had been working gets a single
+        reconnect per drop, and a provider that never connected, or dropped again before transcribing anything,
+        moves to the next fallback rather than being retried: a capacity rejection would only repeat. `closed` is
+        the provider that closed; a close from one that no longer serves the active language needs no recovery.
         """
         label = self.active_label
         if closed is not None and closed is not self.transcribers[label]:

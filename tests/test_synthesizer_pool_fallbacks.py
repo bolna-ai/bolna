@@ -263,3 +263,69 @@ async def test_a_voice_whose_socket_dropped_between_turns_for_good_moves_to_its_
     assert await next_audio(pool, stream) == b"bulbul:v3:Ji."
     assert switches == [("sonic-3", "bulbul:v3", "Max connection failures reached")]
     await pool.cleanup()
+
+
+async def test_a_reply_whose_closing_audio_does_not_say_the_llm_is_done_is_not_spoken_again():
+    primary, backup = FakeSynth("bulbul:v3"), FakeSynth("sonic-3")
+    pool, _ = await started_pool(primary, backup)
+    stream = pool.generate()
+
+    await pool.push(text("Theek hai,"))
+    await pool.push(text(" dhanyavaad.", last=True))
+    closing = await asyncio.wait_for(stream.__anext__(), timeout=1)
+    closing["meta_info"]["end_of_synthesizer_stream"] = True
+    pool.settle_open_turn(closing)
+    primary.fail(RuntimeError("socket dropped while the line was quiet"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert pool.synthesizers["hi"] is backup
+    assert backup.pushed == []
+    await pool.cleanup()
+
+
+async def test_a_language_switch_leaves_nothing_of_the_old_voices_turn_for_the_new_voices_fallback():
+    english, hindi, backup = FakeSynth("sonic-3", characters=500), FakeSynth("bulbul:v3"), FakeSynth("eleven_v3")
+    pool = SynthesizerPool(
+        {"en": english, "hi": hindi},
+        "en",
+        {},
+        lazy_legs=True,
+        fallbacks={"hi": [FallbackEntry("elevenlabs", backup.model, lambda: backup)]},
+    )
+    await pool.monitor_connection()
+
+    await pool.push(text("One moment please."))
+    await pool.switch("hi")
+    hindi.fail(RuntimeError("HTTP 429"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert pool.synthesizers["hi"] is backup
+    assert backup.pushed == []
+    assert pool.resent_characters == 0
+    await pool.cleanup()
+
+
+class LanguageFollowingSynth(FakeSynth):
+    def __init__(self, model):
+        super().__init__(model)
+        self.target_language = None
+
+    async def set_target_language(self, language):
+        self.target_language = language
+
+
+async def test_a_single_voice_with_fallbacks_still_follows_the_detected_language():
+    voice = LanguageFollowingSynth("bulbul:v3")
+    pool, _ = await started_pool(voice, FakeSynth("sonic-3"))
+    english, hindi = LanguageFollowingSynth("bulbul:v3"), LanguageFollowingSynth("bulbul:v3")
+    languages = SynthesizerPool({"en": english, "hi": hindi}, "en", {}, lazy_legs=True)
+
+    await pool.set_target_language("hi-IN")
+    await languages.set_target_language("hi-IN")
+
+    assert voice.target_language == "hi-IN"
+    # Each language of a multilingual agent keeps the voice it was configured with.
+    assert english.target_language is None
+    await pool.cleanup()

@@ -148,6 +148,14 @@ def test_an_entry_keeps_the_agents_settings_but_never_the_primarys_backend_or_mo
     assert entry_kwargs == {"run_id": "r", "llm_key": "openai-key"}
 
 
+def test_an_entry_on_a_model_that_needs_the_responses_api_for_tools_is_built_on_it():
+    llm_config = {"provider": "openai", "model": "gpt-4.1-mini", "max_tokens": 300, "temperature": 0.2}
+
+    config, _ = fallback_llm_arguments(llm_config, {}, {"provider": "openai", "model": "gpt-6-luna"}, None)
+
+    assert config["use_responses_api"] is True
+
+
 async def test_two_turns_failing_together_move_to_the_same_fallback_once():
     import asyncio
 

@@ -130,6 +130,12 @@ class SynthesizerPool:
     def abandon_open_turn(self):
         self.synthesizers[self.active_label].abandon_open_turn()
 
+    async def set_target_language(self, language):
+        """A single voice with fallbacks follows the detected language as it does outside a pool."""
+        set_language = getattr(self.synthesizers[self.active_label], "set_target_language", None)
+        if len(self.synthesizers) == 1 and set_language is not None:
+            await set_language(language)
+
     async def flush_synthesizer_stream(self):
         await self.synthesizers[self.active_label].flush_synthesizer_stream()
 
@@ -201,9 +207,13 @@ class SynthesizerPool:
     def settle_open_turn(self, message):
         """The turn's last audio has come back, so nothing of it is left to resend."""
         meta_info = message.get("meta_info") or {} if isinstance(message, dict) else {}
-        if not (meta_info.get("end_of_synthesizer_stream") and meta_info.get("end_of_llm_stream")):
+        if not self.open_turn or not meta_info.get("end_of_synthesizer_stream"):
             return
-        if self.open_turn and self.open_turn[0]["meta_info"].get("sequence_id") == meta_info.get("sequence_id"):
+        last_pushed = self.open_turn[-1]["meta_info"]
+        if last_pushed.get("sequence_id") != meta_info.get("sequence_id"):
+            return
+        # A voice's closing packet does not always say the LLM is done; the last text pushed does.
+        if meta_info.get("end_of_llm_stream") or last_pushed.get("end_of_llm_stream"):
             self.open_turn.clear()
 
     async def fail_over(self, label, error):
@@ -407,6 +417,8 @@ class SynthesizerPool:
                 logger.info(f"SynthesizerPool: cancelled generate task for '{old}'")
 
             self.active_label = label
+            # What was open belongs to the voice switched away from, and so does the count it started at.
+            self.open_turn.clear()
             self._gen_task = asyncio.create_task(self._run_generate(label))
             logger.info(f"SynthesizerPool: started generate task for '{label}'")
 
