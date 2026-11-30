@@ -81,7 +81,13 @@ from .interruption_manager import InterruptionManager
 from bolna.agent_types import *
 from bolna.providers import *
 from bolna.s2s import events as s2s_events
-from bolna.helpers.fallbacks import FallbackEntry, FallbackRecorder, ProviderUnhealthy, start_on_healthy
+from bolna.helpers.fallbacks import (
+    FallbackEntry,
+    FallbackRecorder,
+    ProviderUnhealthy,
+    configured_model,
+    start_on_healthy,
+)
 from bolna.llms.fallback_llm import (
     REASONING_SETTINGS,
     FallbackLLM,
@@ -2118,7 +2124,7 @@ class TaskManager(BaseManager):
     def __start_on_healthy(self, component, config, primary, entries):
         """Where one language of a transcriber or voice starts; a provider passed over is recorded as a fallback."""
         provider = config.get("provider") or config.get("model")
-        model = (config.get("provider_config") or config).get("model")
+        model = configured_model(config)
         own = FallbackEntry(provider, model, lambda: primary, config=config)
         start = start_on_healthy(own, entries, self.unhealthy_providers.get(component) or ())
         if start.entry is not own:
@@ -2126,7 +2132,7 @@ class TaskManager(BaseManager):
                 # Engines, as request logs name each voice.
                 failed_model, served_model = primary.get_engine(), start.instance.get_engine()
             else:
-                failed_model, served_model = getattr(primary, "model", None), start.entry.model
+                failed_model, served_model = model, start.entry.model
             self.fallback_recorder.record(
                 component,
                 {"provider": provider, "model": failed_model},
@@ -2149,8 +2155,8 @@ class TaskManager(BaseManager):
             entries.append(FallbackEntry(provider, entry.get("model"), build, config=entry))
         return entries
 
-    def __on_transcriber_fallback(self, label, failed, replacement, entry, error):
-        failed_info = {"provider": self.transcriber_provider, "model": getattr(failed, "model", None)}
+    def __on_transcriber_fallback(self, label, failed, replacement, entry, error, failed_config=None):
+        failed_info = {"provider": self.transcriber_provider, "model": configured_model(failed_config)}
         self.fallback_recorder.record(
             FallbackComponent.TRANSCRIBER,
             failed_info,
@@ -2375,7 +2381,7 @@ class TaskManager(BaseManager):
             entries.append(FallbackEntry(entry["provider"], model, build, config=entry))
         return entries
 
-    def __on_synthesizer_fallback(self, label, failed, replacement, entry, error):
+    def __on_synthesizer_fallback(self, label, failed, replacement, entry, error, failed_config=None):
         # The engine is what request logs name each voice by, so usage on either side of the switch matches them.
         failed_info = {"provider": self.synthesizer_provider, "model": failed.get_engine()}
         self.fallback_recorder.record(
@@ -2386,9 +2392,9 @@ class TaskManager(BaseManager):
             error=str(error) if error else None,
             replacement=replacement,
         )
-        # Health is kept under the model the voice's own turns report, which is not always its engine.
+        # Health is kept under the voice's configured model, as its own turns report it; usage under its engine.
         self.__spawn_health_report(
-            FallbackComponent.SYNTHESIZER, failed_info["provider"], getattr(failed, "model", None)
+            FallbackComponent.SYNTHESIZER, failed_info["provider"], configured_model(failed_config)
         )
         self.__set_synthesizer_identity(
             entry.provider,
@@ -2422,7 +2428,8 @@ class TaskManager(BaseManager):
 
     def __with_llm_fallbacks(self, llm):
         """The conversation LLM followed by the agent's fallback models, each built only when a turn needs it."""
-        fallbacks = self.llm_agent_config.get("fallbacks") or []
+        # Graph and knowledge-base agents keep their LLM settings one level down, under llm_config.
+        fallbacks = (self.llm_agent_config.get("llm_config") or self.llm_agent_config).get("fallbacks") or []
         if not fallbacks:
             return llm
         # Per-call backend for each entry, in the same order; a missing one leaves the provider's env defaults.
@@ -2459,12 +2466,14 @@ class TaskManager(BaseManager):
             passed_over=passed_over,
         )
 
-    def __on_llm_retry(self, error):
+    def __on_llm_retry(self, error, failed=None):
         """A failed attempt counts against the model even when its second try answers the turn."""
-        self.__spawn_health_report(FallbackComponent.LLM, self.llm_config.get("provider"), self.llm_config.get("model"))
+        failed = failed or {"provider": self.llm_config.get("provider"), "model": self.llm_config.get("model")}
+        self.__spawn_health_report(FallbackComponent.LLM, failed["provider"], failed["model"])
 
-    def __on_llm_fallback(self, error, entry, meta_info):
-        failed = {"provider": self.llm_config.get("provider"), "model": self.llm_config.get("model")}
+    def __on_llm_fallback(self, error, entry, meta_info, failed=None):
+        # A graph node on its own model names it; otherwise the agent's own LLM is the one that failed.
+        failed = failed or {"provider": self.llm_config.get("provider"), "model": self.llm_config.get("model")}
         skipped = isinstance(error, ProviderUnhealthy)
         if skipped:
             reason = FallbackReason.PROVIDER_UNHEALTHY
@@ -2576,7 +2585,7 @@ class TaskManager(BaseManager):
                 injected_cfg["opening_language"] = graph_opening_language(self.task_config)
             injected_cfg["execution_id"] = self.run_id
 
-            llm_agent = GraphAgent(injected_cfg)
+            llm_agent = GraphAgent(injected_cfg, wrap_llm=self.__with_llm_fallbacks)
             logger.info("Graph agent created with rag-proxy-server support")
         elif agent_type == "knowledgebase_agent":
             logger.info("Setting up knowledge agent with rag-proxy-server support")
@@ -2617,7 +2626,7 @@ class TaskManager(BaseManager):
             injected_cfg["language"] = self.language
             injected_cfg["execution_id"] = self.run_id
 
-            llm_agent = KnowledgeBaseAgent(injected_cfg)
+            llm_agent = KnowledgeBaseAgent(injected_cfg, wrap_llm=self.__with_llm_fallbacks)
             logger.info("Knowledge agent created with rag-proxy-server support")
         else:
             raise f"{agent_type} Agent type is not created yet"
@@ -6260,8 +6269,11 @@ class TaskManager(BaseManager):
         return tool
 
     def _component_model(self, kind):
-        """Model of the live transcriber/synthesizer. None where the provider has no model (azure ASR)."""
-        return getattr(self._active_tool(kind), "model", None)
+        """The configured model of the transcriber/synthesizer serving the call, the name the breaker knows it by."""
+        tool = self.tools.get(kind)
+        if isinstance(tool, (TranscriberPool, SynthesizerPool)):
+            return configured_model(tool.serving_config)
+        return configured_model(self.task_config["tools_config"].get(kind))
 
     async def _report_component_health(self, service, provider, process_latency_ms, connect_flag):
         """Per-turn ASR/TTS success for the shadow breaker, plus the connection latency once."""

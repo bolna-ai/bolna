@@ -63,7 +63,7 @@ async def started_pool(primary, *fallbacks):
         {},
         lazy_legs=True,
         fallbacks={"hi": [FallbackEntry("sarvam", synth.model, lambda synth=synth: synth) for synth in fallbacks]},
-        on_fallback=lambda label, failed, replacement, entry, error: switches.append(
+        on_fallback=lambda label, failed, replacement, entry, error, failed_config: switches.append(
             (failed.model, entry.model, str(error))
         ),
     )

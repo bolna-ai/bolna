@@ -624,6 +624,11 @@ class TranscriberPool:
             )
             return True
 
+    @property
+    def serving_config(self):
+        """The config of the provider serving the active language."""
+        return self._multilingual_config.get(self.active_label)
+
     async def recover_active(self, error=None, closed=None) -> bool:
         """Bring the active language back after its connection died; False when the call should end.
 
@@ -666,6 +671,7 @@ class TranscriberPool:
             while not failed.input_queue.empty():
                 replacement.input_queue.put_nowait(failed.input_queue.get_nowait())
             self.transcribers[label] = replacement
+            failed_config = self._multilingual_config.get(label)
             if entry.config is not None:
                 self._multilingual_config = {**self._multilingual_config, label: entry.config}
             self.reconnected_labels.discard(label)
@@ -675,7 +681,7 @@ class TranscriberPool:
             logger.warning(f"TranscriberPool: '{label}' moved to its next provider after: {error}")
             if self.on_fallback is not None:
                 try:
-                    self.on_fallback(label, failed, replacement, entry, error)
+                    self.on_fallback(label, failed, replacement, entry, error, failed_config)
                 except Exception as e:
                     logger.error(f"TranscriberPool: fallback callback failed: {e}")
             return True
