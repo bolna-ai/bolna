@@ -202,11 +202,14 @@ def _cleanup_target():
     tm.voicemail_handler = SimpleNamespace(cancel_task=lambda: None)
 
     output = SimpleNamespace(handle_interruption=AsyncMock())
-    synth = SimpleNamespace(handle_interruption=AsyncMock(), flush_synthesizer_stream=AsyncMock())
+    synth = SimpleNamespace(
+        handle_interruption=AsyncMock(), flush_synthesizer_stream=AsyncMock(), abandon_open_turn=MagicMock()
+    )
     inp = SimpleNamespace(
         welcome_message_played=MagicMock(return_value=True),
         reset_response_heard_by_user=MagicMock(),
         is_welcome_message_played=True,
+        is_audio_being_played_to_user=MagicMock(return_value=False),
     )
     tm.tools = {"output": output, "synthesizer": synth, "input": inp}
     tm._TaskManager__process_output_loop = AsyncMock()

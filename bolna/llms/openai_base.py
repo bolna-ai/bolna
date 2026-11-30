@@ -5,8 +5,8 @@ from typing import Optional
 
 from openai import BadRequestError, APIError
 
-from bolna.constants import is_reasoning_model
-from bolna.enums import ChatRole, ResponseStreamEvent, ResponseItemType, LogComponent, LogDirection
+from bolna.constants import IS_USER_ONLINE_MESSAGE, ROUTING_REASONING_ALLOWANCE, is_reasoning_model
+from bolna.enums import ChatRole, ReasoningEffort, ResponseStreamEvent, ResponseItemType, LogComponent, LogDirection
 from bolna.helpers.utils import (
     convert_to_request_log,
     compute_function_pre_call_message,
@@ -15,7 +15,8 @@ from bolna.helpers.utils import (
 )
 from .llm import BaseLLM
 from .message_models import MessageFormatAdapter, strip_internal_keys
-from .routing_stream import read_routing_stream
+from .routing_stream import read_routing_stream, responses_as_chat_chunks
+from .schema_forced_tool_call import force_tools_by_schema
 from .types import APIParams, LLMStreamChunk, LatencyData, FunctionCallPayload
 from bolna.helpers.function_calling_helpers import record_unresolved_tool_call, redacted_url, resolve_tool_name
 from bolna.helpers.logger_config import configure_logger
@@ -51,9 +52,17 @@ def _strip_server_injected_params(tools):
 def _new_items_start(messages):
     """Index of the first message after the last assistant message, where a chained request begins."""
     for i in range(len(messages) - 1, -1, -1):
-        if messages[i].get("role") == ChatRole.ASSISTANT:
+        # The "are you still there" nudge never went through the model, so it is not on the chain.
+        if (
+            messages[i].get("role") == ChatRole.ASSISTANT
+            and messages[i].get("message_category") != IS_USER_ONLINE_MESSAGE
+        ):
             return i + 1
     return 0
+
+
+def _system_prompt(messages):
+    return messages[0].get("content") if messages and messages[0].get("role") == ChatRole.SYSTEM else None
 
 
 def _last_assistant_turn_end(messages):
@@ -75,6 +84,15 @@ class OpenAICompatibleLLM(BaseLLM):
     # Both are set by subclasses whose self.model is a deployment name rather than the model itself.
     _request_log_model = None
     _model_family = None
+
+    # Set by subclasses whose backend cannot force tool_choice (SCHEMA_FORCED_TOOL_PROVIDERS).
+    _forces_tools_by_schema = False
+
+    # Set by subclasses whose router thinks on the Responses API (routes_thinking_on_responses).
+    _routes_on_responses = False
+
+    # The system prompt the Responses chain was built on; None until a request records one.
+    _chain_system_prompt = None
 
     # A reasoning summary streams ahead of the answer text, so it is opt-in: requesting one costs
     # time to first spoken token on a live call. Set from config by subclasses; None omits it.
@@ -320,6 +338,14 @@ class OpenAICompatibleLLM(BaseLLM):
                 logger.info("Pending tool call outputs missing, sending full context")
                 self.previous_response_id = None
                 chained = False
+        system_prompt = _system_prompt(messages)
+        if chained and self._chain_system_prompt is not None and system_prompt != self._chain_system_prompt:
+            # A chained request does not resend the system prompt, so a changed one needs the full context.
+            logger.info("System prompt changed since the chain began, sending full context")
+            self.previous_response_id = None
+            self._pending_call_ids = set()
+            chained = False
+        self._chain_system_prompt = system_prompt
         if chained:
             instructions, new_items = self._extract_new_input(messages)
             history_items = []
@@ -392,12 +418,37 @@ class OpenAICompatibleLLM(BaseLLM):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if self._routes_on_responses and model_args.get("reasoning_effort") not in (None, ReasoningEffort.NONE.value):
+            return await read_routing_stream(await self._route_responses(model_args), parsed_tools)
         if "reasoning_effort" in model_args:  # gpt-5 family fixes temperature, so leave it unset
             model_args.pop("temperature", None)
         else:
             model_args["temperature"] = 0.0
+        forced = force_tools_by_schema(model_args, reason_first=True) if self._forces_tools_by_schema else None
         stream, overflowed = await self._route_completion(model_args)
+        if forced:
+            stream = forced.stream(stream)
         return await read_routing_stream(stream, parsed_tools, overflowed)
+
+    async def _route_responses(self, model_args):
+        """Route on the Responses API: Chat Completions refuses tools beside a reasoning effort."""
+        _, input_items = MessageFormatAdapter.chat_to_responses_input(model_args["messages"])
+        create_kwargs = {
+            "model": model_args["model"],
+            "input": input_items,
+            "tools": MessageFormatAdapter.chat_tools_to_responses_tools(model_args["tools"]),
+            "tool_choice": MessageFormatAdapter.chat_tool_choice_to_responses(model_args["tool_choice"]),
+            "parallel_tool_calls": False,
+            "reasoning": {"effort": model_args["reasoning_effort"]},
+            "store": False,
+            "stream": True,
+        }
+        if model_args.get("service_tier"):
+            create_kwargs["service_tier"] = model_args["service_tier"]
+        cap = model_args.get("max_completion_tokens") or model_args.get("max_tokens")
+        if cap:
+            create_kwargs["max_output_tokens"] = cap + ROUTING_REASONING_ALLOWANCE
+        return responses_as_chat_chunks(await self._responses_client.responses.create(**create_kwargs))
 
     def invalidate_response_chain(self):
         self.previous_response_id = None

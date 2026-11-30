@@ -13,7 +13,10 @@ import time
 import json
 import uuid
 import copy
+import dataclasses
 import base64
+import difflib
+import unicodedata
 import pytz
 import websockets
 
@@ -27,6 +30,7 @@ from bolna.constants import (
     CHAT_WATCHDOG_TICK_S,
     DEFAULT_USER_ONLINE_MESSAGE,
     DEFAULT_USER_ONLINE_MESSAGE_TRIGGER_DURATION,
+    IS_USER_ONLINE_MESSAGE,
     DTMF_MESSAGE_PREFIX,
     DUPLICATE_RESPONSE_SIMILARITY,
     FILLER_DICT,
@@ -62,6 +66,8 @@ from bolna.constants import (
     WEBCALL_TTS_SAMPLE_RATE,
 )
 from bolna.helpers.function_calling_helpers import (
+    SSRFError,
+    outbound_connector,
     redacted_url,
     resolve_tool_name,
     trigger_api,
@@ -69,6 +75,7 @@ from bolna.helpers.function_calling_helpers import (
     prepare_api_request,
     validate_outbound_url,
 )
+from bolna.helpers.prompt_transcript import with_prompt_transcript
 from bolna.helpers.conversation_history import ConversationHistory
 from .base_manager import BaseManager
 from .interruption_manager import InterruptionManager
@@ -90,7 +97,7 @@ from bolna.enums import (
 from bolna.exceptions import BolnaComponentError, LLMError, SynthesizerError, TranscriberError
 from bolna.prompts import *
 from bolna.helpers.language_detector import LanguageDetector
-from bolna.helpers.language_switcher import LanguageSwitcher
+from bolna.helpers.jev_language_switcher import build_language_switcher
 from bolna.transcriber.transcriber_pool import TranscriberPool
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 from bolna.helpers.utils import (
@@ -102,6 +109,9 @@ from bolna.helpers.utils import (
     create_ws_data_packet,
     get_file_names_in_directory,
     get_raw_audio_bytes,
+    fixed_line_clip_key,
+    has_template_variables,
+    tts_voice_identity,
     is_valid_md5,
     get_required_input_types,
     format_messages,
@@ -113,23 +123,28 @@ from bolna.helpers.utils import (
     save_audio_file_to_s3,
     update_prompt_with_context,
     get_md5_hash,
+    pronunciation_dictionary_key,
     scalar_fields,
     static_node_audio_key,
+    static_node_ends_call,
+    graph_opening_language,
+    graph_opening_node,
     clean_json_string,
     wav_bytes_to_pcm,
     mp3_bytes_to_pcm,
     convert_to_request_log,
     yield_chunks_from_memory,
     process_task_cancellation,
-    audio_to_mulaw8k,
-    audio_to_pcm,
     pcm_to_ulaw,
     ulaw_to_pcm,
     format_error_message,
     enrich_context_with_time_variables,
 )
 from bolna.helpers.logger_config import configure_logger
-from ..helpers.mark_event_meta_data import MarkEventMetaData
+from ..helpers.mark_event_meta_data import MarkEventMetaData, PlaybackChunk
+from ..helpers.tts_audio_monitor import TtsAudioMonitor
+from ..helpers.tts_clips import clip_pieces, load_fixed_line_clip, recall_clip, render_clip, wire_seconds
+from ..helpers.tts_response_cache import Capture, TtsResponseCache
 from ..helpers.observable_variable import ObservableVariable
 from bolna.models import S2SConfig, WebSearchConfig, tts_render_settings
 from bolna.helpers.web_search import SEARCH_UNAVAILABLE, run_web_search
@@ -302,6 +317,8 @@ HANDOFF_CLIP_CACHE_MAX = 256
 # A routing rationale trails its decision by ~200ms. Teardown waits at most this long for one,
 # so a stalled routing stream delays the latency snapshot by this much and no more.
 ROUTING_TAIL_SETTLE_TIMEOUT = 1.0
+# A live welcome that sends no audio by then never sends its final mark either, so the call stops waiting on it.
+LIVE_WELCOME_AUDIO_TIMEOUT = 5.0
 
 _NON_NODE_RESPONSE_CATEGORIES = frozenset(
     {"is_user_online_message", "filler", "backchanneling", "agent_welcome_message", "handoff"}
@@ -341,6 +358,11 @@ def trailing_utterance_text(segments, gap_seconds=4.0):
     return " ".join(reversed(tail)).strip()
 
 
+def streams_pipeline(turn_based_conversation, enforce_streaming):
+    """Live calls always stream; turn-based chats stream only when enforced."""
+    return enforce_streaming or not turn_based_conversation
+
+
 class TaskManager(BaseManager):
     # Class-level default on purpose: __process_output_loop reads this for EVERY call (including
     # single-language ones), so an instance-only assignment that ever landed in a conditional
@@ -369,6 +391,14 @@ class TaskManager(BaseManager):
         self.kwargs = kwargs
         self.kwargs["task_manager_instance"] = self
         self.provider_api_keys = self.kwargs.pop("provider_api_keys", None) or {}
+        # scope, min_plays, max_age_days and the record_play counter for replaying repeated replies.
+        self.tts_response_cache_config = self.kwargs.pop("tts_response_cache", None)
+        self.tts_response_cache = None
+        self._response_captures = {}
+        self._synth_pushed_sequences = set()
+        self._replayed_reply_keys = set()
+        # Characters played from stored audio instead of being synthesized: billed, but not rendered.
+        self.synthesizer_cached_characters = 0
         # Optional load-signal callback (set by the caller only for PTU-served calls).
         self.on_turn_usage = kwargs.get("on_turn_usage")
         # Fired instead of on_turn_usage when another backend served the turn.
@@ -401,7 +431,9 @@ class TaskManager(BaseManager):
         # User utterance behind that turn — lets the gate tell a re-finalized ASR turn from a new
         # one the LLM happened to answer identically.
         self._last_spoken_user_input = None
-        self._pending_user_input = None  # (turn_id, text) of the turn being answered
+        # (turn_id, text, fresh) of the turn being answered. fresh means nothing was in flight when
+        # the caller's final arrived, so the reply answers new speech rather than regenerating one.
+        self._pending_user_input = None
 
         self.task_config = task
 
@@ -410,6 +442,7 @@ class TaskManager(BaseManager):
         self.synthesizer_voice_id = None
         self.synthesizer_model = None
         self.synthesizer_render_settings = ""
+        self.synthesizer_pronunciation_key = None
         self.transfer_call_params = self.kwargs.get("transfer_call_params", None)
 
         if task["tools_config"].get("api_tools", None) is not None:
@@ -494,6 +527,7 @@ class TaskManager(BaseManager):
         self._hangup_processing = False
         self.dtmf_events: list[dict] = []
         self.non_fatal_llm_error_events: list[dict] = []
+        self.non_fatal_synthesizer_error_events: list[dict] = []
         self._agent_end_timestamps: dict = {}
         self.hangup_message_queued = False
         self._end_of_conversation_in_progress = False
@@ -503,8 +537,10 @@ class TaskManager(BaseManager):
         self._hangup_cancelled = False
         self._end_call_tool_call_id = None
         self._end_call_hangup_task = None
+        self._trunk_transfer_refused = False
         self._turn_audio_flushed = asyncio.Event()
         self._turn_audio_flushed.set()
+        self.turn_audio_flush_claims = 0
         self._turn_eos_forwarded = False
         self.hangup_mark_event_timeout = 10
 
@@ -574,10 +610,12 @@ class TaskManager(BaseManager):
 
             self.__setup_input_handlers(turn_based_conversation, input_queue, self.should_record)
         self.__setup_output_handlers(turn_based_conversation, output_queue)
+        self.tts_audio_monitor = TtsAudioMonitor(self.sampling_rate)
 
         self.first_message_task_new = asyncio.create_task(self.message_task_new())
 
         self.conversation_history = ConversationHistory(conversation_history)
+        self.conversation_history.current_node = self.graph_node
         self.label_flow = []
 
         # Setup IO SERVICE, TRANSCRIBER, LLM, SYNTHESIZER
@@ -617,6 +655,8 @@ class TaskManager(BaseManager):
         self._response_turn_id = 0
         self._turn_msg_map = {}  # turn_id → assistant message dict ref in _messages
         self._pending_assistant_history = {}  # sequence_id -> {content, turn_id, response_uid}
+        # response_uid -> the text the synthesizer rendered before a request of that reply failed
+        self._rendered_before_failure = {}
 
         # Language detection
         self.language_detector = LanguageDetector(self.task_config["task_config"], run_id=self.run_id)
@@ -632,6 +672,7 @@ class TaskManager(BaseManager):
         self.http_transcriber_duration = 0
         self.synthesizer_characters = 0
         self.ended_by_assistant = False
+        self._caller_on_line_at_hangup = False
         # False until the caller's own words land in conversation history as a user turn.
         # Synthetic user turns (silence nudges, injected prompts) deliberately do not set it,
         # so a call where only the agent ever spoke stays False.
@@ -641,10 +682,9 @@ class TaskManager(BaseManager):
         # Tasks
         self.extracted_data = None
         self.summarized_data = None
-        self.stream = (
-            self.task_config["tools_config"]["synthesizer"] is not None
-            and self.task_config["tools_config"]["synthesizer"]["stream"]
-        ) and (self.enforce_streaming or not self.turn_based_conversation)
+        self.stream = self.task_config["tools_config"]["synthesizer"] is not None and streams_pipeline(
+            self.turn_based_conversation, self.enforce_streaming
+        )
 
         self.is_local = False
         self.llm_config = None
@@ -744,6 +784,10 @@ class TaskManager(BaseManager):
         # Handoff clips pre-rendered per language on that language's OWN voice (text and
         self.handoff_audio_cache = {}
         self.handoff_prewarm_task = None
+        # Voice digest per synthesizer pool label (None for a single synthesizer), keying stored fixed-line clips.
+        self.fixed_line_voices = {}
+        # Message categories whose configured text is the same on every call, so its clip can be stored.
+        self.fixed_line_categories = set()
         # In-flight speculative follow-up generation;
         # single slot is safe because decisions are serialized by language_switch_lock.
         self._spec_followup_task = None
@@ -787,10 +831,15 @@ class TaskManager(BaseManager):
             self.check_user_online_message_config = self.conversation_config.get(
                 "check_user_online_message", DEFAULT_USER_ONLINE_MESSAGE
             )
+            if not has_template_variables(self.check_user_online_message_config):
+                self.fixed_line_categories.add(IS_USER_ONLINE_MESSAGE)
+            self.user_online_message_in_llm_history = self.conversation_config.get(
+                "user_online_message_in_llm_history", False
+            )
             if self.check_user_online_message_config and self.context_data:
                 if isinstance(self.check_user_online_message_config, dict):
                     self.check_user_online_message_config = {
-                        lang: update_prompt_with_context(msg, self.context_data)
+                        lang: update_prompt_with_context(msg, self.context_data, lang)
                         for lang, msg in self.check_user_online_message_config.items()
                     }
                 else:
@@ -833,6 +882,8 @@ class TaskManager(BaseManager):
                     """
 
                 self.call_hangup_message_config = self.conversation_config.get("call_hangup_message", None)
+                if not has_template_variables(self.call_hangup_message_config):
+                    self.fixed_line_categories.add("agent_hangup")
                 if self.call_hangup_message_config and self.context_data and not self.is_web_based_call:
                     if isinstance(self.call_hangup_message_config, dict):
                         self.call_hangup_message_config = {
@@ -880,12 +931,15 @@ class TaskManager(BaseManager):
                     )
                     logger.info("end_call tool active as primary hangup")
                 elif self.__is_graph_agent():
-                    # a node opting in via function_call="end_call" needs the tool regardless of the hangup toggle
+                    # a node opting in via function_call="end_call" needs the tool regardless of the hangup toggle;
+                    # a static node never runs a model, so it never needs it
                     llm_config = self.task_config["tools_config"]["llm_agent"].get("llm_config", {}) or {}
                     end_call_nodes = [
                         n.get("id")
                         for n in (llm_config.get("nodes") or [])
-                        if n.get("function_call") == END_CALL_FUNCTION_PREFIX and n.get("id")
+                        if n.get("function_call") == END_CALL_FUNCTION_PREFIX
+                        and n.get("id")
+                        and n.get("node_type") != NodeType.STATIC
                     ]
                     if end_call_nodes:
                         self.kwargs["api_tools"] = _inject_end_call_tool(
@@ -912,7 +966,6 @@ class TaskManager(BaseManager):
                 if self.max_silence_repeats is None:
                     self.max_silence_repeats = DEFAULT_MAX_SILENCE_REPEATS
                 self._silence_repeats_sent = 0
-                self._silence_period = None
 
                 # Handling accidental interruption
                 self.number_of_words_for_interruption = self.conversation_config.get(
@@ -981,7 +1034,7 @@ class TaskManager(BaseManager):
 
         # Language switching, gated per call by the LANGUAGE_SWITCH feature flag
         # (tools_config["llm_language_switch"], see __language_switch_enabled):
-        #   enabled  → dedicated Switch LLM driven by the unbiased Saaras v3
+        #   enabled  → dedicated Switch LLM driven by the unbiased Saaras v4
         #              detector (handle_language_switch); the main LLM carries
         #              no switch tool.
         #   disabled → legacy flow: switch_language tool on the main LLM + the
@@ -1013,11 +1066,19 @@ class TaskManager(BaseManager):
         # self.__setup_tasks(llm)
 
         # setting llm
+        self.opening_node = None
         if self.llm_config is not None:
-            llm = self.__setup_llm(self.llm_config, task_id)
+            agent_type = self.llm_agent_config.get("agent_type", "simple_llm_agent")
+            # Graph and knowledge-base agents build their own LLM; one built here would never be used or closed.
+            builds_own_llm = self.task_config["task_type"] == "conversation" and agent_type in (
+                "graph_agent",
+                "knowledgebase_agent",
+            )
+            llm = None if builds_own_llm else self.__setup_llm(self.llm_config, task_id)
             # Setup tasks
-            agent_params = {"llm": llm, "agent_type": self.llm_agent_config.get("agent_type", "simple_llm_agent")}
+            agent_params = {"llm": llm, "agent_type": agent_type}
             self.__setup_tasks(**agent_params)
+            self._arm_opening_node()
 
         elif self.__is_multiagent():
             # Setup task for multiagent conversation
@@ -1165,8 +1226,10 @@ class TaskManager(BaseManager):
             try:
                 # ``target_url`` is user-controlled only on the direct fallback path;
                 # the dispatch URL is operator-set env config and may be internal.
+                connector = None
                 if not dispatch_url:
                     await validate_outbound_url(target_url)
+                    connector = outbound_connector(target_url)
                 convert_to_request_log(
                     str(payload),
                     meta_info,
@@ -1176,7 +1239,9 @@ class TaskManager(BaseManager):
                     run_id=self.run_id,
                     tool_name=webhook_tool_name,
                 )
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with aiohttp.ClientSession(
+                    connector=connector, timeout=aiohttp.ClientTimeout(total=10)
+                ) as session:
                     # allow_redirects=False: a redirect hop is not re-validated and would
                     # reopen the SSRF path past the pre-flight check above.
                     async with session.post(target_url, json=payload, allow_redirects=False) as response:
@@ -1197,6 +1262,10 @@ class TaskManager(BaseManager):
                             status_code=response.status,
                             content_type=response.headers.get("Content-Type"),
                         )
+            except SSRFError as exc:
+                # The reason names the resolved address; the recorded detail is shown to the customer.
+                logger.warning(f"pre_call_webhook to {target_url} blocked: {exc}")
+                self._finalize_api_call_detail(api_call_detail, error="blocked by outbound URL policy")
             except Exception as exc:
                 logger.warning(f"pre_call_webhook to {target_url} failed (ignored): {exc}")
                 self._finalize_api_call_detail(api_call_detail, error=exc)
@@ -1286,6 +1355,11 @@ class TaskManager(BaseManager):
     @history.setter
     def history(self, value):
         self.conversation_history._messages = value
+
+    def graph_node(self):
+        """The node a graph agent is on now; None for any other agent."""
+        agent = getattr(self, "tools", {}).get("llm_agent")
+        return agent.current_node_id if isinstance(agent, GraphAgent) else None
 
     @property
     def interim_history(self):
@@ -1377,6 +1451,24 @@ class TaskManager(BaseManager):
                 llm.cancel_in_flight_response()
         except Exception as e:
             logger.debug(f"cancel_in_flight_response failed: {e}")
+
+    def _arm_opening_node(self):
+        """The static start node that opened the call keeps its own silence repeat and barge-in threshold
+        from the opening, not only once routing first lands on it."""
+        self.opening_node = graph_opening_node(self.task_config)
+        if self.opening_node:
+            self.repeat_after_silence_seconds = self.opening_node.get("repeat_after_silence_seconds")
+            self._apply_node_interruption_threshold(self.opening_node)
+
+    def __opening_node_ends_call(self) -> bool:
+        """An end_call opening node hangs up once its message has played. A hangup already under way keeps
+        its own reason, and an opening that sent no audio leaves the node to speak on the caller's turn."""
+        return (
+            self.opening_node is not None
+            and static_node_ends_call(self.opening_node)
+            and not (self.hangup_triggered or self._end_call_in_progress or self.conversation_ended)
+            and bool(self.tools["output"].get_welcome_message_sent_ts())
+        )
 
     def _apply_node_interruption_threshold(self, node):
         """A node may override the call-level word threshold; None inherits it. Written to both
@@ -1542,6 +1634,8 @@ class TaskManager(BaseManager):
                     input_kwargs["ws_context_data"] = self.context_data
                     input_kwargs["agent_config"] = {"tasks": [self.task_config]}
             self.tools["input"] = input_handler_class(**input_kwargs)
+            if isinstance(self.tools["input"], FreeSwitchInputHandler):
+                self._attach_freeswitch_input()
             if (
                 not turn_based_conversation
                 and self.task_config["tools_config"]["input"]["provider"] in SUPPORTED_INPUT_TELEPHONY_HANDLERS
@@ -1554,6 +1648,11 @@ class TaskManager(BaseManager):
             # BaseException") and hides which provider was unsupported — this exact failure
             # masked the missing-freeswitch-handler case when a PyPI bolna shadowed the branch
             raise ValueError(f"Unsupported input provider: {self.task_config['tools_config']['input']['provider']}")
+
+    def _attach_freeswitch_input(self):
+        """/process_transfer needs a call id; the trunk backend keys a transfer on execution_id, so the run id stands in."""
+        recipient_data = (self.context_data or {}).get("recipient_data") or {}
+        self.tools["input"].call_sid = recipient_data.get("call_sid") or self.run_id
 
     async def __await_stream_sid(self, timeout=10.0):
         """Wait for the carrier's stream id and hand it to the output handler.
@@ -1623,6 +1722,22 @@ class TaskManager(BaseManager):
             audio_chunk = self.preloaded_welcome_audio if self.preloaded_welcome_audio else None
             if meta_info["text"] == "":
                 audio_chunk = None
+
+            if audio_chunk is None and text and text.strip():
+                # Pre-generation failed upstream; synthesize live so the call doesn't start silent.
+                logger.info("No preloaded welcome audio; synthesizing welcome message live")
+                meta_info["cached"] = False
+                self.conversation_history.append_welcome_message(text)
+                await self._synthesize(create_ws_data_packet(text, meta_info=meta_info))
+                await asyncio.sleep(LIVE_WELCOME_AUDIO_TIMEOUT)
+                if (
+                    not self.tools["output"].get_welcome_message_sent_ts()
+                    and not self.tools["input"].welcome_message_played()
+                ):
+                    # Transcripts are held until the welcome plays; release them rather than wait for the stall hangup.
+                    logger.warning(f"Live welcome sent no audio in {LIVE_WELCOME_AUDIO_TIMEOUT}s; marking it played")
+                    self.tools["input"].is_welcome_message_played = True
+                return
 
             # Convert to ulaw for Asterisk/sip-trunk provider (cached welcome is PCM)
             if self.tools["output"].get_provider() == TelephonyProvider.SIP_TRUNK.value and audio_chunk:
@@ -1775,6 +1890,12 @@ class TaskManager(BaseManager):
         self.transcriber_provider = None
         self.synthesizer_provider = None
         self.synthesizer_voice = None
+        # The agent's language lives on its transcriber config; a chat builds no transcriber, so read it as a call does.
+        transcriber_config = self.task_config["tools_config"].get("transcriber") or {}
+        if transcriber_config.get("multilingual"):
+            self.language = transcriber_config.get("active") or DEFAULT_LANGUAGE_CODE
+        else:
+            self.language = transcriber_config.get("language") or DEFAULT_LANGUAGE_CODE
         if self.task_config["tools_config"].get("llm_agent") is not None and llm_config is not None:
             llm_config["buffer_size"] = (self.task_config["tools_config"].get("synthesizer") or {}).get("buffer_size")
 
@@ -1833,15 +1954,15 @@ class TaskManager(BaseManager):
                         elif provider in (WEB_BASED_CALL_PROVIDER, TelephonyProvider.FREESWITCH.value):
                             cfg["encoding"] = "linear16"
                             cfg["sampling_rate"] = 16000
-                        if self.turn_based_conversation:
-                            cfg["stream"] = True if self.enforce_streaming else False
+                        cfg["stream"] = streams_pipeline(self.turn_based_conversation, self.enforce_streaming)
 
                         if "provider" in cfg:
                             cls = SUPPORTED_TRANSCRIBER_PROVIDERS.get(cfg["provider"])
                         else:
                             cls = SUPPORTED_TRANSCRIBER_MODELS.get(cfg["model"])
                         leg_kwargs = self.__pool_leg_kwargs(self.kwargs, "transcriber_key", cfg.get("provider"))
-                        transcribers[label] = cls(provider, **cfg, **leg_kwargs)
+                        # Runtime kwargs win over the saved config, which may carry the same key.
+                        transcribers[label] = cls(provider, **{**cfg, **leg_kwargs})
 
                         if label == active_label:
                             self.transcriber_provider = cfg.get("provider", cfg.get("model"))
@@ -1851,14 +1972,10 @@ class TaskManager(BaseManager):
                         "language_switch_lid_provider"
                     ) or os.getenv("LID_PROVIDER", "sarvam")
                     lid_config = {"telephony_provider": provider}
-                    # Sarvam-only model override (language_switch_saaras_v4_lid flag).
-                    lid_model = self.task_config.get("tools_config", {}).get("language_switch_lid_model")
-                    if lid_model:
-                        lid_config["sarvam_model"] = lid_model
                     switch_enabled = self.__language_switch_enabled()
                     if switch_enabled:
-                        # language_switch_llm (from the azure flag) overrides the model; absent → default.
-                        self.language_switcher = LanguageSwitcher(
+                        # language_switch_llm (azure or jev flag) overrides the model; absent → default.
+                        self.language_switcher = build_language_switcher(
                             available_labels=list(transcribers.keys()),
                             run_id=self.run_id,
                             model=self.task_config.get("tools_config", {}).get("language_switch_llm"),
@@ -1878,12 +1995,13 @@ class TaskManager(BaseManager):
                         lid_provider=LID_PROVIDER,
                         lid_config=lid_config,
                         on_lid_switch=None if switch_enabled else self.switch_language,
+                        lazy_legs=True,
                     )
                     logger.info(
                         f"TranscriberPool created with labels={list(transcribers.keys())}, "
                         f"active='{active_label}', language_switch_enabled={switch_enabled}, "
-                        f"lid_provider={LID_PROVIDER!r}, lid_model={lid_model or 'default'}, "
-                        f"legacy_lid_heuristic={not switch_enabled}"
+                        f"lid_provider={LID_PROVIDER!r}, "
+                        f"legacy_lid_heuristic={not switch_enabled}, lazy_legs={self.tools['transcriber'].lazy_legs}"
                     )
                     if switch_enabled:
                         # Idle-flush fallback: recovers the stuck-language deadlock where
@@ -1919,16 +2037,17 @@ class TaskManager(BaseManager):
                     transcriber_config["model"] in SUPPORTED_TRANSCRIBER_MODELS.keys()
                     or transcriber_config["provider"] in SUPPORTED_TRANSCRIBER_PROVIDERS.keys()
                 ):
-                    if self.turn_based_conversation:
-                        transcriber_config["stream"] = True if self.enforce_streaming else False
-                        logger.info(
-                            f"transcriber stream={transcriber_config['stream']} enforce_streaming={self.enforce_streaming}"
-                        )
+                    transcriber_config["stream"] = streams_pipeline(
+                        self.turn_based_conversation, self.enforce_streaming
+                    )
+                    logger.info(
+                        f"transcriber stream={transcriber_config['stream']} enforce_streaming={self.enforce_streaming}"
+                    )
                     if "provider" in transcriber_config:
                         transcriber_class = SUPPORTED_TRANSCRIBER_PROVIDERS.get(transcriber_config["provider"])
                     else:
                         transcriber_class = SUPPORTED_TRANSCRIBER_MODELS.get(transcriber_config["model"])
-                    self.tools["transcriber"] = transcriber_class(provider, **transcriber_config, **self.kwargs)
+                    self.tools["transcriber"] = transcriber_class(provider, **{**transcriber_config, **self.kwargs})
         except Exception as e:
             logger.error(f"Something went wrong with starting transcriber {e}")
 
@@ -1978,11 +2097,14 @@ class TaskManager(BaseManager):
 
                     if self.turn_based_conversation:
                         cfg["audio_format"] = "mp3"
-                        cfg["stream"] = True if self.enforce_streaming else False
+                    cfg["stream"] = streams_pipeline(self.turn_based_conversation, self.enforce_streaming)
 
                     cls = SUPPORTED_SYNTHESIZER_MODELS.get(provider_name)
                     leg_kwargs = self.__pool_leg_kwargs(synthesizer_kwargs, "synthesizer_key", provider_name)
                     synthesizers[label] = cls(**cfg, **provider_config, **leg_kwargs, caching=caching)
+                    self.fixed_line_voices[label] = tts_voice_identity(
+                        provider_name, provider_config, cfg.get("pronunciation_rules")
+                    )
 
                 # Use active synth's provider/voice for logging metadata, and buffer_size
                 # Note that in the current state, buffer_size of other synth configs is ignored
@@ -1994,7 +2116,11 @@ class TaskManager(BaseManager):
                 self.synthesizer_voice = active_cfg.get("provider_config", {}).get("voice", "unknown")
 
                 self.tools["synthesizer"] = SynthesizerPool(
-                    synthesizers=synthesizers, active_label=active_label, multilingual_config=multilingual
+                    synthesizers=synthesizers,
+                    active_label=active_label,
+                    multilingual_config=multilingual,
+                    lazy_legs=True,
+                    record_event=self.__record_lid_event,
                 )
 
                 logger.info(f"SynthesizerPool created with labels={list(synthesizers.keys())}, active='{active_label}'")
@@ -2022,11 +2148,18 @@ class TaskManager(BaseManager):
             self.synthesizer_voice_id = provider_config.get("voice_id")
             self.synthesizer_model = provider_config.get("model")
             self.synthesizer_render_settings = tts_render_settings(self.synthesizer_provider, provider_config)
+            self.synthesizer_pronunciation_key = pronunciation_dictionary_key(
+                self.synthesizer_provider,
+                provider_config,
+                synth_config.get("pronunciation_rules"),
+                on_platform_key=not self.kwargs.get("synthesizer_key"),
+            )
+            self.fixed_line_voices[None] = tts_voice_identity(
+                self.synthesizer_provider, provider_config, synth_config.get("pronunciation_rules")
+            )
             if self.turn_based_conversation:
                 synth_config["audio_format"] = "mp3"  # Hard code mp3 if we're connected through dashboard
-                synth_config["stream"] = (
-                    True if self.enforce_streaming else False
-                )  # Hardcode stream to be False as we don't want to get blocked by a __listen_synthesizer co-routine
+            synth_config["stream"] = streams_pipeline(self.turn_based_conversation, self.enforce_streaming)
 
             # Telephony providers expect mulaw@8000Hz — force use_mulaw regardless of the
             # server-side kwarg (it defaults to False and only covers some synths), mirroring
@@ -2055,6 +2188,7 @@ class TaskManager(BaseManager):
                 self.kwargs.pop("llm_key", None)
                 self.kwargs.pop("base_url", None)
                 self.kwargs.pop("api_version", None)
+                self.kwargs.pop("openai_model_endpoints", None)
 
                 if self._is_summarization_task() or self._is_extraction_task():
                     llm_config["model"] = LLM_DEFAULT_CONFIGS["summarization"]["model"]
@@ -2109,7 +2243,13 @@ class TaskManager(BaseManager):
                 injected_cfg["routing_reasoning_effort"] = self.kwargs["routing_reasoning_effort"]
             if "routing_max_tokens" in self.kwargs:
                 injected_cfg["routing_max_tokens"] = self.kwargs["routing_max_tokens"]
-            for key in ("routing_llm_key", "routing_base_url", "routing_api_version"):
+            for key in (
+                "routing_llm_key",
+                "routing_base_url",
+                "routing_api_version",
+                "node_llm_credentials",
+                "openai_model_endpoints",
+            ):
                 if self.kwargs.get(key) is not None:
                     injected_cfg[key] = self.kwargs[key]
             # Set when the caller serves the conversation LLM from a different backend than the agent's own.
@@ -2122,7 +2262,14 @@ class TaskManager(BaseManager):
                 injected_cfg["compact_threshold"] = self.llm_config["compact_threshold"]
             injected_cfg["buffer_size"] = self.task_config["tools_config"]["synthesizer"].get("buffer_size")
             injected_cfg["language"] = self.language
+            # Same checks that set up the transcriber and synthesizer language pools.
+            transcriber_config = self.task_config["tools_config"].get("transcriber") or {}
+            injected_cfg["multilingual"] = bool(transcriber_config.get("multilingual")) or (
+                "multilingual" in self.task_config["tools_config"]["synthesizer"]
+            )
             injected_cfg["turn_based_conversation"] = self.turn_based_conversation
+            if llm_config.get("static_start_opening"):
+                injected_cfg["opening_language"] = graph_opening_language(self.task_config)
             injected_cfg["execution_id"] = self.run_id
 
             llm_agent = GraphAgent(injected_cfg)
@@ -2156,12 +2303,15 @@ class TaskManager(BaseManager):
                 injected_cfg["service_tier"] = self.kwargs["service_tier"]
             if "overflow_llm" in self.kwargs:
                 injected_cfg["overflow_llm"] = self.kwargs["overflow_llm"]
+            if "openai_model_endpoints" in self.kwargs:
+                injected_cfg["openai_model_endpoints"] = self.kwargs["openai_model_endpoints"]
             if self.llm_config.get("use_responses_api"):
                 injected_cfg["use_responses_api"] = True
             if self.llm_config.get("compact_threshold"):
                 injected_cfg["compact_threshold"] = self.llm_config["compact_threshold"]
             injected_cfg["buffer_size"] = self.task_config["tools_config"]["synthesizer"].get("buffer_size")
             injected_cfg["language"] = self.language
+            injected_cfg["execution_id"] = self.run_id
 
             llm_agent = KnowledgeBaseAgent(injected_cfg)
             logger.info("Knowledge agent created with rag-proxy-server support")
@@ -2213,6 +2363,11 @@ class TaskManager(BaseManager):
 
         agent_type = (self.task_config["tools_config"].get("llm_agent") or {}).get("agent_type", "simple_llm_agent")
         self.is_local = local
+        if self.tts_response_cache_config and self._is_conversation_task():
+            self.tts_response_cache = TtsResponseCache(**self.tts_response_cache_config, local=local)
+            wire_format = self.__fixed_line_wire_format()
+            for voice_identity in self.fixed_line_voices.values() if wire_format else ():
+                self.tts_response_cache.warm(self.tts_response_cache.prefix(voice_identity, wire_format))
         if task_id == 0:
             if (
                 self.context_data
@@ -2261,6 +2416,8 @@ class TaskManager(BaseManager):
                 self.context_data,
                 self.timezone,
                 self.is_web_based_call,
+                self.language,
+                self.language,
             )
 
             notes = ""
@@ -2289,6 +2446,8 @@ class TaskManager(BaseManager):
                     self.context_data,
                     self.timezone,
                     self.is_web_based_call,
+                    lang_code,
+                    self.language,
                 )
                 notes = ""
                 if self._is_conversation_task() and self.use_fillers:
@@ -2350,6 +2509,23 @@ class TaskManager(BaseManager):
         # if index != -1:
         #     text_chunk = text_chunk[index+2:]
         return text_chunk
+
+    def pending_assistant_for_response(self, response_uid):
+        """(sequence_id, staged entry) of a reply still staged; (None, None) when it is not."""
+        for sequence_id, staged in self._pending_assistant_history.items():
+            if staged["response_uid"] == response_uid:
+                return sequence_id, staged
+        return None, None
+
+    def sent_text_for_response(self, response_uid):
+        """The LLM text of a reply, staged or already in history; empty when unknown."""
+        staged = self.pending_assistant_for_response(response_uid)[1]
+        if staged:
+            return str(staged["content"]).strip()
+        for msg in reversed(self.conversation_history.messages):
+            if msg.get("role") == "assistant" and msg.get("response_uid") == response_uid:
+                return (msg.get("content") or "").strip()
+        return ""
 
     def update_transcript_for_interruption(self, original_stream, heard_text):
         """Trim original response to match what was actually heard."""
@@ -2504,6 +2680,24 @@ class TaskManager(BaseManager):
             or (self.execute_function_call_task is not None and not self.execute_function_call_task.done()),
         }
 
+    def raw_heard_text(self, response_uid, turn_id):
+        """The ACKed text accumulated for a reply, unstripped so a tail can be joined at the spoken boundary.
+        A None id falls back to that store's last heard id."""
+        input_handler = self.tools["input"]
+        sources = (
+            (input_handler, "response_heard_by_response", response_uid, "last_heard_response_uid"),
+            (input_handler, "response_heard_by_turn", turn_id, "last_heard_turn_id"),
+            (self.mark_event_meta_data, "heard_text_by_response", response_uid, "last_heard_response_uid"),
+            (self.mark_event_meta_data, "heard_text_by_turn", turn_id, "last_heard_turn_id"),
+        )
+        for owner, store_name, key, last_heard_name in sources:
+            if key is None:
+                key = getattr(owner, last_heard_name, None)
+            text = getattr(owner, store_name, {}).get(key) if key is not None else None
+            if text and text.strip():
+                return text
+        return ""
+
     def estimate_played_text_for_time(self, pending_chunks, actual_play_time):
         """Credit whole chunks that fit in actual_play_time, then a word-trimmed proportional
         slice of the chunk the clock lands in."""
@@ -2512,25 +2706,72 @@ class TaskManager(BaseManager):
         for chunk in pending_chunks:
             if cumulative_duration >= actual_play_time:
                 break
-            chunk_duration = chunk["duration"]
+            chunk_duration = chunk.duration
             if cumulative_duration + chunk_duration <= actual_play_time:
-                played_text.append(chunk["text"])
+                played_text.append(chunk.text)
             else:
                 remaining_time = actual_play_time - cumulative_duration
                 proportion = remaining_time / chunk_duration if chunk_duration > 0 else 0
-                char_count = int(len(chunk["text"]) * proportion)
-                partial_text = chunk["text"][:char_count]
-                if partial_text and char_count < len(chunk["text"]):
+                char_count = int(len(chunk.text) * proportion)
+                partial_text = chunk.text[:char_count]
+                if partial_text and char_count < len(chunk.text):
                     partial_text = self._trim_partial_to_complete_words(partial_text)
                 if partial_text:
                     played_text.append(partial_text)
             cumulative_duration += chunk_duration
         return "".join(played_text)
 
-    async def sync_history(self, mark_events_data, interruption_processed_at, extend_with_playback_estimate=False):
+    @staticmethod
+    def _playback_chunks(marks):
+        """Marks as the playback estimate reads them. A request's closing mark (`closing_pause_ms` set) carries the
+        text of the whole request, and its speech ended that many ms of pause before the mark: the text is placed
+        there at zero length, so a clock inside the pause credits the whole request."""
+        chunks = []
+        for mark_data in marks:
+            chunk = PlaybackChunk(
+                text=mark_data.get("text_synthesized") or "",
+                duration=mark_data.get("duration", 0),
+                sent_ts=mark_data.get("sent_ts") or 0,
+            )
+            pause_ms = mark_data.get("closing_pause_ms")
+            if chunk.text and pause_ms is not None:
+                pause, moved = pause_ms / 1000, 0.0
+                while pause > 0 and chunks and not chunks[-1].text:
+                    last = chunks.pop()
+                    taken = min(pause, last.duration)
+                    pause, moved = pause - taken, moved + taken
+                    if taken < last.duration:
+                        chunks.append(dataclasses.replace(last, duration=last.duration - taken))
+                        break
+                chunks.append(dataclasses.replace(chunk, duration=0))
+                chunk = dataclasses.replace(chunk, text="", duration=moved + chunk.duration)
+            chunks.append(chunk)
+        return chunks
+
+    @classmethod
+    def _pending_text_chunks(cls, mark_events_data, target_turn_id):
+        """The target turn's pending audio for the playback estimate, or none when no mark carries text."""
+        chunks = cls._playback_chunks(
+            mark_data
+            for _, mark_data in mark_events_data
+            if mark_data.get("type", "") not in NON_EVIDENCE_MARK_TYPES
+            and (target_turn_id is None or mark_data.get("turn_id") == target_turn_id)
+        )
+        # Text-less marks before a mark with text are its audio: they keep their playing time, and the turn's first
+        # mark starts the clock.
+        return chunks if any(chunk.text for chunk in chunks) else []
+
+    async def sync_history(
+        self, mark_events_data, interruption_processed_at, extend_with_playback_estimate=False, caller_onset=None
+    ):
         """Sync history to reflect only what was actually spoken. Uses confirmed text or falls back to pending marks.
-        extend_with_playback_estimate: end-of-call only — credit the unACKed tail proportionally
-        to the wall clock elapsed since the last ACK (marks can lag playback and get lost)."""
+        extend_with_playback_estimate: credit the unACKed tail proportionally to the wall clock
+        elapsed since the last ACK (marks can lag playback and get lost).
+        caller_onset: a barge-in's speech onset; nothing after it is credited, since the caller talked over it."""
+        # A barge-in is detected words after the caller starts; don't credit what they spoke over.
+        heard_until = (
+            interruption_processed_at if caller_onset is None else min(interruption_processed_at, caller_onset)
+        )
         try:
             mark_events_data = list(mark_events_data)
             target_turn_id = self._get_latest_turn_id_from_marks(mark_events_data)
@@ -2553,70 +2794,60 @@ class TaskManager(BaseManager):
                 f"mark_ids={[mid for mid, _ in mark_events_data]}"
             )
             input_handler = self.tools["input"]
-            response_heard = input_handler.get_response_heard_for_response(target_response_uid)
-            if not response_heard:
-                response_heard = input_handler.get_response_heard_for_turn(target_turn_id)
-            if not response_heard:
-                response_heard = self.mark_event_meta_data.get_heard_text_for_response(target_response_uid)
-            if not response_heard:
-                response_heard = self.mark_event_meta_data.get_heard_text_for_turn(target_turn_id)
-            if not response_heard:
+            raw_heard = self.raw_heard_text(target_response_uid, target_turn_id)
+            if not raw_heard.strip():
                 # Only fall back to global accumulator when target_turn_id is unknown.
                 # With a known target turn, the global can hold stale text from a
                 # previous turn (e.g. acked post-tool audio before reset), which
                 # would corrupt the wrong message.
                 if target_turn_id is None:
-                    response_heard = input_handler.response_heard_by_user
+                    raw_heard = input_handler.response_heard_by_user or ""
                     target_turn_id = getattr(input_handler, "last_heard_turn_id", None)
+            response_heard = raw_heard.strip()
             logger.info(f"sync_history: response_heard len={len(response_heard) if response_heard else 0}")
             if response_heard:
                 logger.info(f"response_heard (last 10 chars): {response_heard[-10:]}")
 
             if extend_with_playback_estimate and response_heard:
+                last_acked = self.mark_event_meta_data.get_last_acked_mark_for_turn(target_turn_id)
+                last_acked_sent_ts = (last_acked or {}).get("sent_ts") or 0
                 pending_tail = []
                 for mark_id, mark_data in mark_events_data:
-                    text = mark_data.get("text_synthesized", "")
-                    if mark_data.get("type") in NON_EVIDENCE_MARK_TYPES or not text:
+                    if mark_data.get("type") in NON_EVIDENCE_MARK_TYPES:
                         continue
                     if target_turn_id is not None and mark_data.get("turn_id") != target_turn_id:
                         continue
-                    pending_tail.append({"text": text, "duration": mark_data.get("duration", 0)})
-                last_ack_ts = self.mark_event_meta_data.get_last_ack_ts_for_turn(target_turn_id)
-                if pending_tail and last_ack_ts:
-                    # Proportional by the wall clock since the last ACK. The ACK itself lags true
-                    # playout end, so this window under-credits — it can't stamp unheard text.
-                    tail_play_time = max(0.0, interruption_processed_at - last_ack_ts)
+                    # A lost mark from before the last ACK isn't the tail; its text would land after later text.
+                    sent_ts = mark_data.get("sent_ts") or 0
+                    if sent_ts and sent_ts <= last_acked_sent_ts:
+                        continue
+                    # Text-less marks (Azure sets text on a sentence's last chunk only) still take playback time.
+                    pending_tail.append(mark_data)
+                pending_tail = self._playback_chunks(pending_tail)
+                if pending_tail and last_acked:
+                    # Proportional by the wall clock since playback of the tail could start: the last ACK,
+                    # or the tail's send if it was still being generated then. The ACK lags true playout end,
+                    # so this window under-credits — it can't stamp unheard text.
+                    tail_start = max(last_acked["ack_ts"], pending_tail[0].sent_ts)
+                    tail_play_time = max(0.0, heard_until - tail_start)
                     tail_text = self.estimate_played_text_for_time(pending_tail, tail_play_time)
                     if tail_text:
                         logger.info(
                             f"sync_history: crediting unacked tail ({tail_play_time:.2f}s elapsed, {len(tail_text)} chars)"
                         )
-                        # Restore the stripped chunk-boundary space or the exact-match trim drops the tail.
-                        joiner = "" if (response_heard[-1:].isspace() or tail_text[:1].isspace()) else " "
-                        response_heard += joiner + tail_text
+                        # The unstripped heard text keeps the chunk boundary as spoken; a guessed space can split a word.
+                        response_heard = (raw_heard + tail_text).strip()
 
             if not response_heard:
-                pending_marks = [{"mark_id": k, "mark_data": v} for k, v in mark_events_data]
-                pending_chunks = []
-                for mark in pending_marks:
-                    mark_data = mark.get("mark_data", {})
-                    mark_type = mark_data.get("type", "")
-                    text = mark_data.get("text_synthesized", "")
-                    if target_turn_id is not None and mark_data.get("turn_id") != target_turn_id:
-                        continue
-                    if mark_type in ["pre_mark_message", "backchanneling"] or not text:
-                        continue
-                    pending_chunks.append(
-                        {"text": text, "duration": mark_data.get("duration", 0), "sent_ts": mark_data.get("sent_ts", 0)}
-                    )
+                pending_chunks = self._pending_text_chunks(mark_events_data, target_turn_id)
 
                 if pending_chunks:
-                    first_sent_ts = pending_chunks[0].get("sent_ts", 0)
+                    first_sent_ts = pending_chunks[0].sent_ts
                     if first_sent_ts > 0:
-                        time_since_first_send = interruption_processed_at - first_sent_ts
+                        time_since_first_send = heard_until - first_sent_ts
                         actual_play_time = max(0, time_since_first_send)
                     else:
-                        elapsed_time = interruption_processed_at - self.tools["input"].get_current_mark_started_time()
+                        elapsed_time = heard_until - self.tools["input"].get_current_mark_started_time()
                         actual_play_time = max(0, elapsed_time)
 
                     estimated = self.estimate_played_text_for_time(pending_chunks, actual_play_time)
@@ -2629,8 +2860,7 @@ class TaskManager(BaseManager):
                     # No text_synthesized on marks (streaming synths). Group pending
                     # marks by turn_id and use audio duration to determine play state.
                     pending_by_turn = {}  # turn_id → {seq_ids: set, pending_dur: float}
-                    for mark in pending_marks:
-                        mark_data = mark.get("mark_data", {})
+                    for _, mark_data in mark_events_data:
                         if mark_data.get("type") == "pre_mark_message":
                             continue
                         t_id = mark_data.get("turn_id")
@@ -2713,16 +2943,52 @@ class TaskManager(BaseManager):
                                 response_heard = ""
                                 logger.info(f"turn_id={t_id}: nothing heard")
 
+            # TTS alignment drops characters, so its text only says how far playback got; the words come from the LLM text.
+            if target_response_uid is not None and response_heard:
+                sent_text = self.sent_text_for_response(target_response_uid)
+                # v3 sends "word " chunks; a trailing space would match past the word and trim it.
+                matched = [
+                    block
+                    for block in difflib.SequenceMatcher(
+                        None, sent_text, response_heard.rstrip(), autojunk=False
+                    ).get_matching_blocks()
+                    if block.size
+                ]
+                if matched:
+                    # Align instead of measuring: chunker spaces and dropped characters make lengths disagree.
+                    end = matched[-1].a + matched[-1].size
+                    # A dropped final matra or punctuation mark was still played with its word.
+                    while end < len(sent_text) and unicodedata.category(sent_text[end])[0] in ("P", "M"):
+                        end += 1
+                    cut = sent_text[:end]
+                    if end < len(sent_text) and not sent_text[end].isspace():
+                        cut = self._trim_partial_to_complete_words(cut) or cut
+                    response_heard = cut.strip()
+                    logger.info(
+                        f"sync_history: heard aligned to {end}/{len(sent_text)} chars, using LLM text {response_heard[-20:]!r}"
+                    )
+
+            # The duplicate check must compare a regenerated reply with what the caller heard, not what was sent.
+            if self._last_spoken_assistant and self._last_spoken_assistant[0] == target_turn_id:
+                self._last_spoken_assistant = (target_turn_id, response_heard) if response_heard else None
+
             if target_response_uid is not None and response_heard:
                 logger.info(
                     f"sync_history: materializing assistant turn from heard audio | turn_id={target_turn_id} response_uid={target_response_uid} "
                     f"text={response_heard!r}"
                 )
-                self.conversation_history.upsert_assistant_for_response(
-                    target_response_uid, response_heard, interim=False, turn_id=target_turn_id
+                # A reply still staged (its audio blocked before the commit) keeps its sequence_id and node.
+                sequence_id, staged = self.pending_assistant_for_response(target_response_uid)
+                stamps = (
+                    {"sequence_id": sequence_id} | ({"node": staged["node"]} if staged.get("node") else {})
+                    if staged
+                    else {}
                 )
                 self.conversation_history.upsert_assistant_for_response(
-                    target_response_uid, response_heard, interim=True, turn_id=target_turn_id
+                    target_response_uid, response_heard, interim=False, turn_id=target_turn_id, **stamps
+                )
+                self.conversation_history.upsert_assistant_for_response(
+                    target_response_uid, response_heard, interim=True, turn_id=target_turn_id, **stamps
                 )
                 for i in range(len(self.conversation_history.messages) - 1, -1, -1):
                     msg = self.conversation_history.messages[i]
@@ -2753,7 +3019,8 @@ class TaskManager(BaseManager):
 
             traceback.print_exc()
 
-    async def __cleanup_downstream_tasks(self):
+    async def __cleanup_downstream_tasks(self, caller_onset=None):
+        """caller_onset: when the caller began talking over the reply being cut, if this is a barge-in."""
         current_ts = time.time()
         logger.info(f"Cleaning up downstream task")
         start_time = time.time()
@@ -2766,6 +3033,11 @@ class TaskManager(BaseManager):
             self.regen_settle_task.cancel()
         self.regen_settle_payload = None
         await self.tools["output"].handle_interruption()
+        # That cleared the pending final-chunk mark, whose echo is the only other thing that turns this flag off.
+        if self.tools["input"].is_audio_being_played_to_user():
+            self.tools["input"].update_is_audio_being_played(False, AudioPlaybackReason.DOWNSTREAM_CLEANUP)
+        # Before handle_interruption, which may itself drop the open turn's timer without recording it.
+        self.tools["synthesizer"].abandon_open_turn()
         await self.tools["synthesizer"].handle_interruption()
 
         # handle_interruption clears the welcome's pending mark; its ACK would
@@ -2773,7 +3045,13 @@ class TaskManager(BaseManager):
         if not self.tools["input"].welcome_message_played():
             self.tools["input"].is_welcome_message_played = True
 
-        await self.sync_history(self.mark_event_meta_data.fetch_cleared_mark_event_data().items(), current_ts)
+        # Credit the chunk that was mid-playback, or the next reply re-asks what the caller already heard.
+        await self.sync_history(
+            self.mark_event_meta_data.fetch_cleared_mark_event_data().items(),
+            current_ts,
+            extend_with_playback_estimate=True,
+            caller_onset=caller_onset,
+        )
         self.tools["input"].reset_response_heard_by_user()
 
         self.interruption_manager.invalidate_pending_responses()
@@ -2877,10 +3155,11 @@ class TaskManager(BaseManager):
         ):
             followup_meta_info.pop(key, None)
         # A follow-up answers its parent's caller utterance; without it the duplicate gate can't
-        # tell a barge-in after a tool call from a re-finalized turn and silences the reply.
+        # tell a barge-in after a tool call from a re-finalized turn and silences the reply. It continues
+        # the parent's reply rather than answering new speech, so restating that reply is still a duplicate.
         pending_user = self._pending_user_input
         if pending_user and pending_user[0] == meta_info.get("turn_id"):
-            self._pending_user_input = (followup_meta_info["turn_id"], pending_user[1])
+            self._pending_user_input = (followup_meta_info["turn_id"], pending_user[1], False)
         logger.info(
             "BOLNA_TRACE_META followup seq=%s turn=%s response_uid=%s group_uid=%s parent_response_uid=%s request_id=%s parent_seq=%s parent_turn=%s",
             followup_meta_info.get("sequence_id"),
@@ -3004,6 +3283,12 @@ class TaskManager(BaseManager):
             self.tools["output"].set_hangup_sent()
             await self.__process_end_of_conversation()
 
+    def claim_turn_audio_flush(self):
+        """Clear the playout flag for a new turn; the count tells a superseded turn it no longer owns the flag."""
+        self._turn_audio_flushed.clear()
+        self.turn_audio_flush_claims += 1
+        return self.turn_audio_flush_claims
+
     def _caller_disconnected(self) -> bool:
         """No media stream is left to play to: the caller hung up or run() already released the tools."""
         input_handler = self.tools.get("input")
@@ -3047,15 +3332,6 @@ class TaskManager(BaseManager):
                 ):
                     break
 
-            # Cached clips are a single mark that is always the final chunk, so this shortcut
-            # would skip waiting for the whole message rather than just its tail.
-            if (
-                first_item.get("text_synthesized")
-                and first_item.get("is_final_chunk") is True
-                and first_item.get("type") not in CACHED_SINGLE_MARK_CATEGORIES
-            ):
-                break
-
             # Use entry_time (not time.time()) so the deadline is a fixed point in the
             # future rather than one that recedes with each iteration. Without this,
             # `remaining = sum(durations) + hangup_mark_event_timeout` never reaches 0
@@ -3093,6 +3369,13 @@ class TaskManager(BaseManager):
                 _dtmf_ts = round(time.time() * 1000 - self.conversation_start_init_ts, 2)
                 for _digit in dtmf_digits:
                     self.dtmf_events.append({"digit": _digit, "ts_ms": _dtmf_ts})
+
+                # A key press cannot cut a goodbye that speech is not allowed to interrupt.
+                if (self.hangup_triggered or self._end_call_in_progress) and (
+                    self.conversation_ended or self._hangup_interruptible_window is not True
+                ):
+                    logger.info(f"DTMF ignored while the call is hanging up: {dtmf_digits}")
+                    continue
 
                 dtmf_message = DTMF_MESSAGE_PREFIX + dtmf_digits
                 base_meta_info = {
@@ -3185,9 +3468,8 @@ class TaskManager(BaseManager):
                 select_message_by_language(target_node.get("static_message"), self.language) if target_node else ""
             )
             if static_text:
-                if self.context_data:
-                    static_text = update_prompt_with_context(static_text, self.context_data)
-                self.conversation_history.append_assistant(static_text)
+                static_text = self.tools["llm_agent"].render_static_text(static_text)
+                self.conversation_history.append_assistant(static_text, sequence_id=-1)
                 meta_info = {
                     "io": self.tools["output"].get_provider(),
                     "request_id": str(uuid.uuid4()),
@@ -3199,7 +3481,7 @@ class TaskManager(BaseManager):
                     "message_category": "event_proactive",
                 }
                 ws_packet = create_ws_data_packet(get_md5_hash(static_text), meta_info=meta_info, is_md5_hash=True)
-                await self._synthesize(ws_packet)
+                await self.__play_static_clip(ws_packet, ends_call=static_node_ends_call(target_node))
         else:
             # LLM node: set flag and trigger generation without adding a user message
             self.tools["llm_agent"]._event_triggered_generation = True
@@ -3251,16 +3533,23 @@ class TaskManager(BaseManager):
 
         if self.hangup_message_queued:
             self.history.append(
-                {
-                    "role": "assistant",
-                    "content": self.call_hangup_message,
-                    "sequence_id": -1,
-                    "message_category": "agent_hangup",
-                }
+                self.conversation_history.with_node(
+                    {
+                        "role": "assistant",
+                        "content": self.call_hangup_message,
+                        "sequence_id": -1,
+                        "message_category": "agent_hangup",
+                    }
+                )
             )
 
         self.conversation_ended = True
         self.ended_by_assistant = True
+        # A sent hangup means the caller heard our goodbye; sip-trunk can drop the stream on it before we get here.
+        output_handler = self.tools.get("output")
+        self._caller_on_line_at_hangup = (
+            output_handler is not None and output_handler.hangup_sent()
+        ) or not self._caller_disconnected()
 
         # Cancel any running LLM / function-call tasks so they don't add phantom responses to
         # the transcript after the call has ended. The end_call tool reaches this from inside
@@ -3336,7 +3625,7 @@ class TaskManager(BaseManager):
 
         if next_step == "synthesizer" and not should_bypass_synth:
             if text_chunk and text_chunk.strip():
-                self._turn_audio_flushed.clear()
+                self.claim_turn_audio_flush()
             elif (
                 self.stream
                 and meta_info.get("end_of_llm_stream")
@@ -3511,6 +3800,10 @@ class TaskManager(BaseManager):
             # playout wait above returns normally and we would disconnect a call just rescued.
             if self._hangup_cancelled:
                 logger.info("end_call: hangup was cancelled by a barge-in, not arming the teardown")
+                return
+            # The playout wait also returns when the caller hangs up mid-goodbye; that hangup is theirs, not ours.
+            if self._caller_disconnected():
+                logger.info("end_call: caller hung up during the goodbye, not arming the teardown")
                 return
 
             self.__arm_end_call_teardown()
@@ -3701,7 +3994,7 @@ class TaskManager(BaseManager):
                         "end_of_llm_stream": True,
                         "text": handoff_text,
                     }
-                    self._turn_audio_flushed.clear()
+                    self.claim_turn_audio_flush()
                     await self._synthesize(create_ws_data_packet(handoff_text, meta_info=meta_info_handoff))
                     await self.wait_for_current_message()
                     if self._caller_disconnected():
@@ -4033,6 +4326,7 @@ class TaskManager(BaseManager):
         """Fold in the rationale, confidence and usage that arrive after the routing decision."""
         node = routing_info.get("previous_node", "?")
         usage = {}
+        parameter_fill = None
         try:
             result = await tail
             # A deterministic hop that carries a declined intent call's telemetry keeps its
@@ -4050,6 +4344,9 @@ class TaskManager(BaseManager):
             for key in ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens"):
                 if usage.get(key) is not None:
                     entry[key] = usage[key]
+            parameter_fill = result.get("parameter_fill")
+            if parameter_fill:
+                entry["parameter_fill"] = parameter_fill
 
             # Only routing that followed the conversation onto its pool draws on that pool's capacity.
             overflowed = (routing_info.get("routing_usage") or {}).get("overflowed")
@@ -4063,6 +4360,14 @@ class TaskManager(BaseManager):
             # Deferred from the hop so the row carries the rationale and the token counts, but
             # a hop always gets a row even when the tail was cancelled at teardown.
             self._log_routing_response(routing_info, usage, meta_info)
+            if parameter_fill:
+                # A decision-routed hop's parameters are filled by a second model, which gets its own usage row.
+                fill_call = {
+                    **routing_info,
+                    "routing_model": parameter_fill["routing_model"],
+                    "routing_latency_ms": None,
+                }
+                self._log_routing_response(fill_call, parameter_fill["usage"], meta_info)
 
     async def __do_llm_generation(
         self, messages, meta_info, next_step, should_bypass_synth=False, should_trigger_function_call=False
@@ -4086,6 +4391,12 @@ class TaskManager(BaseManager):
         finally:
             self.record_non_fatal_llm_errors(meta_info, generation_errors)
 
+    def record_non_fatal_synthesizer_error(self, error):
+        """An error the synthesizer recovered from, e.g. a rejected pronunciation dictionary it dropped."""
+        self.non_fatal_synthesizer_error_events.append(
+            {**error, "ts_ms": round(time.time() * 1000 - self.conversation_start_init_ts, 2)}
+        )
+
     def record_non_fatal_llm_errors(self, meta_info, errors):
         """Runs as each generation ends, so a follow-up's events precede its parent's: sort by sequence_id."""
         for error in errors:
@@ -4107,6 +4418,11 @@ class TaskManager(BaseManager):
         # Clear stale end_of_llm_stream from previous generation so only
         # the final chunk of THIS generation carries the flag.
         meta_info.pop("end_of_llm_stream", None)
+
+        # The node this generation speaks from: where the agent stands, then where each routing decision lands.
+        # Its reply is committed only once its audio is sent, by when a newer turn may already have routed.
+        if node := self.graph_node():
+            meta_info["node"] = node
 
         # Reset response tracking for new turn
         self.tools["input"].reset_response_heard_by_user()
@@ -4137,9 +4453,12 @@ class TaskManager(BaseManager):
         # Pass detected language to LLM for pre_call_message selection
         meta_info["detected_language"] = self.language
 
+        llm_messages = with_prompt_transcript(messages) if self.prompt_transcript_due() else messages
+
         try:
+            # The transcript goes to the LLM only: `messages` is written back into history below.
             async for llm_message in self.tools["llm_agent"].generate(
-                messages, synthesize=synthesize, meta_info=meta_info
+                llm_messages, synthesize=synthesize, meta_info=meta_info
             ):
                 if (
                     isinstance(llm_message, dict) and "messages" in llm_message
@@ -4206,6 +4525,8 @@ class TaskManager(BaseManager):
 
                     meta_info["llm_metadata"] = meta_info.get("llm_metadata") or {}
                     meta_info["llm_metadata"]["graph_routing_info"] = routing_info
+                    if routing_info.get("current_node"):
+                        meta_info["node"] = routing_info["current_node"]
 
                     routing_usage = routing_info.get("routing_usage") or {}
                     if routing_info.get("routing_latency_ms") is not None:
@@ -4269,8 +4590,6 @@ class TaskManager(BaseManager):
                     if routing_tail is None:
                         self._log_routing_response(routing_info, routing_usage, meta_info)
 
-                    is_silence_trigger = routing_info.get("is_silence_trigger", False)
-
                     current_node = self.tools["llm_agent"].get_node_by_id(routing_info["current_node"])
                     if current_node:
                         self.repeat_after_silence_seconds = current_node.get("repeat_after_silence_seconds")
@@ -4284,17 +4603,16 @@ class TaskManager(BaseManager):
                     turn_id = meta_info.get("turn_id")
                     response_uid = meta_info.get("response_uid")
 
-                    if not is_silence_trigger:
-                        messages.append(
-                            {
-                                "role": "assistant",
-                                "content": static_text,
-                                "turn_id": turn_id,
-                                "response_uid": response_uid,
-                            }
-                        )
-                        self._stage_assistant_history(meta_info, static_text)
-                        self.conversation_history.sync_interim(messages)
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": static_text,
+                            "turn_id": turn_id,
+                            "response_uid": response_uid,
+                        }
+                    )
+                    self._stage_assistant_history(meta_info, static_text)
+                    self.conversation_history.sync_interim(messages)
 
                     convert_to_request_log(
                         message=static_text,
@@ -4310,9 +4628,8 @@ class TaskManager(BaseManager):
                     meta_info["text"] = static_text
                     meta_info["cached"] = True
                     meta_info["message_category"] = "static_node"
-                    meta_info["is_silence_trigger"] = is_silence_trigger
                     ws_packet = create_ws_data_packet(static_hash, meta_info=meta_info, is_md5_hash=True)
-                    await self._synthesize(ws_packet)
+                    await self.__play_static_clip(ws_packet, ends_call=llm_message.get(HANGUP_AFTER_REPLY, False))
                     return
 
                 data = llm_message.data
@@ -4618,11 +4935,13 @@ class TaskManager(BaseManager):
         # Skipped when end_call is the primary hangup; those agents hang up via the tool. Also
         # skipped once the call is over: a node-scoped end_call tears down inside this task and
         # returns here, where asking the LLM whether to hang up is a request nobody can act on.
+        # Skipped too while a trunk transfer rings: the media node ends that call.
         if (
             self.use_llm_to_determine_hangup
             and not self.turn_based_conversation
             and not self.end_call_primary
             and not self.conversation_ended
+            and not self._trunk_transfer_ringing()
         ):
             completion_res, metadata = await self.tools["llm_agent"].check_for_completion(
                 messages, self.check_for_completion_prompt, meta_info=meta_info
@@ -4736,21 +5055,52 @@ class TaskManager(BaseManager):
         self.check_if_user_online = self.conversation_config.get("check_if_user_online", True)
         logger.info("Interruptible hangup: barge-in cancelled pending hangup, resuming conversation")
 
+    async def __play_static_clip(self, ws_packet, ends_call: bool):
+        """Play a static node's clip, ending the call after it when the node is an end_call node."""
+        # An event can land on an end node while another hangup is already under way.
+        ends_call = ends_call and not (self.hangup_triggered or self._end_call_in_progress)
+        holds_flush = ends_call and not self.turn_based_conversation
+        if holds_flush:
+            # The hangup waits on this, and the clip sets it only once it has been sent.
+            flush_claim = self.claim_turn_audio_flush()
+        try:
+            await self._synthesize(ws_packet)
+        except asyncio.CancelledError:
+            # A cancel can land after a newer turn claimed the flag; releasing it then hangs up over that turn.
+            if holds_flush and flush_claim == self.turn_audio_flush_claims:
+                self._turn_audio_flushed.set()
+            raise
+        if ends_call:
+            self.__enter_reply_hangup()
+            # Detached so a long clip's playout is not held to the generation timeout.
+            self._end_call_hangup_task = asyncio.create_task(self.__finish_reply_hangup())
+            self._end_call_hangup_task.add_done_callback(self.__log_detached_hangup_exception)
+
     async def __hang_up_after_reply(self):
         """End the call once a graph end node's closing reply has played, as end_call does after its goodbye."""
+        self.__enter_reply_hangup()
+        await self.__finish_reply_hangup()
+
+    def __enter_reply_hangup(self):
         self.check_if_user_online = False
         self._end_call_in_progress = True
         self._hangup_cancelled = False
         if self.interruptible_hangup_message:
             self._hangup_interruptible_window = True
+        self._enter_hangup_state()
+
+    async def __finish_reply_hangup(self):
         try:
-            self._enter_hangup_state()
             await self.wait_for_current_message()
         finally:
             self._hangup_interruptible_window = False
 
         if self._hangup_cancelled:
             logger.info("end node: hangup was cancelled by a barge-in, not arming the teardown")
+            return
+        # The playout wait also returns when the caller hangs up mid-reply; that hangup is theirs, not ours.
+        if self._caller_disconnected():
+            logger.info("end node: caller hung up during the closing reply, not arming the teardown")
             return
         logger.info("end node: closing reply delivered, ending the call")
         self.__arm_end_call_teardown()
@@ -4779,12 +5129,24 @@ class TaskManager(BaseManager):
         if exception is not None:
             logger.error(f"Detached end_call hangup failed | error={type(exception).__name__}: {exception}")
 
+    def _settle_hangup_detail(self):
+        # Ending the call was our decision only if the caller was still on the line when we hung up.
+        if (
+            self.hangup_detail in (HangupReason.END_CALL_TOOL, HangupReason.LLM_PROMPTED_HANGUP)
+            and not self._caller_on_line_at_hangup
+        ):
+            self.hangup_detail = None
+
     async def __end_without_goodbye(self):
         self.hangup_message_queued = False
         self.hangup_triggered_at = time.time()
         await self.__process_end_of_conversation()
 
     async def process_call_hangup(self):
+        # Closing the fork mid-ring makes mod_audio_stream hang the caller up 2 s later, answered or not.
+        if self._trunk_transfer_ringing():
+            logger.info("process_call_hangup: a trunk transfer is ringing, the media node ends this call")
+            return
         if self.hangup_decision_at is None:
             self.hangup_decision_at = time.time()
         if self._hangup_processing or self.conversation_ended:
@@ -4822,10 +5184,27 @@ class TaskManager(BaseManager):
                 "message_category": "agent_hangup",
                 "end_of_llm_stream": True,
             }
-            await self._synthesize(create_ws_data_packet(message, meta_info=meta_info))
+            if not await self.__play_fixed_line_clip(message, meta_info):
+                await self._synthesize(create_ws_data_packet(message, meta_info=meta_info))
             # Stamp after goodbye is queued — actual disconnect happens after it plays
             self.hangup_triggered_at = time.time()
         return
+
+    def _is_trunk_call(self) -> bool:
+        return (self.transfer_call_params or {}).get("provider") == TelephonyProvider.TRUNK.value
+
+    def _transfer_provider(self) -> str:
+        """The provider /process_transfer dispatches on; a trunk call's io_provider is only its audio transport."""
+        return TelephonyProvider.TRUNK.value if self._is_trunk_call() else self.tools["input"].io_provider
+
+    @staticmethod
+    def _transfer_unsettled(body: str) -> bool:
+        """The backend may have dialled the target before failing, so the media node settles the call."""
+        try:
+            parsed = json.loads(body)
+        except (TypeError, ValueError):
+            return False
+        return isinstance(parsed, dict) and parsed.get("unsettled") is True
 
     async def _execute_transfer_call_webhook(self, called_fun, url, param, resp, meta_info):
         """POST the transfer payload to the telephony webhook and record transfer_start/end.
@@ -4843,7 +5222,7 @@ class TaskManager(BaseManager):
         call_transfer_number = None
         payload = {
             "call_sid": call_sid,
-            "provider": self.tools["input"].io_provider,
+            "provider": self._transfer_provider(),
             "stream_sid": self.stream_sid,
             "from_number": from_number,
             "execution_id": self.run_id,
@@ -4854,7 +5233,9 @@ class TaskManager(BaseManager):
             call_sid = self.tools["input"].get_call_sid()
             payload["call_sid"] = call_sid
 
-        if url is None:
+        # A URL on the tool is the customer's; the fallback is operator config and may be internal.
+        customer_url = bool(url)
+        if not customer_url:
             url = os.getenv("CALL_TRANSFER_WEBHOOK_URL")
 
             try:
@@ -4883,7 +5264,7 @@ class TaskManager(BaseManager):
                 "turn_id": meta_info.get("turn_id"),
                 "sequence_id": meta_info.get("sequence_id"),
                 "transfer_number": payload.get("call_transfer_number"),
-                "provider": self.tools["input"].io_provider,
+                "provider": self._transfer_provider(),
             }
         )
 
@@ -4946,7 +5327,7 @@ class TaskManager(BaseManager):
             await self.tools["output"].handle(eos_packet)
             return
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=outbound_connector(url) if customer_url else None) as session:
             logger.info(f"Sending the payload to stop the conversation {payload} url {url}")
             while self.tools["input"].is_audio_being_played_to_user():
                 await asyncio.sleep(1)
@@ -4976,7 +5357,9 @@ class TaskManager(BaseManager):
             )
             _transfer_end_recorded = False
             try:
-                async with session.post(url, json=payload) as response:
+                if customer_url:
+                    await validate_outbound_url(url)
+                async with session.post(url, json=payload, allow_redirects=not customer_url) as response:
                     response_text = await response.text()
                     logger.info(f"Response from the server after call transfer: {response_text}")
                     convert_to_request_log(
@@ -4989,12 +5372,19 @@ class TaskManager(BaseManager):
                         run_id=self.run_id,
                         tool_name=called_fun,
                     )
+                    # A customer URL's redirect is not followed, so the transfer never reached its endpoint.
+                    redirected = customer_url and 300 <= response.status < 400
+                    refused = redirected or response.status >= 400
                     self._finalize_api_call_detail(
                         function_call_log,
                         response=response_text,
                         status_code=response.status,
                         content_type=response.headers.get("Content-Type"),
+                        error="redirect not followed" if redirected else None,
                     )
+                    if self._is_trunk_call() and refused and not self._transfer_unsettled(response_text):
+                        # Nothing was dialled, so no ringback holds the caller and the watchdog takes over again.
+                        self._trunk_transfer_refused = True
                     self.transfer_call_events.append(
                         {
                             "type": "transfer_end",
@@ -5004,13 +5394,16 @@ class TaskManager(BaseManager):
                             "sequence_id": meta_info.get("sequence_id"),
                             "status_code": response.status,
                             "latency_ms": function_call_log.get("latency_ms"),
-                            "success": response.status < 400,
+                            "success": not refused,
                         }
                     )
                     _transfer_end_recorded = True
             except Exception as transfer_exc:
                 logger.warning(f"Transfer webhook did not respond (call likely redirected): {transfer_exc}")
-                self._finalize_api_call_detail(function_call_log, error=transfer_exc)
+                blocked = isinstance(transfer_exc, SSRFError)
+                self._finalize_api_call_detail(
+                    function_call_log, error="blocked by outbound URL policy" if blocked else transfer_exc
+                )
                 self.transfer_call_events.append(
                     {
                         "type": "transfer_end",
@@ -5193,12 +5586,15 @@ class TaskManager(BaseManager):
         if sequence_id is None or not content or not str(content).strip():
             return
         pending_user = self._pending_user_input
+        answered = pending_user if pending_user and pending_user[0] == turn_id else None
         self._pending_assistant_history[sequence_id] = {
             "content": content,
             "turn_id": turn_id,
             "response_uid": response_uid,
             "message_category": meta_info.get("message_category"),
-            "user_input": pending_user[1] if pending_user and pending_user[0] == turn_id else None,
+            "node": meta_info.get("node"),
+            "user_input": answered[1] if answered else None,
+            "answers_fresh_turn": answered[2] if answered else False,
         }
         logger.info(
             "BOLNA_TRACE_TM stage_assistant_history seq=%s turn=%s response_uid=%s text_len=%s",
@@ -5237,6 +5633,18 @@ class TaskManager(BaseManager):
         similarity = normalized_similarity(staged["content"], previous_text)
         if similarity < DUPLICATE_RESPONSE_SIMILARITY:
             return False
+        # A caller who spoke with nothing in flight has heard or cut off the previous reply, so an
+        # identical answer is a real one, even when their words repeat ("hello?", "repeat please").
+        if staged.get("answers_fresh_turn"):
+            logger.info(
+                "BOLNA_TRACE_TM duplicate_reply_fresh_user_turn seq=%s turn=%s previous_turn=%s "
+                "similarity=%.2f, speaking it: nothing was in flight when the caller spoke",
+                sequence_id,
+                turn_id,
+                previous_turn_id,
+                similarity,
+            )
+            return False
         # Only a re-finalized utterance is a duplicate: the same reply to a *new* user turn is a
         # real answer, and suppressing it leaves silence and no transcript line. Unknown → unchanged.
         current_user_input = staged.get("user_input")
@@ -5272,13 +5680,22 @@ class TaskManager(BaseManager):
             return
 
         self._committed_assistant_sequences.add(sequence_id)
+        if staged["response_uid"] in self._rendered_before_failure:
+            rendered = self._rendered_before_failure.pop(staged["response_uid"])
+            content = self._rendered_prefix(staged["content"], rendered)
+            logger.info(f"Committing {len(content)} of {len(staged['content'])} chars: synthesis failed partway")
+            if not content:
+                return
+            staged = {**staged, "content": content}
         self._last_spoken_assistant = (staged["turn_id"], staged["content"])
         self._last_spoken_user_input = staged.get("user_input")
+        stamps = {"sequence_id": sequence_id} | ({"node": staged["node"]} if staged.get("node") else {})
         msg = self.conversation_history.fill_tool_call_placeholder(
             staged["turn_id"],
             staged["content"],
             response_uid=staged["response_uid"],
             message_category=staged.get("message_category"),
+            **stamps,
         )
         if msg is None:
             self.conversation_history.append_assistant(
@@ -5286,6 +5703,7 @@ class TaskManager(BaseManager):
                 turn_id=staged["turn_id"],
                 response_uid=staged["response_uid"],
                 message_category=staged.get("message_category"),
+                **stamps,
             )
             msg = self.conversation_history.messages[-1]
         if staged["turn_id"] is not None:
@@ -5302,6 +5720,7 @@ class TaskManager(BaseManager):
         staged = self._pending_assistant_history.pop(sequence_id, None)
         if staged is None:
             return
+        self._rendered_before_failure.pop(staged["response_uid"], None)
         logger.info(
             "BOLNA_TRACE_TM drop_assistant_history seq=%s turn=%s response_uid=%s reason=%s",
             sequence_id,
@@ -5413,6 +5832,8 @@ class TaskManager(BaseManager):
             # the only voicemail signal the call produces.
             self._trigger_voicemail_check(transcriber_message, meta_info, is_final=True)
             self._retire_dropped_response(meta_info, "welcome_still_playing")
+            if isinstance(self.tools.get("transcriber"), TranscriberPool):
+                self.tools["transcriber"].take_lid_transcript()  # its detector copy too, or the next turn carries it
             return
 
         if self._speech_started_before_welcome:
@@ -5421,6 +5842,8 @@ class TaskManager(BaseManager):
             )
             self._speech_started_before_welcome = False
             self._retire_dropped_response(meta_info, "speech_started_before_welcome_finished")
+            if isinstance(self.tools.get("transcriber"), TranscriberPool):
+                self.tools["transcriber"].take_lid_transcript()  # its detector copy too, or idle-flush judges it alone
             return
 
         if self.conversation_history.is_duplicate_user(transcriber_message):
@@ -5458,7 +5881,8 @@ class TaskManager(BaseManager):
             if transcriber_message != original_message:
                 logger.info(f"Merged transcript with unheard response: {transcriber_message}")
             if any(activity.values()):
-                await self.__cleanup_downstream_tasks()
+                # A final over agent audio is a barge-in too; its interims were the ignored ones.
+                await self.__cleanup_downstream_tasks(caller_onset=self.interruption_manager.get_barge_in_onset())
             # Cleanup invalidated every pending seq id; without this _synthesize drops this turn.
             self.interruption_manager.revalidate_sequence_id(current_sequence_id)
             logger.info(
@@ -5474,7 +5898,7 @@ class TaskManager(BaseManager):
             transcriber_message, asr_turn_id=asr_id_to_int(meta_info.get("asr_turn_id"))
         )
         if meta_info.get("turn_id") is not None:
-            self._pending_user_input = (meta_info.get("turn_id"), transcriber_message)
+            self._pending_user_input = (meta_info.get("turn_id"), transcriber_message, not overlapped)
         logger.info(
             "BOLNA_TRACE_TM append_user seq=%s turn=%s response_uid=%s history_len=%s text=%r",
             meta_info.get("sequence_id"),
@@ -5681,7 +6105,7 @@ class TaskManager(BaseManager):
                         isinstance(message.get("data"), dict)
                         and message["data"].get("type", "") == "interim_transcript_received"
                     ):
-                        self.time_since_last_spoken_human_word = time.time()
+                        self._note_caller_speech()
                         # Before every early exit below: a changed interim is proof the caller is
                         # still talking, so it must refresh liveness even when this turn ignores it.
                         self.interruption_manager.note_user_liveness(message["data"].get("content", ""))
@@ -5734,7 +6158,10 @@ class TaskManager(BaseManager):
                             welcome_played=self.tools["input"].welcome_message_played(),
                         ):
                             logger.info(f"Condition for interruption hit")
-                            self.interruption_manager.on_user_speech_started()
+                            caller_onset = self.interruption_manager.get_barge_in_onset(
+                                meta_info.get("user_start_ts_wall")
+                            )
+                            self.interruption_manager.on_user_speech_started(meta_info.get("user_start_ts_wall"))
                             _t = self.tools.get("transcriber")
                             if hasattr(_t, "transcribers") and hasattr(_t, "active_label"):
                                 _t = _t.transcribers.get(_t.active_label, _t)
@@ -5743,13 +6170,13 @@ class TaskManager(BaseManager):
                             # Also record in the interrupted set for was_interrupted annotation
                             self.interruption_manager.record_interrupted_transcriber_turn(_asr_turn_id)
                             self.tools["input"].update_is_audio_being_played(False, AudioPlaybackReason.BARGE_IN)
-                            await self.__cleanup_downstream_tasks()
+                            await self.__cleanup_downstream_tasks(caller_onset=caller_onset)
                         # User continuation detection: cancel pending response if user continues within grace period
                         elif (
                             not self.tools["input"].is_audio_being_played_to_user()
                             and self.tools["input"].welcome_message_played()
                         ):
-                            self.interruption_manager.on_user_speech_started()
+                            self.interruption_manager.on_user_speech_started(meta_info.get("user_start_ts_wall"))
                             has_pending_response = self.interruption_manager.has_pending_responses()
                             time_since_utterance_end = self.interruption_manager.get_time_since_utterance_end()
                             within_grace_period = (
@@ -5782,11 +6209,12 @@ class TaskManager(BaseManager):
                             and self.number_of_words_for_interruption != 0
                         ):
                             # Not enough words for interruption - ignore (don't set callee_speaking)
+                            self.interruption_manager.note_ignored_interim()
                             logger.info(f"Ignoring transcript: {transcript_content.strip()}")
                             continue
                         else:
                             # Normal interim (no audio playing, no continuation) - mark user as speaking
-                            self.interruption_manager.on_user_speech_started()
+                            self.interruption_manager.on_user_speech_started(meta_info.get("user_start_ts_wall"))
 
                         self.interruption_manager.update_required_delay(len(self.history))
                         self.interruption_manager.on_interim_transcript_received()
@@ -6073,6 +6501,17 @@ class TaskManager(BaseManager):
     #################################################################
     # Synthesizer task
     #################################################################
+    def __enqueue_synthesized(self, message):
+        """Queue one synthesizer message for output, split into output-sized chunks where the transport takes them."""
+        if self.tools["output"].process_in_chunks(self.yield_chunks):
+            number_of_chunks = math.ceil(len(message["data"]) / self.output_chunk_size)
+            for chunk_idx, chunk in enumerate(
+                yield_chunks_from_memory(message["data"], chunk_size=self.output_chunk_size)
+            ):
+                self.__enqueue_chunk(chunk, chunk_idx, number_of_chunks, message["meta_info"])
+        else:
+            self.buffered_output_queue.put_nowait(message)
+
     def __enqueue_chunk(self, chunk, i, number_of_chunks, meta_info):
         meta_info["chunk_id"] = i
         copied_meta_info = copy.deepcopy(meta_info)
@@ -6119,6 +6558,32 @@ class TaskManager(BaseManager):
         Switch LLM); false/absent → legacy flow (switch tool + LID heuristic).
         """
         return bool(self.task_config.get("tools_config", {}).get("llm_language_switch"))
+
+    def __open_detected_language(self, holder, label=None) -> None:
+        """Start connecting the voice of the language the detector hears, so a switch to it finds the voice ready.
+        The decision that `holder` runs keeps it open until it releases it.
+
+        Automatic switching only: a caller-requested agent switches on an explicit ask, rarely to the language the
+        detector hears, so an early open there would almost always close unused."""
+        synth = self.tools.get("synthesizer")
+        pool = self.tools.get("transcriber")
+        if not isinstance(synth, SynthesizerPool) or not synth.lazy_legs or not isinstance(pool, TranscriberPool):
+            return
+        if self.language_switcher is None or self.language_switcher.explicit_only:
+            return
+        if label is None:
+            active_short = (self.language or "").split("-")[0].lower()
+            _, foreign_langs, _ = self.__buffered_language_evidence(pool, active_short)
+            label = next((lang for lang in foreign_langs if lang in pool.labels), None)
+        if label is None or label not in pool.labels or label not in synth.labels:
+            return
+        synth.open(label, holder=holder, reason="detector_signal")
+
+    def __release_detected_languages(self) -> None:
+        """Close the voices this decision opened early, unless it switched to one or another decision holds it."""
+        synth = self.tools.get("synthesizer")
+        if isinstance(synth, SynthesizerPool) and synth.lazy_legs:
+            synth.release(asyncio.current_task())
 
     def __arm_lid_playback_gate(self, sequence_id, decision_task) -> None:
         """Hold this turn's AUDIO (not its generation) until the switch decision resolves.
@@ -6288,6 +6753,18 @@ class TaskManager(BaseManager):
             return False, [], 0.0
         return saw_tags, foreign, foreign_max_s
 
+    def __spoken_over_welcome(self, pool) -> bool:
+        """Whether any buffered speech (so the oldest) began before the welcome ended; never raises, or the watcher exits."""
+        try:
+            input_handler = self.tools["input"]
+            if not input_handler.welcome_message_played():
+                return True
+            oldest = pool.lid_buffer_segments()[0]
+            # By start (arrival minus audio), not arrival: the detector can deliver after the welcome ends.
+            return (oldest["ts"] - oldest["audio_s"]) * 1000 < input_handler.welcome_message_played_ts
+        except (AttributeError, IndexError, KeyError, TypeError):
+            return False  # no welcome timestamp or segment timing: judge it as before
+
     def __switch_decide_timeout_s(self) -> float:
         """Switch-LLM decide ceiling (the asyncio.wait_for around decide())."""
         return float(os.getenv("LANGUAGE_SWITCH_DECIDE_TIMEOUT_S", str(LANGUAGE_SWITCH_DECIDE_TIMEOUT_S)))
@@ -6323,6 +6800,7 @@ class TaskManager(BaseManager):
         # arming only at the turn boundary left every eager turn playing the old-language reply.
         if self.__detector_language_mismatch():
             self.__arm_lid_playback_gate(snapshot.get("sequence_id"), decision_task)
+            self.__open_detected_language(decision_task)
         return decision_task
 
     def __detector_language_mismatch(self) -> bool:
@@ -6435,6 +6913,7 @@ class TaskManager(BaseManager):
                 # Claim our own spec task while the lock is still effectively ours (no await
                 spec = self._spec_followup_task
                 self._spec_followup_task = None
+                self.__release_detected_languages()
             # Generate outside the lock (streamed, multi-second). A later confirmed switch
             if followup is not None:
                 await self.__generate_switch_followup(*followup)
@@ -6523,12 +7002,20 @@ class TaskManager(BaseManager):
                     await asyncio.sleep(0.1)
                     continue
                 if age >= threshold and not nothing_to_decide:
-                    logger.info(
-                        f"LanguageSwitcher: idle-flush — detector speech idle {age:.1f}s with no main turn "
-                        f"(buffered_lang={buffered_lang!r}, active={self.language!r}, threshold={threshold}s, "
-                        f"caller_speaking={caller_speaking}); running switch decision"
-                    )
-                    await self.handle_language_switch(spawn_language=self.language)
+                    if self.__spoken_over_welcome(pool):
+                        # Judged alone, a "Hello" could switch; a kept turn landing after this decides without it.
+                        dropped, _ = pool.take_lid_transcript()
+                        logger.info(
+                            "LanguageSwitcher: idle-flush dropped detector speech from over the welcome (%r)",
+                            safe_log_text(dropped, 60),
+                        )
+                    else:
+                        logger.info(
+                            f"LanguageSwitcher: idle-flush — detector speech idle {age:.1f}s with no main turn "
+                            f"(buffered_lang={buffered_lang!r}, active={self.language!r}, threshold={threshold}s, "
+                            f"caller_speaking={caller_speaking}); running switch decision"
+                        )
+                        await self.handle_language_switch(spawn_language=self.language)
                     # Spin-guard: a healthy decision drains the buffer (age → None) and the loop
                     # parks on the buffer event next iteration. If it returned WITHOUT draining
                     # (e.g. an ignore-input flag flipped after the loop-top guard), the buffer stays
@@ -6617,6 +7104,16 @@ class TaskManager(BaseManager):
             detector_idle_s = pool.lid_buffer_age()
             if detector_idle_s is None or detector_idle_s < settle_ms / 1000:
                 await asyncio.sleep(settle_ms / 1000)
+                # Call cleanup can run during the settle and clear conversation_history, which is read below.
+                if (
+                    self.conversation_ended
+                    or self.conversation_history is None
+                    or self._should_ignore_transcriber_input()
+                ):
+                    logger.info(
+                        "LanguageSwitcher: hangup/transfer/teardown in progress — abandoning switch (post-settle)"
+                    )
+                    return None
 
         buffered_max_segment_s = pool.lid_buffer_max_segment_seconds()
         # Peek confidence + segments before take_lid_transcript() drains the buffer.
@@ -6682,6 +7179,9 @@ class TaskManager(BaseManager):
             late_synth = self.tools.get("synthesizer")
             if not isinstance(late_synth, SynthesizerPool) or detected_lang in late_synth.labels:
                 self.__arm_lid_playback_gate((meta_info or {}).get("sequence_id"), asyncio.current_task())
+        # Separate from the arm: it also covers a gate armed at spawn for another language, and idle-flush decides.
+        if detected_lang and detected_lang != active and foreign_max_segment_s >= min_segment_s:
+            self.__open_detected_language(asyncio.current_task(), detected_lang)
 
         # Speculative follow-up: generate the reply on the main LLM in parallel with the
         spec_task = None
@@ -6721,7 +7221,7 @@ class TaskManager(BaseManager):
         decide_started_at = time.time()
         decision = None
 
-        def emit_lid_decision(outcome, switched_to=None, context_note=None, inflight_activity=None):
+        def emit_lid_decision(outcome, switched_to=None, context_note=None, inflight_activity=None, detail=None):
             # pool is a confirmed TranscriberPool here (guarded at function entry).
             # Snapshot the in-flight response now unless the caller passed a pre-truncation
             activity = inflight_activity if inflight_activity is not None else self._inflight_response_activity()
@@ -6745,6 +7245,26 @@ class TaskManager(BaseManager):
                     detector_fallback=detector_fallback,
                 )
             )
+            # Say what the call actually did, so "the judge said switch" isn't read as "switched".
+            target = (decision or {}).get("target_language")
+            line = None
+            if outcome == "switched":
+                voice = getattr(self.tools.get("synthesizer"), "active_label", None)
+                line = (
+                    f"switched {active} → {switched_to} (transcriber {getattr(pool, 'active_label', None)}, "
+                    f"voice {voice}, prompt {self.language})"
+                )
+            elif target and outcome != "stay":
+                line = f"not switched to {target}: {outcome}" + (f" ({detail})" if detail else "")
+            if line:
+                convert_to_request_log(
+                    message=line,
+                    meta_info=meta_info or {},
+                    model=None,
+                    component=LogComponent.LLM_LANGUAGE_SWITCH,
+                    direction=LogDirection.RESPONSE,
+                    run_id=self.run_id,
+                )
 
         # Timeout strictly around the LLM call (NOT the switch itself — cancelling
         # mid-switch could leave the pools half-switched). The litellm default is
@@ -6773,7 +7293,7 @@ class TaskManager(BaseManager):
             emit_lid_decision("no_decision")
             return
         # decide() can take seconds; a hangup/transfer may have started meanwhile — re-check
-        if self.conversation_ended or self._should_ignore_transcriber_input():
+        if self.conversation_ended or self.conversation_history is None or self._should_ignore_transcriber_input():
             logger.info("LanguageSwitcher: hangup/transfer/teardown in progress — abandoning switch (post-decide)")
             emit_lid_decision("gated:hangup")
             return None
@@ -6871,7 +7391,7 @@ class TaskManager(BaseManager):
                     f"(corroborated={corroborated}, detector_prob={detector_lang_confidence}) (or missing) — "
                     f"no switch (reason={reasoning})"
                 )
-                emit_lid_decision("gated:low_confidence")
+                emit_lid_decision("gated:low_confidence", detail=f"confidence {target_conf} < {effective_min_conf}")
                 return
 
             # Substance gate: acknowledgment-length audio mis-tags languages. Short turns need at
@@ -6929,6 +7449,16 @@ class TaskManager(BaseManager):
             if "input" in self.tools:
                 self.tools["input"].update_is_audio_being_played(False, AudioPlaybackReason.LID_SWITCH_TRUNCATE)
             await self.__cleanup_downstream_tasks()
+            # The trace keeps the cut reply's request rows, which read like a reply that was spoken; mark the cut.
+            # Same component as discarded speculation, so it is never billed.
+            convert_to_request_log(
+                message=f"Reply in progress cancelled for the switch to '{target}'",
+                meta_info=meta_info or {},
+                model=None,
+                component=LogComponent.LLM_LANGUAGE_SWITCH,
+                direction=LogDirection.RESPONSE,
+                run_id=self.run_id,
+            )
             # Sequence invalidated — the held audio can no longer ship; safe to open the gate.
             self.lid_playback_gate = None
             if activity.get("audio_playing"):
@@ -6939,7 +7469,11 @@ class TaskManager(BaseManager):
                     await asyncio.sleep(audio_gap_s)
                     # The gap is an await like any other: teardown may have started during it,
                     # and a switch applied now would flip the pools under a goodbye.
-                    if self.conversation_ended or self._should_ignore_transcriber_input():
+                    if (
+                        self.conversation_ended
+                        or self.conversation_history is None
+                        or self._should_ignore_transcriber_input()
+                    ):
                         logger.info("LanguageSwitcher: hangup/transfer during audio gap — abandoning switch")
                         emit_lid_decision("gated:hangup", inflight_activity=activity)
                         return None
@@ -6959,6 +7493,9 @@ class TaskManager(BaseManager):
         )
         await self.switch_language(target, triggered_by="lid_llm", context_note=context_note)
         emit_lid_decision("switched", switched_to=target, context_note=context_note, inflight_activity=activity)
+        if self.conversation_history is None:
+            # Call cleanup ran during the switch: no history to correct and no caller left to answer.
+            return None
 
         # Put the caller's actual words into conversation history. Turn-boundary path:
         # the locked-pool ASR garbled this turn, so replace it with the unbiased
@@ -7103,7 +7640,7 @@ class TaskManager(BaseManager):
             # Pre-warmed wire-format clip pushed straight to the transport. Both end-flags required
             handoff_meta.update(
                 {
-                    "format": "mulaw" if self.__handoff_mulaw_wire() else "pcm",
+                    "format": "mulaw" if self.__mulaw_wire() else "pcm",
                     "end_of_llm_stream": True,
                     "end_of_synthesizer_stream": True,
                     "is_first_chunk": True,
@@ -7144,7 +7681,7 @@ class TaskManager(BaseManager):
         # As in the legacy handoff: render after the runtime placeholders so {customer_name} resolves.
         return update_prompt_with_context(text, self.context_data)
 
-    def __handoff_mulaw_wire(self) -> bool:
+    def __mulaw_wire(self) -> bool:
         """True on telephony (mu-law@8k clip), False on web/freeswitch (raw PCM@24k)."""
         return self.tools["output"].get_provider() in SUPPORTED_OUTPUT_TELEPHONY_HANDLERS
 
@@ -7156,78 +7693,246 @@ class TaskManager(BaseManager):
             return
 
         # A call has exactly one transport, so render in its wire format only.
-        mulaw_wire = self.__handoff_mulaw_wire()
+        mulaw_wire = self.__mulaw_wire()
+        multilingual = (self.task_config["tools_config"].get("synthesizer") or {}).get("multilingual") or {}
 
         async def render(label, synth):
             text = self.__handoff_text_for(label)
             if not text:
                 return
+            label_config = multilingual.get(label) or {}
             cache_key = (
                 synth.__class__.__name__,
                 getattr(synth, "voice_id", None) or getattr(synth, "voice", None),
                 text,
                 "mulaw" if mulaw_wire else f"pcm{WEBCALL_TTS_SAMPLE_RATE}",
+                # The cache is process-wide: another agent may share this voice with other dictionaries.
+                pronunciation_dictionary_key(
+                    label_config.get("provider"),
+                    label_config.get("provider_config"),
+                    label_config.get("pronunciation_rules"),
+                ),
             )
             cached = HANDOFF_CLIP_CACHE.get(cache_key)
             if cached:
                 self.handoff_audio_cache[label] = cached
                 return
-            # Under ~50ms is a failed one-shot returning a sentinel, not a clip.
-            min_clip_bytes = 400 if mulaw_wire else 2400
             try:
-                clip = None
-                # Prefer a native one-shot in the wire format when the provider offers it.
-                if mulaw_wire:
-                    telephony_one_shot = getattr(synth, "synthesize_telephony_clip", None)
-                    if telephony_one_shot is not None:
-                        clip = await telephony_one_shot(text)
-                else:
-                    pcm_one_shot = getattr(synth, "synthesize_pcm_clip", None)
-                    if pcm_one_shot is not None:
-                        clip = await pcm_one_shot(text, WEBCALL_TTS_SAMPLE_RATE)
-                # Before the fallback, so synthesize() still gets its turn.
-                if clip and len(clip) < min_clip_bytes:
-                    logger.warning(
-                        f"LanguageSwitcher: one-shot for '{label}' returned {len(clip)}B — falling back to synthesize()"
-                    )
-                    clip = None
-                if not clip:
-                    audio = await synth.synthesize(text)
-                    if not audio:
-                        return
-                    # pydub decode shells out to ffprobe/ffmpeg — keep it off the event loop.
-                    clip = await asyncio.to_thread(self.__handoff_clip_convert, synth, audio, mulaw_wire)
-                if clip and len(clip) < min_clip_bytes:
-                    logger.error(f"LanguageSwitcher: handoff clip for '{label}' is {len(clip)}B — discarding")
-                    return
+                clip = await render_clip(synth, text, mulaw_wire)
                 if clip:
+                    synth.synthesized_characters = getattr(synth, "synthesized_characters", 0) + len(text)
                     self.handoff_audio_cache[label] = clip
                     if len(HANDOFF_CLIP_CACHE) >= HANDOFF_CLIP_CACHE_MAX:
                         HANDOFF_CLIP_CACHE.pop(next(iter(HANDOFF_CLIP_CACHE)))
                     HANDOFF_CLIP_CACHE[cache_key] = clip
-                    synth.synthesized_characters = getattr(synth, "synthesized_characters", 0) + len(text)
                     logger.info(f"LanguageSwitcher: pre-warmed handoff clip '{label}' ({len(clip)} bytes)")
             except Exception as e:
                 logger.error(f"LanguageSwitcher: handoff prewarm failed for '{label}': {e}")
 
         await asyncio.gather(*(render(label, synth) for label, synth in pool.synthesizers.items()))
 
-    def __handoff_clip_convert(self, synth, audio, mulaw_wire):
-        """Decode a one-shot render into the wire format. Blocking — run off-loop."""
-        kwargs = {
-            "rate_hint": getattr(synth, "sampling_rate", 0) or getattr(synth, "sample_rate", 0) or 8000,
-            "format_hint": getattr(synth, "format", "") or "",
+    def __fixed_line_wire_format(self):
+        """Wire format a stored fixed-line clip plays in on this call, or None when it has no single one."""
+        if self.turn_based_conversation:
+            return None
+        if self.__mulaw_wire():
+            return "mulaw"
+        if self.is_web_based_call or self.tools["output"].get_provider() == TelephonyProvider.FREESWITCH.value:
+            return "pcm"
+        return None
+
+    async def __play_fixed_line_clip(self, text, meta_info):
+        """Play a fixed line from the clip this process holds; on a miss speak it live and load the clip for later calls."""
+        category = meta_info["message_category"]
+        if not text or category not in self.fixed_line_categories or not self.assistant_id:
+            return False
+        wire_format = self.__fixed_line_wire_format()
+        if not wire_format:
+            return False
+        synth = self.tools["synthesizer"]
+        label = None
+        if isinstance(synth, SynthesizerPool):
+            label = synth.active_label
+            synth = synth.synthesizers[label]
+        voice_identity = self.fixed_line_voices.get(label)
+        if voice_identity is None or not synth.one_shot_matches_stream:
+            return False
+        mulaw_wire = wire_format == "mulaw"
+        clip_key = fixed_line_clip_key(text, voice_identity, wire_format)
+        storage = {
+            "agent_name": self.assistant_name,
+            "audio_format": wire_format,
+            "assistant_id": self.assistant_id,
+            "local": self.is_local,
         }
-        if mulaw_wire:
-            clip = audio_to_mulaw8k(audio, **kwargs)
-        else:
-            clip = audio_to_pcm(audio, target_sample_rate=WEBCALL_TTS_SAMPLE_RATE, **kwargs)
+        clip = recall_clip(clip_key)
         if clip is None:
-            logger.error(
-                f"LanguageSwitcher: handoff clip for {synth.__class__.__name__} is a compressed container "
-                f"pydub can't decode into {'mulaw' if mulaw_wire else 'pcm'} — skipping"
+            load_fixed_line_clip(synth, text, clip_key, mulaw_wire, storage)
+            return False
+
+        meta_info = {
+            **meta_info,
+            "format": wire_format,
+            "text": text,
+            "type": "audio",
+            "cached": True,
+            "end_of_llm_stream": True,
+        }
+        for direction in (LogDirection.REQUEST, LogDirection.RESPONSE):
+            convert_to_request_log(
+                message=text,
+                meta_info=meta_info,
+                component=LogComponent.SYNTHESIZER,
+                direction=direction,
+                model=self.synthesizer_provider,
+                is_cached=True,
+                engine=self.tools["synthesizer"].get_engine(),
+                run_id=self.run_id,
             )
-        return clip
+        pieces = clip_pieces(clip, mulaw_wire)
+        for index, piece in enumerate(pieces):
+            piece_meta = {
+                **meta_info,
+                "is_first_chunk": index == 0,
+                "end_of_synthesizer_stream": index == len(pieces) - 1,
+            }
+            self.__enqueue_chunk(piece, index, len(pieces), piece_meta)
+        self.synthesizer_cached_characters += len(text)
+        logger.info(f"Playing stored {category} clip {clip_key} ({len(clip)} bytes)")
+        return True
+
+    def __reply_cache_slot(self, text, meta_info):
+        """(prefix, object_key, wire_format) when this push is a whole LLM reply in one piece, else None."""
+        if not self.tts_response_cache:
+            return None
+        sequence_id = meta_info.get("sequence_id")
+        first_push = sequence_id not in self._synth_pushed_sequences
+        self._synth_pushed_sequences.add(sequence_id)
+        if not first_push or sequence_id in (None, -1) or meta_info.get("message_category"):
+            return None
+        if not meta_info.get("end_of_llm_stream") or not text or not text.strip():
+            return None
+        wire_format = self.__fixed_line_wire_format()
+        synth = self.tools["synthesizer"]
+        voice_identity = self.fixed_line_voices.get(synth.active_label if isinstance(synth, SynthesizerPool) else None)
+        if not wire_format or voice_identity is None:
+            return None
+        prefix = self.tts_response_cache.prefix(voice_identity, wire_format)
+        self.tts_response_cache.warm(prefix)
+        return prefix, self.tts_response_cache.object_key(prefix, " ".join(text.split())), wire_format
+
+    async def __replay_cached_reply(self, text, meta_info):
+        """Play a whole reply from its stored clip; False means synthesize it live, capturing it to learn the line."""
+        slot = self.__reply_cache_slot(text, meta_info)
+        if slot is None:
+            return False
+        prefix, object_key, wire_format = slot
+        cache = self.tts_response_cache
+        if not cache.has(object_key, prefix):
+            self._response_captures[meta_info["sequence_id"]] = Capture(
+                object_key, prefix, " ".join(text.split()), wire_format=wire_format
+            )
+            return False
+        # The same line twice in one call goes live, so a re-prompt is not word-for-word identical audio.
+        if object_key in self._replayed_reply_keys:
+            return False
+        started = time.perf_counter()
+        clip = cache.fetch(object_key)
+        if clip is None:
+            return False
+        audio_format, chunks = clip
+        fetch_s = time.perf_counter() - started
+        self._replayed_reply_keys.add(object_key)
+        self.synthesizer_cached_characters += len(text)
+        base = {**meta_info, "format": audio_format, "text": text, "is_cached": True, "synthesizer_latency": fetch_s}
+        for index, (audio, text_synthesized) in enumerate(chunks):
+            chunk_meta = {**base, "text_synthesized": text_synthesized, "is_first_chunk": index == 0}
+            self.__enqueue_synthesized({"data": audio, "meta_info": {**chunk_meta, "mark_id": str(uuid.uuid4())}})
+        end_meta = {**base, "text_synthesized": "", "end_of_synthesizer_stream": True, "mark_id": str(uuid.uuid4())}
+        self.__enqueue_synthesized({"data": b"\x00", "meta_info": end_meta})
+        self.__record_cached_reply_latency(meta_info, text, fetch_s)
+        convert_to_request_log(
+            message=text,
+            meta_info=base,
+            component=LogComponent.SYNTHESIZER,
+            direction=LogDirection.RESPONSE,
+            model=self.synthesizer_provider,
+            is_cached=True,
+            engine=self.tools["synthesizer"].get_engine(),
+            run_id=self.run_id,
+        )
+        logger.info(f"Replayed reply clip {object_key} for sequence {meta_info.get('sequence_id')}")
+        return True
+
+    def __record_cached_reply_latency(self, meta_info, text, fetch_s):
+        synth = self.tools["synthesizer"]
+        if isinstance(synth, SynthesizerPool):
+            synth = synth.synthesizers[synth.active_label]
+        synth._upsert_turn_latency(
+            {
+                "turn_id": meta_info.get("turn_id"),
+                "sequence_id": meta_info.get("sequence_id"),
+                "tts_start_ms": meta_info.get("tts_start_ms"),
+                "first_result_latency_ms": round(fetch_s * 1000),
+                "total_stream_duration_ms": round(fetch_s * 1000),
+                "characters": len(text),
+                "message_category": meta_info.get("message_category"),
+                "cached": True,
+            }
+        )
+
+    def __keep_rendered_text(self, meta_info):
+        """A reply whose synthesis failed partway keeps only the text that was rendered, in history and out of the
+        reply cache. A reply the LLM is still writing is cut when it is committed."""
+        self._response_captures.pop(meta_info.get("sequence_id"), None)
+        rendered = meta_info.get("text_rendered") or ""
+        response_uid = meta_info.get("response_uid")
+        logger.info(f"Synthesis failed partway: keeping {len(rendered)} rendered chars of response_uid {response_uid}")
+        if response_uid is None:
+            return
+        # A reply not committed yet is cut when it is; a committed one is cut here.
+        if meta_info.get("sequence_id") not in self._committed_assistant_sequences:
+            self._rendered_before_failure[response_uid] = rendered
+        self.conversation_history.sync_response_after_interruption(response_uid, rendered, self._rendered_prefix)
+        self.conversation_history.sync_interim_response_after_interruption(
+            response_uid, rendered, self._rendered_prefix
+        )
+        # The duplicate check compares a regenerated reply with what the caller heard, not what was sent.
+        if self._last_spoken_assistant and self._last_spoken_assistant[0] == meta_info.get("turn_id"):
+            cut = self._rendered_prefix(self._last_spoken_assistant[1], rendered)
+            self._last_spoken_assistant = (self._last_spoken_assistant[0], cut) if cut else None
+
+    def _rendered_prefix(self, original, rendered):
+        """The start of original that rendered says, matched without whitespace, since rendered joins the requests'
+        texts with single spaces."""
+        target = "".join((rendered or "").split())
+        if original and target:
+            matched = 0
+            for index, char in enumerate(original):
+                if char.isspace():
+                    continue
+                if char != target[matched]:
+                    break
+                matched += 1
+                if matched == len(target):
+                    return original[: index + 1]
+        return self.update_transcript_for_interruption(original, rendered)
+
+    def __capture_reply_audio(self, message):
+        """Keep a learning reply's live audio; at its end, hand the whole clip to the cache."""
+        meta_info = message["meta_info"]
+        capture = self._response_captures.get(meta_info.get("sequence_id"))
+        if capture is None:
+            return
+        if message["data"] != b"\x00":
+            capture.chunks.append((message["data"], meta_info.get("text_synthesized", "")))
+            capture.audio_format = meta_info.get("format")
+        if not meta_info.get("end_of_synthesizer_stream"):
+            return
+        del self._response_captures[meta_info["sequence_id"]]
+        if capture.chunks:
+            seconds = sum(wire_seconds(audio, capture.wire_format == "mulaw") for audio, _ in capture.chunks)
+            self.tts_response_cache.finish_capture(capture, seconds)
 
     def __language_directive(self, label: str) -> str:
         """The one standing language order, installed at setup and on every switch."""
@@ -7244,6 +7949,23 @@ class TaskManager(BaseManager):
             f"alphanumeric identifiers, digits, codes, or lines these instructions mark as "
             f"verbatim/legal — read those exactly as written; they are language-neutral."
         )
+
+    def prompt_transcript_due(self, speculative: bool = False) -> bool:
+        """Whether this reply gets the earlier turns as prompt text (language_switch_prompt_transcript flag).
+
+        From the speculative post-switch reply to the end of the call: some models follow the language of
+        the chat history over every instruction, and go back to the old language as soon as the history is
+        sent as messages again, even after several replies in the new one. Simple LLM agents only: graph and
+        knowledge-base agents build their own request and get it unchanged.
+        """
+        tools_config = self.task_config.get("tools_config", {})
+        if (
+            not tools_config.get("language_switch_prompt_transcript")
+            or not self.language_switcher
+            or (tools_config.get("llm_agent") or {}).get("agent_type", "simple_llm_agent") != "simple_llm_agent"
+        ):
+            return False
+        return speculative or bool(self.language_switch_events)
 
     def __apply_language_directive(self, label: str, context_note: str = None) -> None:
         """Install or refresh the language directive at the end of the system prompt.
@@ -7387,6 +8109,8 @@ class TaskManager(BaseManager):
         else:
             # Idle-flush: the locked ASR produced no turn — append the SAME trailing-utterance
             messages.append({"role": "user", "content": idle_user_text or detector_transcript})
+        if self.prompt_transcript_due(speculative=True):
+            messages = with_prompt_transcript(messages)
         spec_meta = {
             "request_id": str(uuid.uuid4()),
             "sequence_id": -1,
@@ -7575,19 +8299,16 @@ class TaskManager(BaseManager):
                                             "_cb_synthesizer_connect_reported",
                                         )
 
-                                if self.tools["output"].process_in_chunks(self.yield_chunks):
-                                    number_of_chunks = math.ceil(len(message["data"]) / self.output_chunk_size)
-                                    for chunk_idx, chunk in enumerate(
-                                        yield_chunks_from_memory(message["data"], chunk_size=self.output_chunk_size)
-                                    ):
-                                        self.__enqueue_chunk(chunk, chunk_idx, number_of_chunks, meta_info)
-                                else:
-                                    self.buffered_output_queue.put_nowait(message)
+                                self.__enqueue_synthesized(message)
+                                if meta_info.get("synthesis_failed"):
+                                    self.__keep_rendered_text(meta_info)
+                                self.__capture_reply_audio(message)
                             else:
                                 # Non-streaming output
                                 logger.info("Stream not enabled, sending entire audio")
                                 # TODO handle is audio playing over here
-                                await self.tools["output"].handle(message)
+                                if await self.tools["output"].handle(message):
+                                    self.__observe_tts_audio(message)
                                 if meta_info.get("end_of_synthesizer_stream", False):
                                     self._turn_audio_flushed.set()
 
@@ -7605,6 +8326,7 @@ class TaskManager(BaseManager):
                                 )
                         else:
                             logger.info(f"Skipping message with sequence_id: {sequence_id}")
+                            self._response_captures.pop(sequence_id, None)
                             # A retired sequence's final chunk is skipped here, so its
                             # is_final_chunk mark never reaches Plivo and no mark echo ever
                             # arrives to clear is_audio_being_played. Without this, the flag
@@ -7653,9 +8375,7 @@ class TaskManager(BaseManager):
     def _stamp_cached_clip_text(self, meta_info):
         """Give the mark its text so an interrupted clip can be trimmed. Cached-send branch
         only: the cache-miss path re-synthesizes live and would stamp every chunk. See INIT.md."""
-        if meta_info.get("message_category") not in CACHED_SINGLE_MARK_CATEGORIES or meta_info.get(
-            "is_silence_trigger"
-        ):
+        if meta_info.get("message_category") not in CACHED_SINGLE_MARK_CATEGORIES:
             return
         meta_info["text_synthesized"] = meta_info.get("text", "")
 
@@ -7677,6 +8397,7 @@ class TaskManager(BaseManager):
                     voice_id=self.synthesizer_voice_id,
                     model=self.synthesizer_model,
                     render_settings=self.synthesizer_render_settings,
+                    pronunciation=self.synthesizer_pronunciation_key,
                 )
             if self.turn_based_conversation or self.task_config["tools_config"]["output"]["provider"] == "default":
                 # Static-node clips are pre-generated as mp3 keyed by md5(text); fetch that
@@ -7706,6 +8427,9 @@ class TaskManager(BaseManager):
                 meta_info["format"] = audio_format
                 meta_info["end_of_synthesizer_stream"] = True
                 await self.tools["output"].handle(create_ws_data_packet(audio_chunk, meta_info))
+                if static_node_audio:
+                    # Sent directly rather than through the output loop, which is what marks a clip flushed.
+                    self._turn_audio_flushed.set()
             else:
                 if meta_info.get("message_category", None) == "filler":
                     logger.info(f"Getting {text} filler from local fs")
@@ -7830,7 +8554,7 @@ class TaskManager(BaseManager):
                             run_id=self.run_id,
                         )
                         await self.__send_preprocessed_audio(meta_info, get_md5_hash(text))
-                    else:
+                    elif not await self.__replay_cached_reply(text, meta_info):
                         self.synthesizer_characters += len(text)
                         await self.tools["synthesizer"].push(message)
                 else:
@@ -7867,7 +8591,10 @@ class TaskManager(BaseManager):
             if self.tools["input"].welcome_message_played():
                 logger.info(f"Welcome message has been played")
                 self.first_message_passing_time = time.time()
-                if len(self.transcriber_message):
+                if self.__opening_node_ends_call():
+                    logger.info(f"Opening node {self.opening_node.get('id')!r} ends the call after its message")
+                    await self.__hang_up_after_reply()
+                elif len(self.transcriber_message):
                     logger.info(f"Sending the accumulated transcribed message - {self.transcriber_message}")
                     await self.__send_first_message(self.transcriber_message)
                     self.transcriber_message = ""
@@ -7875,6 +8602,19 @@ class TaskManager(BaseManager):
 
             await asyncio.sleep(0.1)
         self.handle_accumulated_message_task = None
+
+    def __observe_tts_audio(self, message):
+        try:
+            self.tts_audio_monitor.observe(message["meta_info"], message.get("data"))
+        except Exception as e:
+            logger.warning(f"TTS audio monitor skipped a chunk: {e}")
+
+    def __tts_audio_quality(self, chunk_marks):
+        try:
+            return self.tts_audio_monitor.summary(chunk_marks)
+        except Exception as e:
+            logger.warning(f"TTS audio monitor summary failed: {e}")
+            return None
 
     # Currently this loop only closes in case of interruption
     # but it shouldn't be the case.
@@ -7935,6 +8675,7 @@ class TaskManager(BaseManager):
                             if sequence_id is not None:
                                 self._sent_audio_sequences.add(sequence_id)
                             self._commit_staged_assistant_history(sequence_id)
+                            self.__observe_tts_audio(message)
                         # Track when agent audio first starts flowing for this sequence.
                         # Only fire on real audio bytes — BOS/EOS control packets are strings
                         # and fire before _synthesize() sets tts_start_ms, causing inversion.
@@ -8077,6 +8818,8 @@ class TaskManager(BaseManager):
                 "format": self.task_config["tools_config"]["output"].get("format", "pcm"),
             }
         )
+        # A re-prompt repeats the question on purpose; fresh, so the duplicate gate never silences it.
+        self._pending_user_input = (meta_info.get("turn_id"), injected_message, True)
         self.response_in_pipeline = True
         task = asyncio.create_task(self._run_llm_task(create_ws_data_packet(injected_message, meta_info)))
         self.llm_task = task
@@ -8085,6 +8828,10 @@ class TaskManager(BaseManager):
         except asyncio.CancelledError:
             logger.info("Silence repeat generation cancelled by interruption")
             return
+
+    def _trunk_transfer_ringing(self) -> bool:
+        """A trunk transfer rings with the fork still attached; the media node ends the call if it fails."""
+        return self.has_transfer and self._is_trunk_call() and not self._trunk_transfer_refused
 
     def _should_stall_hangup(self, audio_playing, time_since_last_spoken_ai_word, time_since_user_last_spoke):
         """Hang up when the call has made no forward progress at all: no audio playing and both
@@ -8107,20 +8854,16 @@ class TaskManager(BaseManager):
             )
         return fires
 
-    def _silence_repeat_cap(self):
-        """[silence] re-prompts allowed in the current silence period. A period restarts when the user
-        speaks or the graph moves to another node, and the cap never drops below what the node's own
-        _silence_repeats exit edge needs, so that edge can still fire."""
+    def _note_caller_speech(self):
+        """Restart the silence clock and the [silence] re-prompt budget: the caller spoke."""
+        self.time_since_last_spoken_human_word = time.time()
+        self._silence_repeats_sent = 0
+
+    def _silence_reprompt_allowed(self):
+        """Whether another [silence] re-prompt may go out since the caller last spoke."""
         if self.hang_conversation_after <= 0:
-            return math.inf  # no silence hangup to hand over to: a cap would leave the caller in dead air
-        llm_agent = self.tools.get("llm_agent")
-        # time_since_last_spoken_human_word holds the user's last-speech timestamp, so a change means they spoke
-        period = (self.time_since_last_spoken_human_word, getattr(llm_agent, "current_node_id", None))
-        if period != self._silence_period:
-            self._silence_period = period
-            self._silence_repeats_sent = 0
-        exit_at = llm_agent.silence_exit_threshold() if hasattr(llm_agent, "silence_exit_threshold") else 0
-        return max(self.max_silence_repeats, exit_at)
+            return True  # no silence hangup to hand over to: a cap would leave the caller in dead air
+        return self._silence_repeats_sent < self.max_silence_repeats or self.tools["llm_agent"].silence_exit_pending()
 
     def _pipeline_busy(self, audio_playing):
         """True while the agent is speaking or about to: response_in_pipeline can read False in the gap between a response's synth push and its first audio chunk, so _synthesis_awaiting_first_audio covers it."""
@@ -8148,11 +8891,12 @@ class TaskManager(BaseManager):
 
     async def __check_for_completion(self):
         logger.info(f"Starting task to check for completion")
-        # Exotel and sip-trunk have no carrier-side stream timeout, so this is their only cap.
+        # Exotel, sip-trunk and trunk have no carrier-side stream timeout, so this is their only cap.
         # A chat session is not a call and is never capped.
         is_call = (
             self.is_web_based_call
             or self.task_config["tools_config"]["input"]["provider"] in SUPPORTED_INPUT_TELEPHONY_HANDLERS
+            or self._is_trunk_call()
         )
         call_terminate = int((self.task_config.get("task_config") or {}).get("call_terminate") or 0) if is_call else 0
         while True:
@@ -8188,6 +8932,10 @@ class TaskManager(BaseManager):
                         logger.info(
                             f"Waiting for hangup mark event ({time_since_hangup:.1f}s / {self.hangup_mark_event_timeout}s)"
                         )
+                continue
+
+            # Nothing below may fire mid-transfer: no synthetic turn over the ringback, no hangup.
+            if self._trunk_transfer_ringing():
                 continue
 
             # An in-flight LLM task (including a tool-call API request + follow-up generation
@@ -8232,20 +8980,19 @@ class TaskManager(BaseManager):
             if self._pipeline_busy(self.tools["input"].is_audio_being_played_to_user()):
                 continue
 
-            silence_repeat_cap = self._silence_repeat_cap() if self.repeat_after_silence_seconds else 0
             if (
                 self.repeat_after_silence_seconds
-                and self._silence_repeats_sent < silence_repeat_cap
+                # An opening node arms its re-prompt before its message has played.
+                and (self.opening_node is None or self.tools["input"].welcome_message_played())
                 and time_since_last_spoken_ai_word > self.repeat_after_silence_seconds
                 and time_since_user_last_spoke > self.repeat_after_silence_seconds
                 and not self.response_in_pipeline
                 and not has_pending_generation
+                and self._silence_reprompt_allowed()
             ):
                 self._silence_repeats_sent += 1
-                if self._silence_repeats_sent == silence_repeat_cap:
-                    logger.info(
-                        f"Silence re-prompt cap reached ({silence_repeat_cap}), the silence hangup can now fire"
-                    )
+                if self._silence_repeats_sent == self.max_silence_repeats:
+                    logger.info(f"Silence re-prompt cap reached ({self.max_silence_repeats})")
                 await self._inject_and_run_llm(
                     f"[silence] User was silent for {self.repeat_after_silence_seconds} seconds"
                 )
@@ -8288,47 +9035,39 @@ class TaskManager(BaseManager):
                         continue
 
                     self.tools["input"].reset_response_heard_by_user()
-
-                    if self.should_record:
-                        meta_info = {
-                            "io": "default",
-                            "request_id": str(uuid.uuid4()),
-                            "cached": False,
-                            "sequence_id": -1,
-                            "format": "wav",
-                            "message_category": "is_user_online_message",
-                            "end_of_llm_stream": True,
-                        }
-                        await self._synthesize(create_ws_data_packet(user_online_message, meta_info=meta_info))
-                    else:
-                        meta_info = {
-                            "io": self.tools["output"].get_provider(),
-                            "request_id": str(uuid.uuid4()),
-                            "cached": False,
-                            "sequence_id": -1,
-                            "format": "pcm",
-                            "message_category": "is_user_online_message",
-                            "end_of_llm_stream": True,
-                        }
-                        await self._synthesize(create_ws_data_packet(user_online_message, meta_info=meta_info))
-                    self.conversation_history.append_assistant(
-                        user_online_message,
-                        exclude_from_llm=True,
-                        sequence_id=-1,
-                        message_category="is_user_online_message",
-                    )
-
-                    # Explicitly reset the audio flag after synthesizing the prompt.
-                    # handle_interruption() below sends clearAudio to Plivo and wipes the
-                    # mark dictionary, so the final-chunk mark echo will never arrive and
-                    # is_audio_being_played would stay stuck True forever — blocking the
-                    # silence-hangup gate in this loop indefinitely.
+                    # Clear what is still queued before the prompt goes out, or the clear cuts the prompt.
+                    await self.tools["output"].handle_interruption()
+                    # The clear wipes the marks of the audio it cut, so no echo resets this flag for them.
                     self.tools["input"].update_is_audio_being_played(
                         False, AudioPlaybackReason.SILENCE_HANGUP_INTERRUPT
                     )
 
-                # Just in case we need to clear messages sent before
-                await self.tools["output"].handle_interruption()
+                    meta_info = {
+                        "io": "default" if self.should_record else self.tools["output"].get_provider(),
+                        "request_id": str(uuid.uuid4()),
+                        "cached": False,
+                        "sequence_id": -1,
+                        "format": "wav" if self.should_record else "pcm",
+                        "message_category": IS_USER_ONLINE_MESSAGE,
+                        "end_of_llm_stream": True,
+                    }
+                    if not await self.__play_fixed_line_clip(user_online_message, meta_info):
+                        await self._synthesize(create_ws_data_packet(user_online_message, meta_info=meta_info))
+                    if self.user_online_message_in_llm_history:
+                        # Tells the LLM why it asked, so a "yes" answers the check and the open question stays open.
+                        self.conversation_history.append_user(
+                            f"[silence] User was silent for {self.trigger_user_online_message_after} seconds",
+                            exclude_from_transcript=True,
+                        )
+                    self.conversation_history.append_assistant(
+                        user_online_message,
+                        exclude_from_llm=not self.user_online_message_in_llm_history,
+                        sequence_id=-1,
+                        message_category="is_user_online_message",
+                    )
+                else:
+                    # Just in case we need to clear messages sent before
+                    await self.tools["output"].handle_interruption()
             else:
                 logger.info(
                     f"Only {time_since_last_spoken_ai_word} seconds since last spoken time stamp and hence not cutting the phone call"
@@ -8779,7 +9518,7 @@ class TaskManager(BaseManager):
                     logger.info(f"S2S caller: {event.content[:200]}")
                     self.user_spoke = True
                     self.conversation_history.append_user(event.content)
-                    self.time_since_last_spoken_human_word = time.time()
+                    self._note_caller_speech()
                     # Cleared here rather than in the output loop: the prompt's audio is not
                     # distinguishable from any other turn, but the caller answering is.
                     self.asked_if_user_is_still_there = False
@@ -8797,7 +9536,7 @@ class TaskManager(BaseManager):
                 # can give the agent the floor back. Barge-in sensitivity is tuned provider-side.
                 self.interruption_manager.on_user_speech_started()
                 # A speech start refreshes liveness, barge-in or not.
-                self.time_since_last_spoken_human_word = time.time()
+                self._note_caller_speech()
                 if self._s2s_agent_has_floor():
                     logger.info("S2S: caller barged in, dropping queued audio")
                     self.interruption_manager.on_interruption_triggered()
@@ -9162,7 +9901,7 @@ class TaskManager(BaseManager):
                             traceback.print_exc()
 
                     self.output_task = asyncio.create_task(self.__process_output_loop())
-                    if not self.turn_based_conversation or self.enforce_streaming:
+                    if streams_pipeline(self.turn_based_conversation, self.enforce_streaming):
                         self.hangup_task = asyncio.create_task(self.__check_for_completion())
 
                         if self.should_backchannel:
@@ -9402,6 +10141,7 @@ class TaskManager(BaseManager):
                 # record appended during that gather would never be persisted.
                 await process_task_cancellation(self.voicemail_handler.check_task, "voicemail_check_task")
                 await self._settle_routing_tails()
+                self._settle_hangup_detail()
 
                 output = {
                     "messages": self._prepare_precise_transcript_messages(self.history),
@@ -9417,6 +10157,7 @@ class TaskManager(BaseManager):
                     "synthesizer_characters": (
                         self.tools["synthesizer"].get_synthesized_characters() if _has_asr_tts else 0
                     ),
+                    "synthesizer_cached_characters": self.synthesizer_cached_characters,
                     "ended_by_assistant": self.ended_by_assistant,
                     "user_spoke": self.user_spoke,
                     "node_extracted_data": (
@@ -9480,6 +10221,7 @@ class TaskManager(BaseManager):
                     "voicemail_check_count": self.voicemail_handler.check_count,
                     "dtmf_events": list(self.dtmf_events),
                     "non_fatal_llm_error_events": list(self.non_fatal_llm_error_events),
+                    "non_fatal_synthesizer_error_events": list(self.non_fatal_synthesizer_error_events),
                     "component_error": self.component_error_event,
                     "language_switch_events": list(self.language_switch_events),
                     "transfer_call_events": list(self.transfer_call_events),
@@ -9490,6 +10232,7 @@ class TaskManager(BaseManager):
                     "transcriber_error_events": list(self.transcriber_error_events),
                     "transcriber_reconnect_count": getattr(self.tools.get("transcriber"), "reconnect_count", 0),
                     "blocked_audio_events": list(self.blocked_audio_events),
+                    "tts_audio_quality": self.__tts_audio_quality(output["latency_dict"]["synthesizer_chunk_marks"]),
                     "welcome_message_played_ts": (
                         round(
                             self.tools["input"].welcome_message_played_ts - self.conversation_start_init_ts,
@@ -9668,6 +10411,12 @@ class TaskManager(BaseManager):
                             await aux_llm.close()
                         except Exception as e:
                             logger.error(f"Error closing language detector LLM: {e}")
+                close_switcher = getattr(self.language_switcher, "aclose", None)
+                if close_switcher is not None:
+                    try:
+                        await close_switcher()
+                    except Exception as e:
+                        logger.error(f"Error closing language switcher: {e}")
                 for obs in self.observable_variables.values():
                     obs._observers.clear()
                 self.observable_variables.clear()
