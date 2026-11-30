@@ -265,7 +265,8 @@ async def test_an_asr_switch_is_recorded_with_what_the_new_provider_served_and_t
     replacement = MagicMock()
     entry = MagicMock(provider="sarvam", model="saaras:v3")
 
-    tm._TaskManager__on_transcriber_fallback("hi", MagicMock(model="nova-3"), replacement, entry, "HTTP 429")
+    failed_config = {"provider": "deepgram", "model": "nova-3", "language": "hi"}
+    tm._TaskManager__on_transcriber_fallback("hi", MagicMock(), replacement, entry, "HTTP 429", failed_config)
     await asyncio.sleep(0)
     replacement.billed_audio_s.return_value = 41.25
 
@@ -555,3 +556,24 @@ async def test_a_request_the_model_refused_moves_the_call_without_counting_again
     (event,) = tm.fallback_recorder.events
     assert (event["reason"], event["to"]["model"]) == ("http_400", "gpt-4.1-mini")
     tm._report_provider_health.assert_not_awaited()
+
+
+def test_provider_health_names_each_speech_provider_by_its_configured_model():
+    # The live clients name these differently (voice id appended, engine, no model); the breaker reads the config.
+    tm = setup_tm(
+        {
+            "tools_config": {
+                "transcriber": {"provider": "azure", "model": "azure", "language": "hi"},
+                "synthesizer": {"provider": "deepgram", "provider_config": {"model": "aura-2", "voice_id": "thalia"}},
+            }
+        }
+    )
+    tm.tools = {"transcriber": MagicMock(model=None), "synthesizer": MagicMock(model="aura-2-thalia")}
+    component_model = TaskManager._component_model.__get__(tm, TaskManager)
+    assert (component_model("transcriber"), component_model("synthesizer")) == ("azure", "aura-2")
+
+    pool = MagicMock(spec=tmmod.SynthesizerPool)
+    # Polly's saved config names an engine and no model, the same None the breaker keys it on.
+    pool.serving_config = {"provider": "polly", "provider_config": {"engine": "neural", "voice": "Kajal"}}
+    tm.tools = {"synthesizer": pool}
+    assert component_model("synthesizer") is None

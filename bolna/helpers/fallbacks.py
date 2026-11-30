@@ -27,6 +27,11 @@ class ProviderUnhealthy(Exception):
     """A provider passed over at call start because the caller marked it as failing other calls."""
 
 
+def configured_model(config):
+    """The model a transcriber or voice config names, as call setup and provider health know it."""
+    return ((config or {}).get("provider_config") or config or {}).get("model")
+
+
 def next_built(pending):
     """Pop entries off `pending` until one builds: (entry, instance), or None when none is left."""
     while pending:
