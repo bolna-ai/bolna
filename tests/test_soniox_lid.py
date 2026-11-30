@@ -4,6 +4,8 @@ exactly 1.0 on essentially every segment (Soniox tags an utterance's tokens unif
 across all prod QA calls, including a full English→Telugu-script transliteration), so it carried
 no information while trivially passing the detector-corroboration threshold."""
 
+import pytest
+
 from bolna.constants import SONIOX_DEFAULT_MULTILINGUAL_HINTS, SONIOX_ENDPOINT_TOKEN
 from bolna.lid.provider import LIDProvider
 from bolna.lid.sarvam import SarvamLID
@@ -232,3 +234,9 @@ def test_indian_agents_keep_the_default_hints():
     assert SonioxLID.hints_for(["hi", "en"]) == SONIOX_DEFAULT_MULTILINGUAL_HINTS
     assert SonioxLID.hints_for(None) == SONIOX_DEFAULT_MULTILINGUAL_HINTS
     assert _detector()._build_config()["language_hints"] == SONIOX_DEFAULT_MULTILINGUAL_HINTS
+
+
+@pytest.mark.parametrize("labels", [["hi", "od"], ["as", "en"], ["ne", "hi"], ["kok", "en"], ["multi"], ["zh", "or"]])
+def test_labels_soniox_rejects_as_hints_keep_the_default_hints(labels):
+    # Soniox answers an unsupported hint with 400 Invalid language hint, which would mute the detector all call.
+    assert SonioxLID.hints_for(labels) == SONIOX_DEFAULT_MULTILINGUAL_HINTS

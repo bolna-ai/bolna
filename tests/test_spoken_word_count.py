@@ -15,6 +15,9 @@ from bolna.helpers.utils import spoken_word_count, word_tokens
         ("मेरा बिल कब आएगा", 4),
         ("我知道了", 4),
         ("OK 我明天再打", 6),
+        ("对对对。", 3),  # Chinese punctuation is not a word
+        ("嗯。", 1),
+        ("对对对，好的，谢谢。", 7),
     ],
 )
 def test_spoken_word_count(text, expected):

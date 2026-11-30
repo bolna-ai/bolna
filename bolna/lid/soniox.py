@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from bolna.constants import (
     SONIOX_DEFAULT_MULTILINGUAL_HINTS,
     SONIOX_ENDPOINT_TOKEN,
+    SONIOX_HINT_LANGUAGES,
     SONIOX_WEBSOCKET_HOST,
 )
 from bolna.enums import TelephonyProvider
@@ -21,7 +22,8 @@ logger = configure_logger(__name__)
 
 
 class SonioxLID(LIDBackend):
-    """LID via Soniox stt-rt-v5, unbiased (multilingual hints, no language lock).
+    """LID via Soniox stt-rt-v5, no language lock. Hinted with the agent's languages when one is outside the
+    default set and Soniox accepts them all (e.g. English + Mandarin), otherwise with the default multilingual set.
 
     Finalized tokens accumulate into one segment per utterance (flushed on <end>) so
     segment cadence matches SarvamLID. Soniox returns no language probability → prob None.
@@ -50,9 +52,11 @@ class SonioxLID(LIDBackend):
     @staticmethod
     def hints_for(labels) -> list:
         """The agent's own languages when one is outside the default set (e.g. Mandarin), so Soniox isn't
-        steered toward languages the agent doesn't speak; otherwise the default set, as before."""
+        steered toward languages the agent doesn't speak; otherwise the default set, as before. A label Soniox
+        rejects as a hint (od, as, multi, ...) keeps the default set, since one bad hint fails the whole stream."""
         languages = list(dict.fromkeys((label or "").split("-")[0].lower() for label in labels or [] if label))
-        if languages and any(language not in SONIOX_DEFAULT_MULTILINGUAL_HINTS for language in languages):
+        outside_default = any(language not in SONIOX_DEFAULT_MULTILINGUAL_HINTS for language in languages)
+        if outside_default and all(language in SONIOX_HINT_LANGUAGES for language in languages):
             return languages
         return list(SONIOX_DEFAULT_MULTILINGUAL_HINTS)
 

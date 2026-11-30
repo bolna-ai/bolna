@@ -156,6 +156,15 @@ SONIOX_FINALIZE_DISCARD_S = 3.0
 # Hinted for multilingual auto-detect: Soniox identifies and code-switches across these in one
 # stream; hinting the relevant set sharpens accuracy over fully-open auto. No real-time as/od.
 SONIOX_DEFAULT_MULTILINGUAL_HINTS = ["en", "hi", "ta", "te", "kn", "ml", "mr", "bn", "gu", "pa", "ur"]
+# Languages Soniox accepts as hints (docs.soniox.com supported languages); any other hint is a 400.
+SONIOX_HINT_LANGUAGES = frozenset(
+    {
+        "af", "sq", "ar", "az", "eu", "be", "bn", "bs", "bg", "ca", "zh", "hr", "cs", "da", "nl", "en", "et", "fi",
+        "fr", "gl", "de", "el", "gu", "he", "hi", "hu", "id", "it", "ja", "kn", "kk", "ko", "lv", "lt", "mk", "ms",
+        "ml", "mr", "no", "fa", "pl", "pt", "pa", "ro", "ru", "sr", "sk", "sl", "es", "sw", "sv", "tl", "ta", "te",
+        "th", "tr", "uk", "ur", "vi", "cy",
+    }
+)  # fmt: skip
 SONIOX_AUTO_LANGUAGE_VALUES = {"", "multi", "auto", "multilingual", "unknown"}
 # CJK Unified Ideographs and Extension A. Chinese has no spaces between words, so word counts treat
 # each of these characters as a word.

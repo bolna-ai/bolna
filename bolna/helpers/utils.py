@@ -62,10 +62,9 @@ def word_tokens(text: str) -> list[str]:
 def spoken_word_count(text: str) -> int:
     """Words in a transcript, counting each Chinese character as a word: Chinese has no spaces, so a
     whole sentence would otherwise read as one word. Text without Chinese counts as it always has."""
-    han = len(HAN_CHARACTER.findall(text or ""))
-    if not han:
+    if not HAN_CHARACTER.search(text or ""):
         return len(text.split(" "))
-    return han + len(HAN_CHARACTER.sub(" ", text).split())
+    return len(word_tokens(text))
 
 
 class DictWithMissing(dict):
