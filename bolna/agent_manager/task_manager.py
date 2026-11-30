@@ -116,7 +116,6 @@ from bolna.helpers.utils import (
     get_date_time_from_timezone,
     calculate_audio_duration,
     create_ws_data_packet,
-    get_file_names_in_directory,
     get_raw_audio_bytes,
     fixed_line_clip_key,
     has_template_variables,
@@ -815,6 +814,8 @@ class TaskManager(BaseManager):
         self.hangup_task = None
 
         self.conversation_config = None
+        self.should_backchannel = False
+        self.backchanneling_task = None
 
         if task_id == 0:
             # An S2S task carries no synthesizer block; its voice lives on the s2s config.
@@ -1006,25 +1007,29 @@ class TaskManager(BaseManager):
                     minimum_wait_duration=self.minimum_wait_duration,
                 )
 
-                # Backchanneling presets are keyed on a synthesizer voice, which s2s has none of.
-                self.should_backchannel = self.conversation_config.get("backchanneling", False) and not self.__is_s2s()
-                self.backchanneling_task = None
                 self.backchanneling_start_delay = self.conversation_config.get("backchanneling_start_delay", 5)
                 self.backchanneling_message_gap = self.conversation_config.get(
                     "backchanneling_message_gap", 2
                 )  # Amount of duration co routine will sleep
-                if self.should_backchannel and not turn_based_conversation and task_id == 0:
-                    logger.info(f"Should backchannel")
+                # Only live voice tasks with a configured voice have a preset directory.
+                if (
+                    self.conversation_config.get("backchanneling", False)
+                    and not self.turn_based_conversation
+                    and self.synthesizer_voice
+                    and not self.__is_s2s()
+                ):
                     self.backchanneling_audios = f"{kwargs.get('backchanneling_audio_location', os.getenv('BACKCHANNELING_PRESETS_DIR'))}/{self.synthesizer_voice.lower()}"
-                    # self.num_files = list_number_of_wav_files_in_directory(self.backchanneling_audios)
                     try:
-                        self.filenames = get_file_names_in_directory(self.backchanneling_audios)
-                        logger.info(f"Backchanneling audio location {self.backchanneling_audios}")
-                    except Exception as e:
-                        logger.error(f"Something went wrong an putting should backchannel to false {e}")
-                        self.should_backchannel = False
-                else:
-                    self.backchanneling_audio_map = []
+                        with os.scandir(self.backchanneling_audios) as entries:
+                            self.filenames = [
+                                entry.name
+                                for entry in entries
+                                if entry.name.lower().endswith(".wav") and entry.is_file()
+                            ]
+                    except OSError as e:
+                        logger.warning(f"Could not read backchannel presets in {self.backchanneling_audios}: {e}")
+                    else:
+                        self.should_backchannel = bool(self.filenames)
                 # Agent welcome message
                 if "agent_welcome_message" in self.kwargs:
                     logger.info(f"Agent welcome message: {self.kwargs['agent_welcome_message']}")
