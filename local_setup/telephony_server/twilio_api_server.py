@@ -2,6 +2,7 @@ import os
 import json
 import requests
 import uuid
+from twilio.base.exceptions import TwilioRestException
 from twilio.twiml.voice_response import VoiceResponse, Connect
 from twilio.rest import Client
 from dotenv import load_dotenv
@@ -56,19 +57,19 @@ async def make_call(request: Request):
         print(f"telephony_host: {telephony_host}")
         print(f"bolna_host: {bolna_host}")
 
-        try:
-            call = twilio_client.calls.create(
-                to=call_details.get("recipient_phone_number"),
-                from_=twilio_phone_number,
-                url=f"{telephony_host}/twilio_connect?bolna_host={bolna_host}&agent_id={agent_id}",
-                method="POST",
-                record=True,
-            )
-        except Exception as e:
-            print(f"make_call exception: {str(e)}")
+        twilio_client.calls.create(
+            to=call_details.get("recipient_phone_number"),
+            from_=twilio_phone_number,
+            url=f"{telephony_host}/twilio_connect?bolna_host={bolna_host}&agent_id={agent_id}",
+            method="POST",
+            record=True,
+        )
 
         return PlainTextResponse("done", status_code=200)
 
+    except TwilioRestException as e:
+        print(f"Twilio call creation failed: status={e.status}, code={e.code}")
+        raise HTTPException(status_code=502, detail="Twilio could not start the call") from e
     except Exception as e:
         print(f"Exception occurred in make_call: {e}")
         raise HTTPException(status_code=500, detail="Internal Server Error")
