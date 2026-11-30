@@ -229,6 +229,32 @@ async def test_an_llm_switch_is_recorded_and_the_call_follows_the_model_now_serv
     assert TaskManager._web_search_openai_fallback_key.__get__(tm, TaskManager)() is None
 
 
+async def test_a_graph_or_knowledge_base_agent_reads_its_fallbacks_from_llm_config_and_names_the_node_model_that_failed():
+    tm = setup_tm({})
+    tm.llm_agent_config = {
+        "agent_type": "graph_agent",
+        "llm_config": {"fallbacks": [{"provider": "openai", "model": "gpt-4.1-mini"}]},
+    }
+    tm.llm_config = {"provider": "azure", "model": "azure/gpt-4.1-mini", "max_tokens": 200, "temperature": 0.1}
+    tm.kwargs = {"llm_fallback_credentials": [{"llm_key": "openai-key"}]}
+    tm.on_turn_usage = tm.on_overflow = None
+    tm._report_provider_health = AsyncMock()
+    tm._cb_tasks = set()
+    bind(tm, "_TaskManager__on_llm_fallback", "_TaskManager__on_llm_retry", "_TaskManager__spawn_health_report")
+
+    chain = TaskManager._TaskManager__with_llm_fallbacks.__get__(tm, TaskManager)(MagicMock())
+    assert isinstance(chain, FallbackLLM)
+
+    node_model = {"provider": "openai", "model": "gpt-5"}
+    error = type("ServiceUnavailable", (Exception,), {"status_code": 503})("down")
+    tm._TaskManager__on_llm_fallback(error, chain._pending[0], {"sequence_id": 4}, node_model)
+    await asyncio.sleep(0)
+
+    (event,) = tm.fallback_recorder.events
+    assert event["from"] == node_model
+    tm._report_provider_health.assert_awaited_once_with("llm", "openai", "gpt-5", False)
+
+
 async def test_an_asr_switch_is_recorded_with_what_the_new_provider_served_and_the_call_follows_it():
     tm = setup_tm({})
     tm.transcriber_provider = "deepgram"

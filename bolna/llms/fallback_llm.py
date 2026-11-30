@@ -78,7 +78,7 @@ class FallbackLLM:
     A turn that fails before yielding anything is re-run on the next entry, which then serves the rest of the
     call; a fault that may pass gets one more try on the same model first. Once a turn has yielded output it is
     never re-run: the caller may already be hearing it.
-    Everything else is answered by whichever LLM is serving.
+    Everything else is answered by whichever LLM is serving. A graph node's own LLM joins the chain via for_node().
     """
 
     def __init__(
@@ -91,6 +91,8 @@ class FallbackLLM:
     ):
         """passed_over is the agent's own LLM when the call starts past it; it is closed with the rest."""
         self._active = primary
+        # The agent's own LLM; while it serves, a graph node on its own model is served by that model.
+        self._own = passed_over if passed_over is not None else primary
         self._pending = list(entries)
         self._retired = [passed_over] if passed_over is not None else []
         self._on_switch = on_switch
@@ -108,10 +110,23 @@ class FallbackLLM:
     def active(self):
         return self._active
 
-    async def generate_stream(self, messages, *args, **kwargs):
+    def for_node(self, llm, provider, model):
+        """A graph node's own LLM, serving the node until the call moves to a fallback, then giving way to it."""
+        if self._pending:
+            llm.fail_fast()
+        return NodeLLM(self, llm, {"provider": provider, "model": model})
+
+    def _serving(self, node):
+        return node.llm if node is not None and self._active is self._own else self._active
+
+    def generate_stream(self, messages, *args, **kwargs):
+        return self._stream(None, messages, args, kwargs)
+
+    async def _stream(self, node, messages, args, kwargs):
+        failed = node.identity if node is not None else None
         retried = False
         while True:
-            llm = self._active
+            llm = self._serving(node)
             delivered = False
             started = time.monotonic()
             try:
@@ -123,7 +138,7 @@ class FallbackLLM:
                 if delivered:
                     raise
                 # Another stream running alongside this one already moved the call on; re-run there.
-                if self._active is not llm:
+                if self._serving(node) is not llm:
                     retried = False
                     continue
                 failed_fast = time.monotonic() - started <= RETRY_WITHIN_S
@@ -131,31 +146,31 @@ class FallbackLLM:
                 if self._pending and not retried and failed_fast and is_transient(error):
                     retried = True
                     logger.warning(f"LLM failed before any output, retrying once: {error!r}")
-                    self._notify(self._on_retry, error)
+                    self._notify(self._on_retry, error, failed if llm is not self._active else None)
                     # The failed request may have used up what a chained request relies on.
                     llm.invalidate_response_chain()
                     await asyncio.sleep(random.uniform(0.05, 0.15))
                     continue
-                if not self._switch(error, kwargs.get("meta_info")):
+                if not self._switch(error, kwargs.get("meta_info"), failed if llm is not self._active else None):
                     raise
                 retried = False
 
-    def _switch(self, error, meta_info):
-        """Move to the next entry that builds; False when none is left."""
+    def _switch(self, error, meta_info, failed=None):
+        """Move to the next entry that builds; False when none is left. failed names a node's own model that failed."""
         built = next_built(self._pending)
         if built is None:
             return False
         entry, llm = built
         logger.warning(f"LLM failed before any output, moving to {entry.provider}/{entry.model}: {error!r}")
-        self._move_to(entry, llm, error, meta_info)
+        self._move_to(entry, llm, error, meta_info, failed)
         return True
 
-    def _move_to(self, entry, llm, error, meta_info):
+    def _move_to(self, entry, llm, error, meta_info, failed=None):
         if self._pending:
             llm.fail_fast()
         self._retired.append(self._active)
         self._active = llm
-        self._notify(self._on_switch, error, entry, meta_info)
+        self._notify(self._on_switch, error, entry, meta_info, failed)
 
     def _notify(self, callback, *args):
         if callback is None:
@@ -172,3 +187,24 @@ class FallbackLLM:
                 await llm.close()
             except Exception as e:
                 logger.error(f"Error closing LLM {getattr(llm, 'model', None)}: {e}")
+
+
+class NodeLLM:
+    """A graph node's own LLM inside the call's fallback chain. Closing it closes only the node's own client."""
+
+    def __init__(self, chain, llm, identity):
+        self._chain = chain
+        self.llm = llm
+        self.identity = identity
+
+    def __getattr__(self, name):
+        chain = self.__dict__.get("_chain")
+        if chain is None:
+            raise AttributeError(name)
+        return getattr(chain._serving(self), name)
+
+    def generate_stream(self, messages, *args, **kwargs):
+        return self._chain._stream(self, messages, args, kwargs)
+
+    async def close(self):
+        await self.llm.close()

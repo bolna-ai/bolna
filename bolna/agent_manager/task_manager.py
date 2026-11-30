@@ -2422,7 +2422,8 @@ class TaskManager(BaseManager):
 
     def __with_llm_fallbacks(self, llm):
         """The conversation LLM followed by the agent's fallback models, each built only when a turn needs it."""
-        fallbacks = self.llm_agent_config.get("fallbacks") or []
+        # Graph and knowledge-base agents keep their LLM settings one level down, under llm_config.
+        fallbacks = (self.llm_agent_config.get("llm_config") or self.llm_agent_config).get("fallbacks") or []
         if not fallbacks:
             return llm
         # Per-call backend for each entry, in the same order; a missing one leaves the provider's env defaults.
@@ -2459,12 +2460,14 @@ class TaskManager(BaseManager):
             passed_over=passed_over,
         )
 
-    def __on_llm_retry(self, error):
+    def __on_llm_retry(self, error, failed=None):
         """A failed attempt counts against the model even when its second try answers the turn."""
-        self.__spawn_health_report(FallbackComponent.LLM, self.llm_config.get("provider"), self.llm_config.get("model"))
+        failed = failed or {"provider": self.llm_config.get("provider"), "model": self.llm_config.get("model")}
+        self.__spawn_health_report(FallbackComponent.LLM, failed["provider"], failed["model"])
 
-    def __on_llm_fallback(self, error, entry, meta_info):
-        failed = {"provider": self.llm_config.get("provider"), "model": self.llm_config.get("model")}
+    def __on_llm_fallback(self, error, entry, meta_info, failed=None):
+        # A graph node on its own model names it; otherwise the agent's own LLM is the one that failed.
+        failed = failed or {"provider": self.llm_config.get("provider"), "model": self.llm_config.get("model")}
         skipped = isinstance(error, ProviderUnhealthy)
         if skipped:
             reason = FallbackReason.PROVIDER_UNHEALTHY
@@ -2576,7 +2579,7 @@ class TaskManager(BaseManager):
                 injected_cfg["opening_language"] = graph_opening_language(self.task_config)
             injected_cfg["execution_id"] = self.run_id
 
-            llm_agent = GraphAgent(injected_cfg)
+            llm_agent = GraphAgent(injected_cfg, wrap_llm=self.__with_llm_fallbacks)
             logger.info("Graph agent created with rag-proxy-server support")
         elif agent_type == "knowledgebase_agent":
             logger.info("Setting up knowledge agent with rag-proxy-server support")
@@ -2617,7 +2620,7 @@ class TaskManager(BaseManager):
             injected_cfg["language"] = self.language
             injected_cfg["execution_id"] = self.run_id
 
-            llm_agent = KnowledgeBaseAgent(injected_cfg)
+            llm_agent = KnowledgeBaseAgent(injected_cfg, wrap_llm=self.__with_llm_fallbacks)
             logger.info("Knowledge agent created with rag-proxy-server support")
         else:
             raise f"{agent_type} Agent type is not created yet"

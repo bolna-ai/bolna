@@ -67,7 +67,7 @@ async def test_failure_before_output_reruns_the_turn_on_the_next_entry_and_stays
     primary = ScriptedLLM("primary", Refused("429 no capacity"))
     backup = ScriptedLLM("backup", ["Sure."], ["Done."])
     switches = []
-    chain = FallbackLLM(primary, [entry(backup)], on_switch=lambda error, e, meta: switches.append(e.model))
+    chain = FallbackLLM(primary, [entry(backup)], on_switch=lambda error, e, meta, failed: switches.append(e.model))
 
     assert await turn(chain) == ["Sure."]
     assert await turn(chain) == ["Done."]
@@ -180,7 +180,7 @@ async def test_a_passing_fault_gets_one_more_try_on_the_same_model_before_the_ca
     primary = ScriptedLLM("primary", ConnectionError("reset"), ["Sure."], ConnectionError("reset"), ConnectionError())
     backup = ScriptedLLM("backup", ["Done."])
     retries = []
-    chain = FallbackLLM(primary, [entry(backup)], on_retry=retries.append)
+    chain = FallbackLLM(primary, [entry(backup)], on_retry=lambda error, failed: retries.append(error))
 
     assert await turn(chain) == ["Sure."]
     assert chain.active is primary
@@ -246,3 +246,25 @@ def test_a_litellm_model_with_a_fallback_behind_it_does_not_retry_in_place():
     llm = LiteLLM("groq/llama-3.3-70b-versatile", llm_key="key")
     llm.fail_fast()
     assert llm.model_args["max_retries"] == 0
+
+
+async def test_a_graph_node_on_its_own_model_serves_until_it_fails_then_the_call_moves_to_the_fallbacks():
+    agent_llm, node_llm = ScriptedLLM("agent", ["Hi."]), ScriptedLLM("node", ["Node reply."], Refused("429"))
+    backup = ScriptedLLM("backup", ["Backup reply."], ["Backup again."], ["And again."])
+    switches = []
+    chain = FallbackLLM(
+        agent_llm, [entry(backup)], on_switch=lambda error, e, meta, failed: switches.append((e.model, failed))
+    )
+    node = chain.for_node(node_llm, "openai", "gpt-5")
+
+    assert await turn(node) == ["Node reply."]
+    assert node_llm.fails_fast
+    assert await turn(node) == ["Backup reply."]
+    assert switches == [("backup", {"provider": "openai", "model": "gpt-5"})]
+    # The call stays on the fallback for every node, the agent's own model included.
+    assert await turn(node) == ["Backup again."]
+    assert await turn(chain) == ["And again."]
+    assert agent_llm.calls == 0
+
+    await node.close()
+    assert node_llm.closed and not backup.closed
