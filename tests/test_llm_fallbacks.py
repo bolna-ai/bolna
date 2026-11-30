@@ -1,12 +1,16 @@
 """A conversation turn that fails before any output moves to the next fallback model, which serves the rest of the
 call; a turn that already produced output is never re-run."""
 
+import time
+
+import aiohttp
 import httpx
 import pytest
 from google.genai import errors as genai_errors
 
 from bolna.helpers.fallbacks import FallbackEntry
 from bolna.llms.fallback_llm import FallbackLLM, fallback_llm_arguments, is_provider_fault
+from bolna.llms.gemini_llm import GeminiLLM
 from bolna.llms.litellm import LiteLLM
 
 
@@ -233,6 +237,8 @@ def status(code):
         (status(401), True),
         (genai_errors.ServerError(503, {"error": {"message": "overloaded"}}), True),
         (httpx.ConnectError("refused"), True),
+        (aiohttp.ClientConnectorError(None, OSError(111, "refused")), True),
+        (aiohttp.ServerDisconnectedError(), True),
         (status(400), False),
         (genai_errors.ClientError(400, {"error": {"message": "context too long"}}), False),
         (RuntimeError("a bug in the stream code"), False),
@@ -287,3 +293,15 @@ def test_a_graph_or_knowledge_base_agents_llm_fallbacks_survive_parsing_its_save
     for agent_type, llm_config in (("graph_agent", graph), ("knowledgebase_agent", knowledge_base)):
         parsed = LlmAgent(agent_flow_type="streaming", agent_type=agent_type, llm_config=llm_config)
         assert parsed.model_dump()["llm_config"]["fallbacks"][0]["model"] == "gpt-4o-mini"
+
+
+async def test_an_unreachable_gemini_model_hands_the_turn_to_its_fallback_at_once():
+    gemini = GeminiLLM(llm_key="key")
+    backup = ScriptedLLM("backup", ["hello"])
+    llm = FallbackLLM(gemini, [entry(backup)])
+    refused_port = "http://127.0.0.1:1/"
+    gemini.client._api_client._http_options.base_url = refused_port
+    started = time.monotonic()
+    chunks = [chunk async for chunk in llm.generate_stream([{"role": "user", "content": "hi"}], meta_info={})]
+    assert chunks == ["hello"]
+    assert time.monotonic() - started < 1
