@@ -221,6 +221,13 @@ class TranscriberPool:
     def labels(self):
         return list(self.transcribers.keys())
 
+    @property
+    def input_chunk_ms(self):
+        """The serving provider's chunk; with a language detector, which reads the same packets, the handlers' batch."""
+        if self._lid_provider_name:
+            return None
+        return getattr(self.transcribers[self.active_label], "input_chunk_ms", None)
+
     def is_active_transcriber_alive(self):
         """True if the active transcriber's provider connection is still usable."""
         return self.transcribers[self.active_label].is_connected()
