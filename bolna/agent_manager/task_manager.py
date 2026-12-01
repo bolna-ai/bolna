@@ -3652,16 +3652,8 @@ class TaskManager(BaseManager):
                 ):
                     break
 
-            # Use entry_time (not time.time()) so the deadline is a fixed point in the
-            # future rather than one that recedes with each iteration. Without this,
-            # `remaining = sum(durations) + hangup_mark_event_timeout` never reaches 0
-            # when Plivo stops ACKing marks, causing an indefinite spin.
-            remaining_durations = [
-                v.get("duration", 0)
-                for v in mark_events.values()
-                if v.get("type") != "pre_mark_message" and v.get("sent_ts")
-            ]
-            expected_play_end = (entry_time + sum(remaining_durations)) if remaining_durations else entry_time
+            # The grace runs from the end of all queued audio: ACKs never pull it in, newly sent audio pushes it out.
+            expected_play_end = max(entry_time, self.mark_event_meta_data.get_audio_playing_until())
             deadline = expected_play_end + self.hangup_mark_event_timeout
 
             remaining = deadline - time.time()
