@@ -6,6 +6,7 @@ import asyncio
 import json
 import time as real_time
 
+from bolna.constants import SARVAM_END_SPEECH_DELAY_MS
 from bolna.transcriber import sarvam_transcriber
 from bolna.transcriber.sarvam_transcriber import SarvamTranscriber
 
@@ -105,6 +106,7 @@ def test_the_last_late_segment_sets_the_final_time(monkeypatch):
     )
 
     assert turn["asr_finalized_epoch_ms"] == clock.now
+    assert turn["final_transcript"] == "haan ji bataiye"
 
 
 def test_text_before_end_speech_is_final_when_it_arrived(monkeypatch):
@@ -132,7 +134,6 @@ def test_the_speech_end_is_set_back_by_the_end_speech_delay(monkeypatch):
         language="hi-IN",
         stream=True,
         transcriber_key="k",
-        end_speech_delay_ms=250,
     )
     transcriber.meta_info = {}
     messages = [vad("START_SPEECH"), vad("END_SPEECH"), segment("haan ji")]
@@ -147,4 +148,4 @@ def test_the_speech_end_is_set_back_by_the_end_speech_delay(monkeypatch):
 
     # END_SPEECH reads the clock once, as the stand-in's last value before the segment's own read.
     end_speech_arrival = interim["meta_info"]["last_vocal_frame_timestamp"] - 0.3
-    assert interim["meta_info"]["user_stop_ts_wall"] == end_speech_arrival - 0.25
+    assert interim["meta_info"]["user_stop_ts_wall"] == end_speech_arrival - SARVAM_END_SPEECH_DELAY_MS / 1000

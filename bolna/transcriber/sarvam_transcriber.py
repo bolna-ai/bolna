@@ -70,7 +70,6 @@ class SarvamTranscriber(BaseTranscriber):
         self.context = (context or "").strip()
         self.keyterms = self._resolve_keyterms(keywords)
         self.hinglish_mode = kwargs.get("hinglish_mode")
-        self.end_speech_delay_ms = kwargs.get("end_speech_delay_ms", SARVAM_END_SPEECH_DELAY_MS)
         self.translate = self.model.startswith("saaras") and self.model not in SAARAS_TRANSCRIBE_MODELS
 
         self.api_key = kwargs.get("transcriber_key", os.getenv("SARVAM_API_KEY"))
@@ -414,9 +413,8 @@ class SarvamTranscriber(BaseTranscriber):
                             # utterances) — backfill the closed entry, else it stores null text.
                             if self.current_turn_id is None and self.turn_latencies:
                                 closed_turn = self.turn_latencies[-1]
-                                if not closed_turn.get("final_transcript"):
-                                    closed_turn["final_transcript"] = self.final_transcript
                                 # Its text is only final now, so ASR time runs to this segment, not to END_SPEECH.
+                                closed_turn["final_transcript"] = self.final_transcript
                                 closed_turn["asr_finalized_epoch_ms"] = self.turn_last_segment_epoch_ms
 
                             self.last_vocal_frame_timestamp = now_timestamp
@@ -455,7 +453,7 @@ class SarvamTranscriber(BaseTranscriber):
                             # Real speech end for user_end_ms (task_manager prefers this over
                             # dispatch time), so per-turn user timing stops being a late stamp.
                             # END_SPEECH itself arrives a silence window after the caller stopped.
-                            self.meta_info["user_stop_ts_wall"] = now - self.end_speech_delay_ms / 1000
+                            self.meta_info["user_stop_ts_wall"] = now - SARVAM_END_SPEECH_DELAY_MS / 1000
 
                             if self.current_turn_start_time:
                                 total_stream_duration = time.perf_counter() - self.current_turn_start_time
