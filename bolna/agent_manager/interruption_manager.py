@@ -1,6 +1,7 @@
 import time
 from typing import Dict, List, Optional, Set, Tuple
 from bolna.helpers.logger_config import configure_logger
+from bolna.agent_manager.echo_guard import EchoGuard
 
 logger = configure_logger(__name__)
 
@@ -39,6 +40,7 @@ class InterruptionManager:
         self.number_of_words_for_interruption: int = number_of_words_for_interruption
         self.accidental_interruption_phrases: Set[str] = set(accidental_interruption_phrases or [])
         self.minimum_wait_duration: int = minimum_wait_duration
+        self.echo_guard = EchoGuard()
 
         # Live interruption counters
         self.user_interrupted_agent_count: int = 0

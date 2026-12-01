@@ -646,6 +646,7 @@ class TaskManager(BaseManager):
         # Setup IO SERVICE, TRANSCRIBER, LLM, SYNTHESIZER
         self.llm_task = None
         self.eager_llm_task = None
+        self._echo_utterance = False
         self.eager_history_snapshot = None
         self.eager_meta_info = None
         self.llm_queue_task = None
@@ -5326,6 +5327,19 @@ class TaskManager(BaseManager):
         # Hangup gates transcriber input, so release the audio gate now or the goodbye stalls on WAIT.
         self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
 
+    def _is_agent_echo(self, transcript) -> bool:
+        """True when a transcript is the agent's own audio leaking back through the caller's line.
+        Only speech that began while the agent was audible can be echo, so an answer given after
+        the agent stops is never checked, however closely it repeats the agent's words."""
+        if not (self.tools["input"].is_audio_being_played_to_user() or self._echo_utterance):
+            return False
+        score = self.interruption_manager.echo_guard.score(transcript)
+        if score < self.interruption_manager.echo_guard.threshold:
+            return False
+        self._echo_utterance = True
+        logger.info(f"Echo guard: ignoring {transcript!r}, it matches the agent's own speech (score={score:.2f})")
+        return True
+
     def _should_ignore_transcriber_input(self) -> bool:
         # A transfer is never interruptible: fresh turns here re-emit transfer_call.
         if self.has_transfer:
@@ -6443,6 +6457,9 @@ class TaskManager(BaseManager):
                         # Post-welcome interim → clear stale flag set by pre-welcome SpeechStarted (welcome-audio bleed).
                         self._speech_started_before_welcome = False
 
+                        if self._is_agent_echo(message["data"].get("content", "")):
+                            continue
+
                         interim_transcript_len += len(message["data"].get("content").strip().split(" "))
                         transcript_content = message["data"].get("content", "")
 
@@ -6574,6 +6591,7 @@ class TaskManager(BaseManager):
                             and not self.tools["input"].is_audio_being_played_to_user()
                             and not self.response_in_pipeline
                             and not self.regen_settle_armed()
+                            and not self._is_agent_echo(eager_transcript)
                         ):
                             logger.info(f"Starting speculative LLM task")
 
@@ -6630,6 +6648,14 @@ class TaskManager(BaseManager):
                             safe_log_text(transcript_content),
                         )
 
+                        # A speculative reply already owns this turn; dropping its final would orphan it.
+                        if self.eager_llm_task is None and self._is_agent_echo(transcript_content):
+                            self._echo_utterance = False
+                            self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
+                            self._speech_started_before_welcome = False
+                            continue
+                        self._echo_utterance = False
+
                         # response_in_pipeline deliberately not counted: with no audio playing yet, a short
                         # speech_final is a split-utterance tail — _handle_transcriber_output merges it.
                         if self.interruption_manager.is_false_interruption(
@@ -6658,6 +6684,7 @@ class TaskManager(BaseManager):
                             stop_offset_ms=_meta.get("user_stop_offset_ms", 0),
                             user_stop_ts_wall=_meta.get("user_stop_ts_wall"),
                         )
+                        self.interruption_manager.echo_guard.reset()
                         temp_transcriber_message = ""
 
                         await self._maybe_update_tts_language(meta_info)
@@ -8846,6 +8873,9 @@ class TaskManager(BaseManager):
                 is_welcome = meta_info.get("message_category") == "agent_welcome_message"
                 if is_welcome or meta_info.get("sequence_id") not in (None, -1):
                     self._synthesis_awaiting_first_audio = True
+                self.interruption_manager.echo_guard.note_agent_text(
+                    meta_info.get("text") if meta_info.get("is_md5_hash") else text
+                )
                 if meta_info["is_md5_hash"]:
                     logger.info(
                         "sending preprocessed audio response to {}".format(
