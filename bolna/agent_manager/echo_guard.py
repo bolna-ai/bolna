@@ -6,7 +6,6 @@ import unicodedata
 from collections import deque
 from itertools import product
 
-ECHO_GUARD_ENABLED = os.getenv("ECHO_GUARD_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 ECHO_MATCH_THRESHOLD = 0.6
 _MAX_SPOKEN_CHARS = 1500
 
@@ -30,6 +29,10 @@ _DEVANAGARI_CONSONANTS = {
     "व": "v", "श": "sh", "ष": "sh", "स": "s", "ह": "h", "ं": "n",
 }
 _LATIN_SOUNDS = [("ch", "C"), ("ph", "f"), ("w", "v"), ("c", "k"), ("q", "k"), ("z", "j"), ("x", "ks"), ("C", "ch")]
+
+
+def echo_guard_enabled() -> bool:
+    return os.getenv("ECHO_GUARD_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 
 
 def _tokens(text: str) -> list:
@@ -85,8 +88,9 @@ def echo_score(heard: str, spoken: str) -> float:
 
 
 class EchoGuard:
-    def __init__(self, enabled: bool = ECHO_GUARD_ENABLED, threshold: float = ECHO_MATCH_THRESHOLD):
-        self.enabled = enabled
+    def __init__(self, enabled: bool = None, threshold: float = ECHO_MATCH_THRESHOLD):
+        # Read per call, not at import: hosts load .env after bolna is imported.
+        self.enabled = echo_guard_enabled() if enabled is None else enabled
         self.threshold = threshold
         self._spoken = deque()
         self._spoken_chars = 0
