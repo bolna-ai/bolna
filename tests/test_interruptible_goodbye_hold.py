@@ -130,7 +130,7 @@ def _task_manager():
 
     tm.tools = {
         "input": _CallerLine(),
-        "transcriber": MagicMock(),
+        "transcriber": SimpleNamespace(current_turn_id=1, eager_end_of_turn=False, eager_eot_threshold=None),
         "output": SimpleNamespace(handle_interruption=AsyncMock(side_effect=_clear_playback)),
         "synthesizer": SimpleNamespace(
             handle_interruption=AsyncMock(), flush_synthesizer_stream=AsyncMock(), abandon_open_turn=MagicMock()
@@ -227,9 +227,14 @@ async def _caller(tm, t0, script):
             await tm.transcriber_output_queue.put({"data": data, "meta_info": {"io": "plivo", "sequence_id": 1}})
 
 
-async def _goodbye_call(path, script=(), acked=True, generation_s=0.0, chunks=CHUNKS):
+async def _goodbye_call(path, script=(), acked=True, generation_s=0.0, chunks=CHUNKS, eager_transcriber=False):
     """Play a goodbye while the caller follows script, a list of (seconds from goodbye start, event)."""
     tm = _task_manager()
+    if eager_transcriber:
+        tm.tools["transcriber"].eager_end_of_turn = True
+        tm._run_llm_task = AsyncMock()
+        tm.language_detector = SimpleNamespace(collect_transcript=AsyncMock())
+        tm._spawn_language_switch_decision = MagicMock()
     mark_ids = _queue_goodbye(tm, chunks)
     listener = asyncio.create_task(tm._listen_transcriber())
     keypad = asyncio.create_task(tm.inject_digits_to_conversation())
@@ -336,13 +341,48 @@ async def test_speech_that_goes_quiet_releases_the_hold_once_stale():
     assert PLAYOUT_S + 0.1 + STALE_S <= call.armed_s < PLAYOUT_S + 0.1 + STALE_S + PROMPT_S
 
 
-async def test_the_hold_never_outlasts_the_playout_deadline():
-    # ACKs never arrive and the caller keeps making noise: the wait still ends at playout plus grace.
-    noise = [(t / 10, SPEECH_STARTED) for t in range(1, int((PLAYOUT_S + GRACE_S) * 10) + 5)]
-    call = await _goodbye_call("end_call", noise, acked=False)
+def _mumbling(start, until):
+    """Single words that change every 0.1s: always fresh, never enough to barge in."""
+    return [(start + i / 10, _interim(("hmm", "umm")[i % 2])) for i in range(int((until - start) * 10))]
+
+
+async def test_lost_acks_still_end_the_goodbye_at_playout_plus_grace():
+    call = await _goodbye_call("end_call", _mumbling(PLAYOUT_S - 0.15, PLAYOUT_S + GRACE_S + 0.5), acked=False)
 
     assert not call.resumed
-    assert call.armed_s < PLAYOUT_S + GRACE_S + PROMPT_S
+    assert PLAYOUT_S + GRACE_S - PROMPT_S <= call.armed_s < PLAYOUT_S + GRACE_S + PROMPT_S
+
+
+async def test_the_hold_never_outlasts_the_playout_deadline():
+    call = await _goodbye_call("end_call", _mumbling(PLAYOUT_S - 0.15, PLAYOUT_S + GRACE_S + 0.5))
+
+    assert not call.resumed
+    assert PLAYOUT_S + GRACE_S - PROMPT_S <= call.armed_s < PLAYOUT_S + GRACE_S + PROMPT_S
+
+
+async def test_voice_activity_without_words_does_not_extend_the_hold():
+    blips = [(PLAYOUT_S - 0.15 + i * 0.2, SPEECH_STARTED) for i in range(10)]
+    call = await _goodbye_call("end_call", blips)
+
+    assert not call.resumed
+    assert call.armed_s < PLAYOUT_S - 0.15 + STALE_S + PROMPT_S
+
+
+async def test_an_eager_end_of_turn_during_the_hold_still_barges_in():
+    # Deepgram Flux and realtime transcribers announce the turn early; that must not bypass the barge-in.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.2, {"type": "eager_end_of_turn", "content": "hold on one more thing", "confidence": 0.9}),
+            (PLAYOUT_S + 0.3, {"type": "transcript", "content": "hold on one more thing", "was_eager": True}),
+        ],
+        eager_transcriber=True,
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
+    assert call.tm.turns == ["hold on one more thing"]
 
 
 async def test_a_key_press_during_the_hold_resumes_the_conversation():
