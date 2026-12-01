@@ -63,6 +63,7 @@ class SonioxTranscriber(BaseTranscriber):
         self.hinglish = bool(hinglish_mode) and not language_hints and (language or "").lower() == "hi"
         self.transcriber_output_queue = output_queue
         self.connected_via_dashboard = kwargs.get("enforce_streaming", True)
+        self.run_id = kwargs.get("run_id")
 
         self.endpoints = self._resolve_endpoints(kwargs.get("soniox_regions"), kwargs.get("transcriber_key"))
         self._use_endpoint(0)
@@ -167,6 +168,7 @@ class SonioxTranscriber(BaseTranscriber):
             language_hints=self._resolve_language_hints() or None,
             language_hints_strict=True if self.hinglish else None,
             context=self._build_soniox_context(),
+            client_reference_id=self.run_id,
         )
 
     @staticmethod
