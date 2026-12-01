@@ -105,3 +105,12 @@ def test_real_barge_in_still_interrupts():
     tm = _tm(playing=True)
     assert TaskManager._is_agent_echo(tm, "no wrong number please stop") is False
     assert tm._echo_utterance is False
+
+
+def test_flag_is_read_when_the_guard_is_created(monkeypatch):
+    monkeypatch.setenv("ECHO_GUARD_ENABLED", "true")
+    assert EchoGuard().enabled is True
+    monkeypatch.setenv("ECHO_GUARD_ENABLED", "false")
+    assert EchoGuard().enabled is False
+    monkeypatch.delenv("ECHO_GUARD_ENABLED")
+    assert EchoGuard().enabled is False
