@@ -791,7 +791,8 @@ def resample(audio_bytes, target_sample_rate, format="mp3", pcm_channels=1, orig
 
 class StreamingPcmResampler:
     """resample(format="pcm") for audio arriving in pieces: output equals resampling the whole stream,
-    so piece edges don't click. The last few samples wait for the next piece; reset() drops them."""
+    so piece edges don't click. The last few samples wait for the next piece; flush() emits them and
+    starts a new stream, while reset() drops them."""
 
     def __init__(self, original_sample_rate, target_sample_rate):
         divisor = math.gcd(original_sample_rate, target_sample_rate)
@@ -830,6 +831,16 @@ class StreamingPcmResampler:
         keep_from = max(keep_from, self.history_start)
         self.history = buffered[keep_from - self.history_start :]
         self.history_start = keep_from
+        return np.clip(out, -32768, 32767).astype(np.int16).tobytes()
+
+    def flush(self):
+        """Return the remaining output with the same end padding as one-shot resample."""
+        if not self.history.size:
+            return b""
+        offset = self.history_start * self.up // self.down
+        resampled = scipy.signal.resample_poly(self.history, self.up, self.down, window=self.window)
+        out = resampled[self.next_output - offset :]
+        self.reset()
         return np.clip(out, -32768, 32767).astype(np.int16).tobytes()
 
 
