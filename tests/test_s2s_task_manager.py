@@ -13,10 +13,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import websockets
 
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.enums import AudioPlaybackReason, HangupReason, TelephonyProvider
+from bolna.exceptions import LLMError
 from bolna.helpers.utils import pcm_to_ulaw
+from bolna.s2s import OpenAIRealtimeS2S
 from bolna.s2s import events as s2s_events
 from bolna.s2s.events import AudioEncoding, AudioFormat
 
@@ -170,6 +173,56 @@ class TestLinearCarrierIngest:
 
 
 class TestLoopTermination:
+    @pytest.mark.parametrize("failure", ["session rejection", "caller disconnect"])
+    async def test_startup_abort_closes_the_open_provider_connection(self, failure):
+        peer_closed = asyncio.Event()
+        carrier_wait_started = asyncio.Event()
+
+        async def serve_realtime(connection):
+            await connection.send(json.dumps({"type": "session.created"}))
+            assert json.loads(await connection.recv())["type"] == "session.update"
+            response = (
+                {"type": "error", "error": {"message": "session config rejected"}}
+                if failure == "session rejection"
+                else {"type": "session.updated"}
+            )
+            await connection.send(json.dumps(response))
+            await connection.wait_closed()
+            peer_closed.set()
+
+        async def wait_for_carrier():
+            carrier_wait_started.set()
+            await asyncio.Event().wait()
+
+        tm = make_tm()
+        tm.s2s = SimpleNamespace(welcome_audio_gate_ms=0)
+        tm.kwargs["agent_welcome_message"] = "Hello"
+        tm._s2s_stream_ready = SimpleNamespace(wait=wait_for_carrier)
+        provider = OpenAIRealtimeS2S(
+            system_prompt="", voice="alloy", model=tm.s2s_model, api_key="local-test-placeholder"
+        )
+
+        async with websockets.serve(serve_realtime, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with (
+                patch.object(TaskManager, "_build_s2s_provider", return_value=provider),
+                patch("bolna.s2s.openai_realtime_s2s.OPENAI_REALTIME_URL", f"ws://127.0.0.1:{port}"),
+            ):
+                if failure == "session rejection":
+                    with pytest.raises(LLMError, match="session config rejected"):
+                        await tm._run_s2s_conversation()
+                    assert tm.hangup_detail is HangupReason.S2S_ERROR
+                else:
+                    runner = asyncio.create_task(tm._run_s2s_conversation())
+                    try:
+                        await asyncio.wait_for(carrier_wait_started.wait(), timeout=2)
+                    finally:
+                        runner.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await runner
+
+                await asyncio.wait_for(peer_closed.wait(), timeout=1)
+
     async def test_eos_ends_the_conversation_so_the_event_loop_can_exit(self):
         # The event loop parks on the provider socket, which goes quiet after hangup. If EOS
         # does not publish conversation_ended, gather() never returns and teardown stalls.
