@@ -33,6 +33,7 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
     tm.run_id = "exec-123"
     tm.turn_based_conversation = turn_based
     tm.is_web_based_call = web
+    tm.max_call_seconds = 0
     tm.default_io = io_provider == "default"
     tm.conversation_ended = False
     tm.should_record = False
@@ -140,6 +141,7 @@ class TestOutputHandlerSetup:
         tm.websocket = MagicMock()
         tm.mark_event_meta_data = MagicMock()
         tm.is_web_based_call = web
+        tm.max_call_seconds = 0
         tm.turn_based_conversation = False
         tm.context_data = {}
         tm.tools = {}

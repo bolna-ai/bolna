@@ -543,6 +543,8 @@ class TaskManager(BaseManager):
         self.enforce_streaming = kwargs.get("enforce_streaming", False)
         self.room_url = kwargs.get("room_url", None)
         self.is_web_based_call = kwargs.get("is_web_based_call", False)
+        # The call's own length cap in seconds (an embeddable widget key's longest call), 0 when it has none.
+        self.max_call_seconds = int(kwargs.get("max_call_seconds") or 0)
         # self.callee_silent = True
         # TODO check if we need to toggle this based on some config
         self.yield_chunks = False
@@ -9411,14 +9413,16 @@ class TaskManager(BaseManager):
             or self._is_trunk_call()
         )
         call_terminate = int((self.task_config.get("task_config") or {}).get("call_terminate") or 0) if is_call else 0
+        # A call's own cap also covers a FreeSWITCH web call, which call_terminate doesn't; the lower one wins.
+        call_cap = min((cap for cap in (call_terminate, self.max_call_seconds) if cap > 0), default=0)
         while True:
             await asyncio.sleep(2)
 
-            if call_terminate > 0 and not self.has_transfer and time.time() - self.start_time >= call_terminate:
-                logger.info(f"Hanging up: call reached its {call_terminate}s call_terminate cap")
+            if call_cap > 0 and not self.has_transfer and time.time() - self.start_time >= call_cap:
+                logger.info(f"Hanging up: call reached its {call_cap}s length cap")
                 self.hangup_detail = (
                     HangupReason.WEB_CALL_MAX_DURATION_REACHED
-                    if self.is_web_based_call
+                    if self.is_web_based_call or not is_call
                     else HangupReason.MAX_DURATION_REACHED
                 )
                 await self.__process_end_of_conversation()
