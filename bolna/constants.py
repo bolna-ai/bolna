@@ -35,6 +35,9 @@ SMALLEST_MAX_KEYWORDS = 100
 
 SARVAM_MAX_KEYTERMS = 50
 SARVAM_MAX_KEYTERM_CHARACTERS = 64
+# Brings Sarvam's speech end in line with Deepgram's: END_SPEECH arrival lands ~125 ms (median) after Deepgram's
+# last-word end. Both run later than the speech end found in the recording (medians 233 ms and 108 ms).
+SARVAM_END_SPEECH_DELAY_MS = 120
 
 # Beyond this a phrase list costs Azure accuracy and latency rather than buying either.
 AZURE_MAX_PHRASES = 2000
