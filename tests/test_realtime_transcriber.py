@@ -3,8 +3,11 @@
 import asyncio
 import json
 
+import pytest
 import websockets
+from pydantic import ValidationError
 
+from bolna.models import Transcriber
 from bolna.transcriber.realtime_transcriber import RealtimeTranscriber
 
 AUDIO = {"data": b"\x00" * 1600, "meta_info": {"io": "plivo", "sequence": 1, "call_sid": "c", "stream_sid": "s"}}
@@ -35,6 +38,22 @@ def test_session_uses_the_telephony_audio_as_it_arrives():
 
 def test_an_agents_endpointing_never_changes_the_servers_end_of_turn_silence():
     assert "silence_duration_ms" not in _input(_transcriber(endpointing=100))["turn_detection"]
+
+
+def test_an_agents_bolna_threshold_is_sent_to_the_server():
+    assert _input(_transcriber(bolna_config={"vad_threshold": 0.4}))["turn_detection"]["threshold"] == 0.4
+
+
+def test_no_threshold_is_sent_unless_the_agent_sets_one():
+    # The generic transcriber vad_threshold defaults to 0.5 for every agent; it must not override the server's.
+    assert "threshold" not in _input(_transcriber(vad_threshold=0.5, bolna_config=None))["turn_detection"]
+    assert "threshold" not in _input(_transcriber(bolna_config={"vad_threshold": None}))["turn_detection"]
+
+
+@pytest.mark.parametrize("threshold", [0.2, 0.8, -1])
+def test_a_threshold_the_servers_would_refuse_is_rejected_on_save(threshold):
+    with pytest.raises(ValidationError):
+        Transcriber(provider="bolna", bolna_config={"vad_threshold": threshold})
 
 
 def test_every_session_asks_for_eager_turns():

@@ -53,6 +53,8 @@ class RealtimeTranscriber(BaseTranscriber):
         self.sampling_rate = int(sampling_rate)
         self.url = os.getenv("REALTIME_TRANSCRIBER_URL", "").replace("{model}", model)
         self.api_key = kwargs.get("transcriber_key") or os.getenv("REALTIME_TRANSCRIBER_KEY", "")
+        # Only the provider-specific setting: the generic `vad_threshold` defaults to 0.5 for every agent.
+        self.vad_threshold = (kwargs.get("bolna_config") or {}).get("vad_threshold")
         self.transcriber_output_queue = output_queue
         if telephony_provider in TelephonyProvider.telephony_values():
             self.encoding = "mulaw" if telephony_provider in TelephonyProvider.mulaw_values() else "linear16"
@@ -76,6 +78,9 @@ class RealtimeTranscriber(BaseTranscriber):
         audio_format = {"type": "audio/pcmu" if self.encoding == "mulaw" else "audio/pcm", "rate": self.sampling_rate}
         # No silence_duration_ms: the server's evaluated end-of-turn silence applies, never an agent's endpointing.
         turn_detection = {"type": "server_vad", "eager_end_of_turn": self.eager_end_of_turn}
+        # Unset keeps the server's evaluated threshold.
+        if self.vad_threshold is not None:
+            turn_detection["threshold"] = self.vad_threshold
         audio_input = {
             "format": audio_format,
             "transcription": {"model": self.model, "language": self.language},

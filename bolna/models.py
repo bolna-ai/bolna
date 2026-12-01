@@ -406,6 +406,14 @@ class AssemblyAITranscriberConfig(BaseModel):
         return self
 
 
+class BolnaTranscriberConfig(BaseModel):
+    """Self-hosted ASR (provider `bolna`) session parameters; an unset field keeps the server's configured value."""
+
+    # Silero speech probability that starts the caller's speech; it ends 0.15 below. The servers accept 0.3 to 0.7
+    # (bolna-inference `vad.threshold_range`) and refuse the session otherwise; accuracy was measured only at 0.5.
+    vad_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.7)
+
+
 class Transcriber(BaseModel):
     model: Optional[str] = "nova-2"
     language: Optional[str] = None
@@ -437,6 +445,7 @@ class Transcriber(BaseModel):
     vad_threshold: Optional[float] = 0.5
     vad_prefix_padding_ms: Optional[int] = 300
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
+    bolna_config: Optional[BolnaTranscriberConfig] = None
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
 
