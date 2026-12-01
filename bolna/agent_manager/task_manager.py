@@ -562,6 +562,10 @@ class TaskManager(BaseManager):
         self.interruptible_hangup_message = False
         self._hangup_interruptible_window = False
         self._hangup_cancelled = False
+        # Last sign of caller speech or keypad input during an interruptible goodbye, None once that speech ends.
+        self._goodbye_caller_input_at = None
+        # The goodbye has played and its disconnect waits on the caller's speech; barge-in treats it as still playing.
+        self._goodbye_held = False
         self._end_call_tool_call_id = None
         self._end_call_hangup_task = None
         self._trunk_transfer_refused = False
@@ -2998,6 +3002,7 @@ class TaskManager(BaseManager):
             "pending_sequences": self.interruption_manager.has_pending_responses_excluding(exclude_sequence_id),
             "pending_generation": (self.llm_task is not None and not self.llm_task.done())
             or (self.execute_function_call_task is not None and not self.execute_function_call_task.done()),
+            "held_goodbye": self._goodbye_held is True,
         }
 
     def raw_heard_text(self, response_uid, turn_id):
@@ -3614,6 +3619,10 @@ class TaskManager(BaseManager):
         input_handler = self.tools.get("input")
         return input_handler is None or bool(getattr(input_handler, "input_stream_ended", False))
 
+    def _expected_playout_end(self, since):
+        """When the audio queued so far should finish playing, no earlier than since."""
+        return max(since, self.mark_event_meta_data.get_audio_playing_until())
+
     async def wait_for_current_message(self):
         if self._caller_disconnected():
             return
@@ -3653,7 +3662,7 @@ class TaskManager(BaseManager):
                     break
 
             # The grace runs from the end of all queued audio: ACKs never pull it in, newly sent audio pushes it out.
-            expected_play_end = max(entry_time, self.mark_event_meta_data.get_audio_playing_until())
+            expected_play_end = self._expected_playout_end(entry_time)
             deadline = expected_play_end + self.hangup_mark_event_timeout
 
             remaining = deadline - time.time()
@@ -3688,6 +3697,7 @@ class TaskManager(BaseManager):
                 ):
                     logger.info(f"DTMF ignored while the call is hanging up: {dtmf_digits}")
                     continue
+                self._note_goodbye_caller_input()
 
                 dtmf_message = DTMF_MESSAGE_PREFIX + dtmf_digits
                 base_meta_info = {
@@ -4045,11 +4055,8 @@ class TaskManager(BaseManager):
         if called_fun.startswith(END_CALL_FUNCTION_PREFIX):
             # Lock out barge-in before the goodbye is generated, otherwise an interruption
             # cancels the turn task and the disconnect never runs. The toggle opens a window instead.
-            self._end_call_in_progress = True
-            self._hangup_cancelled = False
+            self.__open_goodbye()
             self._end_call_tool_call_id = resp.get("tool_call_id", "")
-            if self.interruptible_hangup_message:
-                self._hangup_interruptible_window = True
             reason = resp.get("reason", "")
 
             logger.info(f"end_call tool invoked, reason: {reason}")
@@ -4079,46 +4086,9 @@ class TaskManager(BaseManager):
                 tool_name=called_fun,
             )
 
-            try:
-                if textual_response:
-                    # The LLM emitted the goodbye in the same response as the tool call;
-                    # it has already been streamed to TTS. Skip the follow-up LLM to avoid
-                    # generating a duplicate goodbye.
-                    self._enter_hangup_state()
-                    await self.wait_for_current_message()
-                else:
-                    # No goodbye text in this turn. Feed the tool result back so the LLM
-                    # generates one.
-                    messages = self.conversation_history.get_copy()
-                    convert_to_request_log(
-                        format_messages(messages, True),
-                        meta_info,
-                        self.llm_config["model"],
-                        "llm",
-                        direction="request",
-                        run_id=self.run_id,
-                    )
-
-                    followup_meta_info = self._spawn_followup_meta_info(meta_info)
-                    await self.__do_llm_generation(
-                        messages, followup_meta_info, next_step, should_trigger_function_call=False
-                    )
-                    self._enter_hangup_state()
-                    await self.wait_for_current_message()
-            finally:
-                self._hangup_interruptible_window = False
-
-            # Cancelling this task is not enough: handle_interruption clears the mark dict, so the
-            # playout wait above returns normally and we would disconnect a call just rescued.
-            if self._hangup_cancelled:
-                logger.info("end_call: hangup was cancelled by a barge-in, not arming the teardown")
-                return
-            # The playout wait also returns when the caller hangs up mid-goodbye; that hangup is theirs, not ours.
-            if self._caller_disconnected():
-                logger.info("end_call: caller hung up during the goodbye, not arming the teardown")
-                return
-
-            self.__arm_end_call_teardown()
+            await self.__hang_up_after_goodbye(
+                "end_call", self.__speak_end_call_goodbye(textual_response, meta_info, next_step)
+            )
             return
 
         if called_fun.startswith("transfer_call"):
@@ -5336,6 +5306,7 @@ class TaskManager(BaseManager):
     def _cancel_pending_hangup(self):
         """Abort the interruptible end_call goodbye so the conversation resumes."""
         self._hangup_interruptible_window = False
+        self._goodbye_held = False
         # Never cancel a committed disconnect: the hangup task may already be in stop_handler.
         if self.conversation_ended:
             return
@@ -5386,37 +5357,101 @@ class TaskManager(BaseManager):
         if ends_call:
             self.__enter_reply_hangup()
             # Detached so a long clip's playout is not held to the generation timeout.
-            self._end_call_hangup_task = asyncio.create_task(self.__finish_reply_hangup())
+            self._end_call_hangup_task = asyncio.create_task(self.__hang_up_after_goodbye("end node"))
             self._end_call_hangup_task.add_done_callback(self.__log_detached_hangup_exception)
 
     async def __hang_up_after_reply(self):
         """End the call once a graph end node's closing reply has played, as end_call does after its goodbye."""
         self.__enter_reply_hangup()
-        await self.__finish_reply_hangup()
+        await self.__hang_up_after_goodbye("end node")
 
     def __enter_reply_hangup(self):
         self.check_if_user_online = False
-        self._end_call_in_progress = True
-        self._hangup_cancelled = False
-        if self.interruptible_hangup_message:
-            self._hangup_interruptible_window = True
+        self.__open_goodbye()
         self._enter_hangup_state()
 
-    async def __finish_reply_hangup(self):
+    def __open_goodbye(self):
+        """Start a goodbye that ends the call; the caller can barge into it when the agent allows that."""
+        self._end_call_in_progress = True
+        self._hangup_cancelled = False
+        self._goodbye_caller_input_at = None
+        self._hangup_interruptible_window = bool(self.interruptible_hangup_message)
+
+    async def __speak_end_call_goodbye(self, textual_response, meta_info, next_step):
+        # A goodbye sent with the tool call has already been streamed to TTS; otherwise the LLM writes one.
+        if not textual_response:
+            messages = self.conversation_history.get_copy()
+            convert_to_request_log(
+                format_messages(messages, True),
+                meta_info,
+                self.llm_config["model"],
+                "llm",
+                direction="request",
+                run_id=self.run_id,
+            )
+            followup_meta_info = self._spawn_followup_meta_info(meta_info)
+            await self.__do_llm_generation(messages, followup_meta_info, next_step, should_trigger_function_call=False)
+        self._enter_hangup_state()
+
+    async def __hang_up_after_goodbye(self, source, speak_goodbye=None):
+        """Play the goodbye out, then commit the disconnect; the barge-in window stays open until that commit."""
         try:
+            if speak_goodbye is not None:
+                await speak_goodbye
+            waited_from = time.time()
             await self.wait_for_current_message()
+            await self.__hold_for_goodbye_caller(waited_from)
         finally:
             self._hangup_interruptible_window = False
 
+        # Cancelling this task is not enough: handle_interruption clears the mark dict, so the
+        # playout wait above returns normally and we would disconnect a call just rescued.
         if self._hangup_cancelled:
-            logger.info("end node: hangup was cancelled by a barge-in, not arming the teardown")
+            logger.info(f"{source}: hangup was cancelled by a barge-in, not arming the teardown")
             return
-        # The playout wait also returns when the caller hangs up mid-reply; that hangup is theirs, not ours.
+        # The playout wait also returns when the caller hangs up mid-goodbye; that hangup is theirs, not ours.
         if self._caller_disconnected():
-            logger.info("end node: caller hung up during the closing reply, not arming the teardown")
+            logger.info(f"{source}: caller hung up during the goodbye, not arming the teardown")
             return
-        logger.info("end node: closing reply delivered, ending the call")
+        logger.info(f"{source}: goodbye delivered, ending the call")
         self.__arm_end_call_teardown()
+
+    def _note_goodbye_caller_input(self):
+        if self._hangup_interruptible_window is True:
+            self._goodbye_caller_input_at = time.time()
+
+    def _goodbye_caller_input_pending(self) -> bool:
+        """The caller spoke or keyed over the goodbye, that input has not ended, and it is still fresh."""
+        heard_at = self._goodbye_caller_input_at
+        return heard_at is not None and time.time() - heard_at < STUCK_AUDIO_GATE_RELEASE_S
+
+    async def __hold_for_goodbye_caller(self, waited_from):
+        """Hold the disconnect while caller input begun over the goodbye awaits its barge-in decision.
+
+        Input goes stale after STUCK_AUDIO_GATE_RELEASE_S, as for the audio gate, and the hold never outlasts the
+        playout wait's deadline.
+        """
+        if self._hangup_interruptible_window is not True or not self._goodbye_caller_input_pending():
+            return
+        deadline = self._expected_playout_end(waited_from) + self.hangup_mark_event_timeout
+        held_at = time.time()
+        logger.info("Goodbye played while the caller is speaking, holding the disconnect for a barge-in decision")
+        self._goodbye_held = True
+        try:
+            while (
+                self._hangup_interruptible_window is True
+                and self._goodbye_caller_input_pending()
+                and time.time() < deadline
+                and not self.conversation_ended
+                and not self._caller_disconnected()
+            ):
+                await asyncio.sleep(0.05)
+        finally:
+            self._goodbye_held = False
+        logger.info(
+            f"Goodbye hold ended after {time.time() - held_at:.2f}s, barge-in={self._hangup_cancelled}, "
+            f"caller_input_pending={self._goodbye_caller_input_pending()}"
+        )
 
     def __arm_end_call_teardown(self):
         self.hangup_detail = HangupReason.END_CALL_TOOL
@@ -6411,6 +6446,7 @@ class TaskManager(BaseManager):
 
                     # Handling of transcriber events
                     if message["data"] == "speech_started":
+                        self._note_goodbye_caller_input()
                         if not self.tools["input"].welcome_message_played() and self.discard_pre_welcome_utterance:
                             self._speech_started_before_welcome = True
                         if self.tools["input"].welcome_message_played():
@@ -6444,13 +6480,17 @@ class TaskManager(BaseManager):
 
                         interim_transcript_len += spoken_word_count(message["data"].get("content").strip())
                         transcript_content = message["data"].get("content", "")
+                        # A goodbye held open for the caller's speech still counts as playing.
+                        audio_playing = (
+                            self.tools["input"].is_audio_being_played_to_user() or self._goodbye_held is True
+                        )
 
                         # Re-delivery of an already-processed transcript isn't new speech, even while its reply plays.
                         if (
                             (self.response_in_pipeline or self.regen_settle_armed())
                             and self.conversation_history.is_duplicate_user(transcript_content)
                         ) or (
-                            self.tools["input"].is_audio_being_played_to_user()
+                            audio_playing
                             and self.conversation_history.repeats_last_user_turn(transcript_content)
                             and 0
                             <= self.interruption_manager.get_time_since_utterance_end()
@@ -6461,6 +6501,7 @@ class TaskManager(BaseManager):
                                 transcript_content,
                             )
                             continue
+                        self._note_goodbye_caller_input()
 
                         # Defer interim barge-ins while a tool call is in flight (same as speech_final path).
                         # The interruptible goodbye is exempt: its tool result is already recorded.
@@ -6471,8 +6512,7 @@ class TaskManager(BaseManager):
                         if self.interruption_manager.should_trigger_interruption(
                             word_count=interim_transcript_len,
                             transcript=transcript_content,
-                            is_audio_playing=self.tools["input"].is_audio_being_played_to_user()
-                            or self.response_in_pipeline,
+                            is_audio_playing=audio_playing or self.response_in_pipeline,
                             welcome_played=self.tools["input"].welcome_message_played(),
                         ):
                             logger.info(f"Condition for interruption hit")
@@ -6490,10 +6530,7 @@ class TaskManager(BaseManager):
                             self.tools["input"].update_is_audio_being_played(False, AudioPlaybackReason.BARGE_IN)
                             await self.__cleanup_downstream_tasks(caller_onset=caller_onset)
                         # User continuation detection: cancel pending response if user continues within grace period
-                        elif (
-                            not self.tools["input"].is_audio_being_played_to_user()
-                            and self.tools["input"].welcome_message_played()
-                        ):
+                        elif not audio_playing and self.tools["input"].welcome_message_played():
                             self.interruption_manager.on_user_speech_started(meta_info.get("user_start_ts_wall"))
                             has_pending_response = self.interruption_manager.has_pending_responses()
                             time_since_utterance_end = self.interruption_manager.get_time_since_utterance_end()
@@ -6522,7 +6559,7 @@ class TaskManager(BaseManager):
                                 self.interruption_manager.reset_utterance_end_time()
                                 await self.__cleanup_downstream_tasks()
                         elif (
-                            (self.tools["input"].is_audio_being_played_to_user() or self.response_in_pipeline)
+                            (audio_playing or self.response_in_pipeline)
                             and self.tools["input"].welcome_message_played()
                             and self.number_of_words_for_interruption != 0
                         ):
@@ -6617,6 +6654,7 @@ class TaskManager(BaseManager):
                     # Whenever speech_final or UtteranceEnd is received from Deepgram, this condition would get triggered
                     elif isinstance(message.get("data"), dict) and message["data"].get("type", "") == "transcript":
                         logger.info(f"Received transcript, sending for further processing")
+                        self._note_goodbye_caller_input()
                         transcript_content = message["data"].get("content", "")
                         word_count = spoken_word_count(transcript_content.strip())
                         logger.info(
@@ -6634,7 +6672,8 @@ class TaskManager(BaseManager):
                         if self.interruption_manager.is_false_interruption(
                             word_count=word_count,
                             transcript=transcript_content,
-                            is_audio_playing=self.tools["input"].is_audio_being_played_to_user(),
+                            is_audio_playing=self.tools["input"].is_audio_being_played_to_user()
+                            or self._goodbye_held is True,
                             welcome_played=self.tools["input"].welcome_message_played(),
                         ):
                             logger.info(
@@ -6642,6 +6681,7 @@ class TaskManager(BaseManager):
                             )
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                             self._speech_started_before_welcome = False
+                            self._goodbye_caller_input_at = None
                             continue
 
                         # Starting a new turn here cancels the in-flight tool call before its result is
@@ -6738,6 +6778,7 @@ class TaskManager(BaseManager):
                         logger.info(f"Received speech_ended notification, resetting callee_speaking state")
                         self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                         self._speech_started_before_welcome = False
+                        self._goodbye_caller_input_at = None
                         temp_transcriber_message = ""
 
                     elif message["data"] == "transcriber_connection_closed":

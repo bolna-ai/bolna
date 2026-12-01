@@ -179,8 +179,10 @@ class TestSourceGuards:
 
     def test_end_call_branch_sets_in_progress_flag(self):
         src = inspect.getsource(TaskManager._TaskManager__execute_function_call)
-        assert "_end_call_in_progress = True" in src, (
-            "end_call branch must set _end_call_in_progress before generating the goodbye"
+        assert "__open_goodbye()" in src, "end_call branch must open the goodbye before generating it"
+        opener = inspect.getsource(TaskManager._TaskManager__open_goodbye)
+        assert "_end_call_in_progress = True" in opener, (
+            "opening a goodbye must set _end_call_in_progress before the goodbye is generated"
         )
 
     def test_listen_transcriber_uses_the_guard(self):
@@ -190,15 +192,17 @@ class TestSourceGuards:
         )
 
     def test_end_call_branch_opens_window(self):
-        src = inspect.getsource(TaskManager._TaskManager__execute_function_call)
-        assert "_hangup_interruptible_window = True" in src, (
-            "end_call branch must open the interruptible window when the toggle is on"
+        opener = inspect.getsource(TaskManager._TaskManager__open_goodbye)
+        assert "_hangup_interruptible_window = bool(self.interruptible_hangup_message)" in opener, (
+            "opening a goodbye must open the interruptible window when the toggle is on"
         )
 
     def test_end_call_branch_bails_out_when_cancelled(self):
         src = inspect.getsource(TaskManager._TaskManager__execute_function_call)
-        assert "_hangup_cancelled" in src, (
-            "end_call branch must re-check _hangup_cancelled after its playout wait, or a barge-in "
+        assert "__hang_up_after_goodbye(" in src, "end_call branch must commit through the shared goodbye step"
+        step = inspect.getsource(TaskManager._TaskManager__hang_up_after_goodbye)
+        assert "_hangup_cancelled" in step, (
+            "the goodbye step must re-check _hangup_cancelled after its playout wait, or a barge-in "
             "that rescued the call still gets disconnected"
         )
 

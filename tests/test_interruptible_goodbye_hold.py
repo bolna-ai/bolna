@@ -1,0 +1,373 @@
+"""An interruptible goodbye stays open to barge-in until its disconnect commits.
+
+The disconnect commits once the goodbye has played, unless the caller started speaking over it and
+that speech has not yet been decided: then it waits for the barge-in decision, bounded.
+"""
+
+import asyncio
+import time
+import uuid
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from bolna.agent_manager.interruption_manager import InterruptionManager
+from bolna.agent_manager.task_manager import TaskManager
+from bolna.helpers.mark_event_meta_data import MarkEventMetaData
+
+CHUNKS = 6
+CHUNK_S = 0.1
+PLAYOUT_S = CHUNKS * CHUNK_S
+STALE_S = 0.5
+GRACE_S = 2.0
+# Scheduling slack for asserting "at once".
+PROMPT_S = 0.12
+
+SPEECH_STARTED = "speech_started"
+SPEECH_ENDED = {"type": "speech_ended"}
+
+
+def _interim(text):
+    return {"type": "interim_transcript_received", "content": text}
+
+
+def _final(text):
+    return {"type": "transcript", "content": text}
+
+
+@pytest.fixture(autouse=True)
+def _short_bounds(monkeypatch):
+    monkeypatch.setattr("bolna.agent_manager.task_manager.STUCK_AUDIO_GATE_RELEASE_S", STALE_S)
+    monkeypatch.setattr("bolna.agent_manager.task_manager.convert_to_request_log", lambda *a, **k: None)
+
+
+class _CallerLine:
+    """The input handler as the goodbye sees it: agent audio plays until its last mark is acknowledged."""
+
+    io_provider = "plivo"
+    is_welcome_message_played = True
+
+    def __init__(self):
+        self.playing = False
+        self.input_stream_ended = False
+
+    def is_audio_being_played_to_user(self):
+        return self.playing
+
+    def update_is_audio_being_played(self, value, reason=None):
+        self.playing = value
+
+    def welcome_message_played(self):
+        return True
+
+    def reset_response_heard_by_user(self):
+        pass
+
+
+def _task_manager():
+    tm = TaskManager.__new__(TaskManager)
+    marks = MarkEventMetaData()
+    tm.mark_event_meta_data = marks
+    tm.interruption_manager = InterruptionManager(number_of_words_for_interruption=2)
+    tm.number_of_words_for_interruption = 2
+    tm.incremental_delay = 900
+    tm.interruptible_hangup_message = True
+    tm.hangup_mark_event_timeout = GRACE_S
+
+    tm._hangup_interruptible_window = False
+    tm._hangup_cancelled = False
+    tm._goodbye_caller_input_at = None
+    tm._goodbye_held = False
+    tm.hangup_triggered = False
+    tm._end_call_in_progress = False
+    tm.has_transfer = False
+    tm.conversation_ended = False
+    tm.hangup_decision_at = None
+    tm.hangup_triggered_at = None
+    tm.hangup_message_queued = False
+    tm._hangup_processing = False
+    tm._end_of_conversation_in_progress = False
+    tm.hangup_detail = None
+    tm.hangup_cancel_events = []
+    tm.conversation_start_init_ts = 0.0
+    tm.conversation_config = {"check_if_user_online": True}
+    tm.check_if_user_online = True
+    tm._end_call_tool_call_id = None
+    tm._end_call_hangup_task = None
+    tm.function_call_in_flight = True
+    tm.run_id = "run"
+
+    tm.stream = True
+    tm.transcriber_output_queue = asyncio.Queue()
+    tm.queues = {"dtmf": asyncio.Queue()}
+    tm.dtmf_events = []
+    tm.discard_pre_welcome_utterance = False
+    tm._speech_started_before_welcome = False
+    tm.response_in_pipeline = False
+    tm._synthesis_awaiting_first_audio = False
+    tm.transcriber_provider = "deepgram"
+    tm.eager_llm_task = None
+    tm.llm_task = None
+    tm.execute_function_call_task = None
+    tm.first_message_task = None
+    tm.output_task = MagicMock()
+    tm.synthesizer_tasks = []
+    tm.buffered_output_queue = asyncio.Queue()
+    tm.regen_settle_payload = None
+    tm.started_transmitting_audio = True
+    tm.last_transmitted_timestamp = 0
+    tm._turn_audio_flushed = asyncio.Event()
+    tm._turn_audio_flushed.set()
+    tm.voicemail_handler = SimpleNamespace(enabled=False, detected=False, cancel_task=lambda: None)
+    tm.conversation_history = MagicMock()
+    tm.conversation_history.is_duplicate_user.return_value = False
+    tm.conversation_history.repeats_last_user_turn.return_value = False
+    tm.conversation_history.messages = []
+
+    async def _clear_playback():
+        marks.clear_data()
+
+    tm.tools = {
+        "input": _CallerLine(),
+        "transcriber": MagicMock(),
+        "output": SimpleNamespace(handle_interruption=AsyncMock(side_effect=_clear_playback)),
+        "synthesizer": SimpleNamespace(
+            handle_interruption=AsyncMock(), flush_synthesizer_stream=AsyncMock(), abandon_open_turn=MagicMock()
+        ),
+    }
+    tm._set_call_details = MagicMock()
+    tm.process_transcriber_request = AsyncMock(return_value=0)
+    tm._get_next_step = MagicMock(return_value="llm")
+    tm._trigger_voicemail_check = MagicMock()
+    tm.regen_settle_armed = MagicMock(return_value=False)
+    tm._maybe_update_tts_language = AsyncMock()
+    tm._report_component_health = AsyncMock()
+    tm._TaskManager__get_updated_meta_info = MagicMock(side_effect=lambda meta_info=None: dict(meta_info or {}))
+    tm._cancel_in_flight_llm_response = MagicMock()
+    tm._invalidate_response_chain = MagicMock()
+    tm._drop_all_staged_assistant_history = MagicMock()
+    tm.sync_history = AsyncMock()
+    tm._TaskManager__process_output_loop = AsyncMock()
+
+    tm.armed_at = []
+    tm._TaskManager__arm_end_call_teardown = MagicMock(side_effect=lambda: tm.armed_at.append(time.monotonic()))
+
+    tm.turns = []
+
+    async def _handle_turn(next_task, message, meta_info):
+        # The rule _handle_transcriber_output applies: a turn over an in-flight response barges into it.
+        tm.turns.append(message)
+        if any(tm._inflight_response_activity().values()):
+            await tm._TaskManager__cleanup_downstream_tasks()
+
+    tm._handle_transcriber_output = _handle_turn
+    return tm
+
+
+def _queue_goodbye(tm, chunks):
+    mark_ids = []
+    for _ in range(chunks):
+        mark_id = str(uuid.uuid4())
+        tm.mark_event_meta_data.update_data(
+            mark_id,
+            {"type": "agent_response", "text_synthesized": "Goodbye. ", "duration": CHUNK_S, "sent_ts": time.time()},
+        )
+        mark_ids.append(mark_id)
+    tm.tools["input"].playing = True
+    return mark_ids
+
+
+async def _play_out(tm, mark_ids):
+    for mark_id in mark_ids:
+        await asyncio.sleep(CHUNK_S)
+        tm.mark_event_meta_data.fetch_data(mark_id)
+    tm.tools["input"].playing = False
+    return time.monotonic()
+
+
+def _start_goodbye(tm, path, generation_s):
+    if path == "end_call":
+        if generation_s:
+            # The tool call came without goodbye text, so the goodbye is generated first.
+            tm.llm_config = {"model": "m"}
+            tm._spawn_followup_meta_info = MagicMock(return_value={})
+            tm._TaskManager__do_llm_generation = AsyncMock(side_effect=lambda *a, **k: asyncio.sleep(generation_s))
+        return asyncio.create_task(
+            tm._TaskManager__execute_function_call(
+                url=None,
+                method=None,
+                param=None,
+                api_token=None,
+                headers=None,
+                model_args=None,
+                meta_info={"turn_id": 1, "response_uid": "u"},
+                next_step="synthesizer",
+                called_fun="end_call",
+                textual_response=None if generation_s else "Thanks for calling, goodbye!",
+                model_response=None,
+                tool_call_id="tc",
+            )
+        )
+    return asyncio.create_task(tm._TaskManager__hang_up_after_reply())
+
+
+async def _at(t0, offset):
+    await asyncio.sleep(max(0.0, t0 + offset - time.monotonic()))
+
+
+async def _caller(tm, t0, script):
+    for offset, data in script:
+        await _at(t0, offset)
+        if data == "hang_up":
+            tm.tools["input"].input_stream_ended = True
+        elif isinstance(data, str) and data.startswith("dtmf:"):
+            await tm.queues["dtmf"].put(data.removeprefix("dtmf:"))
+        else:
+            await tm.transcriber_output_queue.put({"data": data, "meta_info": {"io": "plivo", "sequence_id": 1}})
+
+
+async def _goodbye_call(path, script=(), acked=True, generation_s=0.0, chunks=CHUNKS):
+    """Play a goodbye while the caller follows script, a list of (seconds from goodbye start, event)."""
+    tm = _task_manager()
+    mark_ids = _queue_goodbye(tm, chunks)
+    listener = asyncio.create_task(tm._listen_transcriber())
+    keypad = asyncio.create_task(tm.inject_digits_to_conversation())
+    t0 = time.monotonic()
+    goodbye = _start_goodbye(tm, path, generation_s)
+    player = asyncio.create_task(_play_out(tm, mark_ids)) if acked else None
+    caller = asyncio.create_task(_caller(tm, t0, script))
+    try:
+        await asyncio.wait_for(goodbye, timeout=GRACE_S + PLAYOUT_S + 2)
+        played_at = await player if player else None
+        await caller
+        await asyncio.sleep(0.05)  # let the listener drain what the caller said last
+        assert not listener.done(), listener.exception()
+    finally:
+        for task in (listener, keypad, caller):
+            task.cancel()
+    return SimpleNamespace(
+        tm=tm,
+        played_s=played_at - t0 if played_at else None,
+        armed_s=tm.armed_at[0] - t0 if tm.armed_at else None,
+        resumed=tm._hangup_cancelled,
+    )
+
+
+PATHS = ["end_call", "end_node"]
+
+
+@pytest.mark.parametrize("path", PATHS)
+async def test_a_silent_caller_is_hung_up_as_soon_as_the_goodbye_has_played(path):
+    call = await _goodbye_call(path)
+
+    assert not call.resumed
+    assert call.played_s <= call.armed_s < call.played_s + PROMPT_S
+
+
+@pytest.mark.parametrize("path", PATHS)
+async def test_a_barge_in_mid_goodbye_resumes_the_conversation(path):
+    call = await _goodbye_call(path, [(0.3, _interim("wait I have a question"))])
+
+    assert call.resumed
+    assert call.armed_s is None
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize(
+    "onset",
+    [SPEECH_STARTED, _interim("arre")],
+    ids=["speech_started", "short_interim"],
+)
+async def test_speech_begun_before_playout_ends_can_still_barge_in_after_it(path, onset):
+    # The caller starts in the goodbye's last moments; the words that qualify arrive after playout.
+    call = await _goodbye_call(
+        path, [(PLAYOUT_S - 0.15, onset), (PLAYOUT_S + 0.25, _interim("arre arre mujhe aur kuch"))]
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
+
+
+async def test_a_final_transcript_after_playout_barges_in_when_no_interim_qualified():
+    call = await _goodbye_call(
+        "end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED), (PLAYOUT_S + 0.25, _final("hold on I need one more thing"))]
+    )
+
+    assert call.resumed
+    assert call.tm.turns == ["hold on I need one more thing"]
+
+
+async def test_speech_that_starts_after_playout_does_not_hold_the_hangup():
+    call = await _goodbye_call("end_call", [(PLAYOUT_S + 0.15, _interim("wait I have a question"))])
+
+    assert not call.resumed
+    assert call.armed_s < call.played_s + PROMPT_S
+    assert call.tm.turns == []
+
+
+async def test_a_closing_reply_too_short_to_barge_in_lets_the_hangup_proceed():
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.1, _interim("okay")),
+            (PLAYOUT_S + 0.25, _final("okay bye")),
+        ],
+    )
+
+    assert not call.resumed
+    assert call.tm.turns == []
+    # Held for the caller's reply, then hung up as soon as it ended short of a barge-in.
+    assert PLAYOUT_S + 0.25 <= call.armed_s < PLAYOUT_S + 0.25 + PROMPT_S
+
+
+async def test_speech_that_ends_without_words_lets_the_hangup_proceed():
+    call = await _goodbye_call("end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED), (PLAYOUT_S + 0.2, SPEECH_ENDED)])
+
+    assert not call.resumed
+    assert PLAYOUT_S + 0.2 <= call.armed_s < PLAYOUT_S + 0.2 + PROMPT_S
+
+
+async def test_speech_that_goes_quiet_releases_the_hold_once_stale():
+    call = await _goodbye_call("end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED), (PLAYOUT_S + 0.1, _interim("hmm"))])
+
+    assert not call.resumed
+    assert PLAYOUT_S + 0.1 + STALE_S <= call.armed_s < PLAYOUT_S + 0.1 + STALE_S + PROMPT_S
+
+
+async def test_the_hold_never_outlasts_the_playout_deadline():
+    # ACKs never arrive and the caller keeps making noise: the wait still ends at playout plus grace.
+    noise = [(t / 10, SPEECH_STARTED) for t in range(1, int((PLAYOUT_S + GRACE_S) * 10) + 5)]
+    call = await _goodbye_call("end_call", noise, acked=False)
+
+    assert not call.resumed
+    assert call.armed_s < PLAYOUT_S + GRACE_S + PROMPT_S
+
+
+async def test_a_key_press_during_the_hold_resumes_the_conversation():
+    call = await _goodbye_call("end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED), (PLAYOUT_S + 0.2, "dtmf:1")])
+
+    assert call.resumed
+    assert call.armed_s is None
+    assert call.tm.turns == ["dtmf_number: 1"]
+
+
+async def test_a_caller_who_hangs_up_during_the_hold_is_not_hung_up_on():
+    call = await _goodbye_call("end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED), (PLAYOUT_S + 0.15, "hang_up")])
+
+    assert not call.resumed
+    assert call.armed_s is None
+
+
+async def test_speech_while_the_goodbye_is_generated_still_holds_it():
+    # Entering the hangup state after this speech resets the caller's speaking state; the hold's record survives it.
+    call = await _goodbye_call(
+        "end_call",
+        [(0.05, SPEECH_STARTED), (0.45, _interim("one more question please"))],
+        generation_s=0.1,
+        chunks=2,
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
