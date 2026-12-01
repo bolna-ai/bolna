@@ -9630,72 +9630,74 @@ class TaskManager(BaseManager):
         self._s2s_turn_seq = 0
         self._s2s_playout_until = 0.0
 
-        logger.info(f"S2S connecting | provider={self.s2s_provider_name} model={self.s2s_model}")
+        loops = []
         try:
-            await s2s.connect()
-        except asyncio.CancelledError:
-            # CancelledError is a BaseException, so it skips the handler below and run()
-            # swallows it, leaving a call torn down mid-handshake with no error recorded.
-            logger.error(
-                f"S2S connect cancelled after {round((time.time() - self._s2s_started_at) * 1000)}ms | "
-                f"provider={self.s2s_provider_name} model={self.s2s_model}"
-            )
-            raise
-        except Exception as e:
-            logger.error(
-                f"S2S connect failed after {round((time.time() - self._s2s_started_at) * 1000)}ms | "
-                f"provider={self.s2s_provider_name} model={self.s2s_model} error={type(e).__name__}: {e}"
-            )
-            await self._report_provider_health(
-                "s2s", self.s2s_provider_name, self.s2s_model, False, phase="connect", blocking=True
-            )
-            self.hangup_detail = HangupReason.S2S_ERROR
-            raise LLMError(str(e), provider=self.s2s_provider_name, model=self.s2s_model)
-
-        logger.info(
-            f"S2S conversation started | provider={self.s2s_provider_name} model={self.s2s_model} "
-            f"leg_in={self._s2s_input.encoding.value}@{self._s2s_input.sample_rate} "
-            f"leg_out={self._s2s_output.encoding.value}@{self._s2s_output.sample_rate} "
-            f"model_in={s2s.input_sample_rate} model_out={s2s.output_sample_rate}"
-        )
-
-        welcome = (self.kwargs.get("agent_welcome_message") or "").strip()
-        if welcome and not self.turn_based_conversation and not self.is_web_based_call:
-            # The output handler drops every packet until it holds the stream id, so a
-            # greeting sent before that loses its opening words.
+            logger.info(f"S2S connecting | provider={self.s2s_provider_name} model={self.s2s_model}")
             try:
-                await asyncio.wait_for(self._s2s_stream_ready.wait(), timeout=S2S_STREAM_SID_TIMEOUT_S)
-            except asyncio.TimeoutError:
-                logger.warning("S2S: no stream_sid before the greeting, skipping it")
-                welcome = ""
+                await s2s.connect()
+            except asyncio.CancelledError:
+                # CancelledError is a BaseException, so it skips the handler below and run()
+                # swallows it, leaving a call torn down mid-handshake with no error recorded.
+                logger.error(
+                    f"S2S connect cancelled after {round((time.time() - self._s2s_started_at) * 1000)}ms | "
+                    f"provider={self.s2s_provider_name} model={self.s2s_model}"
+                )
+                raise
+            except Exception as e:
+                logger.error(
+                    f"S2S connect failed after {round((time.time() - self._s2s_started_at) * 1000)}ms | "
+                    f"provider={self.s2s_provider_name} model={self.s2s_model} error={type(e).__name__}: {e}"
+                )
+                await self._report_provider_health(
+                    "s2s", self.s2s_provider_name, self.s2s_model, False, phase="connect", blocking=True
+                )
+                self.hangup_detail = HangupReason.S2S_ERROR
+                raise LLMError(str(e), provider=self.s2s_provider_name, model=self.s2s_model)
 
-        if welcome:
-            # Gate clock starts with the greeting: a connect can take longer than the gate
-            # itself, so timing it from before connect leaves no barge-in protection.
-            self._s2s_started_at = time.time()
-            self._s2s_welcome_sent = True
-            await s2s.trigger_response(
-                instructions=f"Open the conversation by saying exactly this, and nothing else: {welcome}"
+            logger.info(
+                f"S2S conversation started | provider={self.s2s_provider_name} model={self.s2s_model} "
+                f"leg_in={self._s2s_input.encoding.value}@{self._s2s_input.sample_rate} "
+                f"leg_out={self._s2s_output.encoding.value}@{self._s2s_output.sample_rate} "
+                f"model_in={s2s.input_sample_rate} model_out={s2s.output_sample_rate}"
             )
 
-        self.output_task = asyncio.create_task(self._s2s_output_loop())
-        self.hangup_task = asyncio.create_task(self.__check_for_completion())
-        if self.conversation_config.get("dtmf_enabled", False):
-            self.tools["input"].is_dtmf_active = True
-            self.dtmf_task = asyncio.create_task(self._s2s_dtmf_loop())
+            welcome = (self.kwargs.get("agent_welcome_message") or "").strip()
+            if welcome and not self.turn_based_conversation and not self.is_web_based_call:
+                # The output handler drops every packet until it holds the stream id, so a
+                # greeting sent before that loses its opening words.
+                try:
+                    await asyncio.wait_for(self._s2s_stream_ready.wait(), timeout=S2S_STREAM_SID_TIMEOUT_S)
+                except asyncio.TimeoutError:
+                    logger.warning("S2S: no stream_sid before the greeting, skipping it")
+                    welcome = ""
 
-        loops = [
-            asyncio.create_task(self._s2s_audio_ingest_loop()),
-            asyncio.create_task(self._s2s_event_loop()),
-        ]
-        try:
-            # Either loop finishing ends the call. Waiting on both would park here: a
-            # provider that has stopped being spoken to sends nothing to wake its reader.
-            done, _ = await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-        except asyncio.CancelledError:
-            pass
+            if welcome:
+                # Gate clock starts with the greeting: a connect can take longer than the gate
+                # itself, so timing it from before connect leaves no barge-in protection.
+                self._s2s_started_at = time.time()
+                self._s2s_welcome_sent = True
+                await s2s.trigger_response(
+                    instructions=f"Open the conversation by saying exactly this, and nothing else: {welcome}"
+                )
+
+            self.output_task = asyncio.create_task(self._s2s_output_loop())
+            self.hangup_task = asyncio.create_task(self.__check_for_completion())
+            if self.conversation_config.get("dtmf_enabled", False):
+                self.tools["input"].is_dtmf_active = True
+                self.dtmf_task = asyncio.create_task(self._s2s_dtmf_loop())
+
+            loops = [
+                asyncio.create_task(self._s2s_audio_ingest_loop()),
+                asyncio.create_task(self._s2s_event_loop()),
+            ]
+            try:
+                # Either loop finishing ends the call. Waiting on both would park here: a
+                # provider that has stopped being spoken to sends nothing to wake its reader.
+                done, _ = await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            except asyncio.CancelledError:
+                pass
         finally:
             self.conversation_ended = True
             for task in loops:
