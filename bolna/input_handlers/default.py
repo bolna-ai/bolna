@@ -54,6 +54,8 @@ class DefaultInputHandler:
         self.audio_chunks_received = 0
         self.update_start_ts = time.time()
         self.io_provider = "default"
+        # The transcriber this caller's audio feeds, set by task_manager.
+        self.transcriber = None
         self.is_dtmf_active = False
         self.dtmf_digits = ""
         self.plivo_latency_samples = []
@@ -64,6 +66,11 @@ class DefaultInputHandler:
         # agent_end_ms in user_bot_latencies.
         self.last_final_chunk_sequence_id: Optional[int] = None
         self.last_final_chunk_played_ts: Optional[float] = None
+
+    @property
+    def input_chunk_ms(self):
+        """Milliseconds of caller audio per transcriber packet, when the transcriber asks; None keeps each handler's batch."""
+        return getattr(self.transcriber, "input_chunk_ms", None)
 
     def _end_input_stream(self, io, **meta_info):
         """Mark the caller's audio as over, tell the transcriber to close and wake mark waiters."""

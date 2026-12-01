@@ -264,11 +264,14 @@ class SipTrunkInputHandler(TelephonyInputHandler):
         """Handle MEDIA_START."""
         self._initialize_from_media_start(packet)
 
+    def _frames_per_batch(self):
+        """Frames per transcriber packet: ~AUDIO_BATCH_MS, or the transcriber's `input_chunk_ms`."""
+        return max(2, (self.input_chunk_ms or AUDIO_BATCH_MS) // self.ptime) if self.ptime else 4
+
     async def _listen(self):
         """Receive TEXT (control) and BINARY (ulaw). Forward audio in ~AUDIO_BATCH_MS batches
-        for a balance of latency and transcript accuracy."""
+        for a balance of latency and transcript accuracy, or in the transcriber's `input_chunk_ms`."""
         buffer = []
-        chunks_per_batch = max(2, AUDIO_BATCH_MS // self.ptime) if self.ptime else 4
         message_count = 0
 
         while self.running:
@@ -290,7 +293,7 @@ class SipTrunkInputHandler(TelephonyInputHandler):
                         logger.info(f"First audio frame received — bridge active, stream_sid={self.stream_sid}")
                     buffer.append(media_audio)
                     message_count += 1
-                    if message_count >= chunks_per_batch:
+                    if message_count >= self._frames_per_batch():
                         merged = b"".join(buffer)
                         buffer = []
                         message_count = 0
