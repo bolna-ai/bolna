@@ -6446,7 +6446,9 @@ class TaskManager(BaseManager):
 
                     # Handling of transcriber events
                     if message["data"] == "speech_started":
-                        self._note_goodbye_caller_input()
+                        # Only words extend a hold already running, so voice activity alone cannot chain it.
+                        if self._goodbye_held is not True:
+                            self._note_goodbye_caller_input()
                         if not self.tools["input"].welcome_message_played() and self.discard_pre_welcome_utterance:
                             self._speech_started_before_welcome = True
                         if self.tools["input"].welcome_message_played():
@@ -6608,6 +6610,7 @@ class TaskManager(BaseManager):
                             eager_transcript
                             and self.tools["input"].welcome_message_played()
                             and not self.tools["input"].is_audio_being_played_to_user()
+                            and self._goodbye_held is not True
                             and not self.response_in_pipeline
                             and not self.regen_settle_armed()
                         ):
