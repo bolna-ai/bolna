@@ -986,6 +986,8 @@ class TaskManager(BaseManager):
                     incremental_delay=self.incremental_delay,
                     minimum_wait_duration=self.minimum_wait_duration,
                 )
+                # The welcome can be sent as preloaded audio, which never passes through _synthesize.
+                self.interruption_manager.echo_guard.note_agent_text(self.kwargs.get("agent_welcome_message"))
 
                 # Backchanneling presets are keyed on a synthesizer voice, which s2s has none of.
                 self.should_backchannel = self.conversation_config.get("backchanneling", False) and not self.__is_s2s()
@@ -6132,6 +6134,8 @@ class TaskManager(BaseManager):
                             if self.discard_pre_welcome_utterance:
                                 self._speech_started_before_welcome = True
                             self._trigger_voicemail_check(message["data"].get("content", ""), meta_info, is_final=False)
+                            # Flags welcome echo so its final, if it lands after the welcome ends, is dropped too.
+                            self._is_agent_echo(message["data"].get("content", ""))
                             continue
 
                         # Post-welcome interim → clear stale flag set by pre-welcome SpeechStarted (welcome-audio bleed).

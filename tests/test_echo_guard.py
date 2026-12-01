@@ -114,3 +114,69 @@ def test_flag_is_read_when_the_guard_is_created(monkeypatch):
     assert EchoGuard().enabled is False
     monkeypatch.delenv("ECHO_GUARD_ENABLED")
     assert EchoGuard().enabled is False
+
+
+def _listening_tm(welcome_played, audio_playing):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from bolna.helpers.conversation_history import ConversationHistory
+
+    tm = MagicMock()
+    tm.hangup_triggered = False
+    tm._end_call_in_progress = False
+    tm.function_call_in_flight = False
+    tm.has_transfer = False
+    tm.conversation_ended = False
+    tm._hangup_interruptible_window = False
+    tm.stream = True
+    tm.response_in_pipeline = False
+    tm.process_transcriber_request = AsyncMock(return_value=0)
+    tm._set_call_details = MagicMock()
+    tm._get_next_step = MagicMock(return_value="llm")
+    tm._end_call_on_component_error = AsyncMock()
+    tm.conversation_history = ConversationHistory([{"role": "system", "content": "prompt"}])
+    tm.regen_settle_armed = MagicMock(return_value=False)
+    tm.transcriber_output_queue = asyncio.Queue()
+    tm.tools = {"input": MagicMock(), "transcriber": MagicMock()}
+    tm.tools["input"].welcome_message_played = MagicMock(return_value=welcome_played)
+    tm.tools["input"].is_audio_being_played_to_user = MagicMock(return_value=audio_playing)
+    guard = EchoGuard(enabled=True)
+    guard.note_agent_text(INTRO)
+    tm.interruption_manager.echo_guard = guard
+    tm._echo_utterance = False
+    tm._TaskManager__cleanup_downstream_tasks = AsyncMock()
+    tm.task_config = {"tools_config": {"transcriber": {"provider": "deepgram"}}}
+    tm._should_ignore_transcriber_input = TaskManager._should_ignore_transcriber_input.__get__(tm, TaskManager)
+    tm._is_agent_echo = TaskManager._is_agent_echo.__get__(tm, TaskManager)
+    tm._listen_transcriber = TaskManager._listen_transcriber.__get__(tm, TaskManager)
+    return tm
+
+
+async def _feed(tm, content):
+    import asyncio
+
+    await tm.transcriber_output_queue.put(
+        {"data": {"type": "interim_transcript_received", "content": content}, "meta_info": {"io": "freeswitch", "sequence_id": 2}}
+    )
+    try:
+        await asyncio.wait_for(tm._listen_transcriber(), timeout=0.3)
+    except asyncio.TimeoutError:
+        pass
+
+
+def test_welcome_echo_marks_the_utterance_so_its_late_final_is_dropped():
+    import asyncio
+
+    tm = _listening_tm(welcome_played=False, audio_playing=True)
+    asyncio.run(_feed(tm, "hello am i speaking with riya"))
+    assert tm._echo_utterance is True
+
+
+def test_echo_interim_after_welcome_does_not_barge_in():
+    import asyncio
+
+    tm = _listening_tm(welcome_played=True, audio_playing=True)
+    asyncio.run(_feed(tm, "hello am i speaking with riya"))
+    tm._TaskManager__cleanup_downstream_tasks.assert_not_awaited()
+    assert tm._echo_utterance is True
