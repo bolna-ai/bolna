@@ -406,6 +406,25 @@ class AssemblyAITranscriberConfig(BaseModel):
         return self
 
 
+class BellTranscriberConfig(BaseModel):
+    """Rabel's Bell (provider "bell"): the speculative reply starts on Bell's guess at the caller's words."""
+
+    # The streaming transcriber Bell wraps; the rest of the transcriber's config is its own.
+    transcriber: Optional[str] = "deepgram"
+    # The agent name Bell learns for.
+    agent: Optional[str] = Field(default="default", pattern=r"^[a-z0-9_-]{1,64}$")
+    # How sure Bell must be before it guesses; unset for Bell's balanced setting.
+    min_chance: Optional[float] = Field(default=None, ge=0.67, le=0.99)
+    # False: calls teach Bell nothing.
+    learn: Optional[bool] = True
+
+    @field_validator("transcriber")
+    def wraps_another_transcriber(cls, value):
+        if value == TranscriberProvider.BELL.value:
+            raise ValueError("bell wraps another transcriber, not itself")
+        return validate_attribute(value, TranscriberProvider.all_values())
+
+
 class Transcriber(BaseModel):
     model: Optional[str] = "nova-2"
     language: Optional[str] = None
@@ -437,6 +456,7 @@ class Transcriber(BaseModel):
     vad_threshold: Optional[float] = 0.5
     vad_prefix_padding_ms: Optional[int] = 300
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
+    bell_config: Optional[BellTranscriberConfig] = None
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
 

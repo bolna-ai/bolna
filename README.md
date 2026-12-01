@@ -261,6 +261,7 @@ These are the current supported ASRs Providers:
 |--------------|-------------------------------------------------|
 | Deepgram     | `DEEPGRAM_AUTH_TOKEN`                           |
 | Bolna (self-hosted, OpenAI Realtime transcription protocol) | `REALTIME_TRANSCRIBER_URL` (`{model}` is replaced by the model), `REALTIME_TRANSCRIBER_KEY` |
+| Bell (Rabel), early replies around a streaming ASR above (`bell_config.transcriber`, Deepgram by default) | `RABEL_API_KEY`, plus the wrapped ASR's own |
 
 </details>
 &nbsp;<br>
