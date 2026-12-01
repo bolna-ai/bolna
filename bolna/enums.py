@@ -97,6 +97,8 @@ class TranscriberProvider(str, Enum):
     GEMINI = "gemini"
     # Our self-hosted ASR, over the OpenAI Realtime transcription protocol.
     BOLNA = "bolna"
+    # Rabel's Bell around one of the streaming transcribers above (bell_config.transcriber).
+    BELL = "bell"
 
     @classmethod
     def all_values(cls):

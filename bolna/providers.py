@@ -32,6 +32,7 @@ from .transcriber import (
     SonioxTranscriber,
     GeminiTranscriber,
     RealtimeTranscriber,
+    with_bell,
 )
 from .input_handlers import (
     DefaultInputHandler,
@@ -111,6 +112,19 @@ SUPPORTED_SYNTHESIZER_MODELS = {
     SynthesizerProvider.BOLNA.value: bolna_synthesizer,
 }
 
+
+def bell_transcriber(telephony_provider, **kwargs):
+    """Rabel's Bell around one of the streaming transcribers below: Deepgram unless bell_config names another."""
+    config = kwargs.get("bell_config") or {}
+    wrapped = (config.get("transcriber") if isinstance(config, dict) else getattr(config, "transcriber", None)) or (
+        TranscriberProvider.DEEPGRAM.value
+    )
+    cls = SUPPORTED_TRANSCRIBER_PROVIDERS.get(wrapped)
+    if cls is None or cls is bell_transcriber:
+        raise ValueError(f"bell cannot wrap transcriber {wrapped!r}")
+    return with_bell(cls)(telephony_provider, **kwargs)
+
+
 SUPPORTED_TRANSCRIBER_PROVIDERS = {
     TranscriberProvider.DEEPGRAM.value: DeepgramTranscriber,
     TranscriberProvider.AZURE.value: AzureTranscriber,
@@ -125,6 +139,7 @@ SUPPORTED_TRANSCRIBER_PROVIDERS = {
     TranscriberProvider.SONIOX.value: SonioxTranscriber,
     TranscriberProvider.GEMINI.value: GeminiTranscriber,
     TranscriberProvider.BOLNA.value: RealtimeTranscriber,
+    TranscriberProvider.BELL.value: bell_transcriber,
 }
 
 # Backwards compatibility
