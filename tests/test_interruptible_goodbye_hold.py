@@ -318,13 +318,29 @@ async def test_a_closing_reply_too_short_to_barge_in_lets_the_hangup_proceed():
             (PLAYOUT_S - 0.15, SPEECH_STARTED),
             (PLAYOUT_S + 0.1, _interim("okay")),
             (PLAYOUT_S + 0.25, _final("okay bye")),
+            (PLAYOUT_S + 0.45, SPEECH_ENDED),
         ],
     )
 
     assert not call.resumed
     assert call.tm.turns == []
-    # Held for the caller's reply, then hung up as soon as it ended short of a barge-in.
-    assert PLAYOUT_S + 0.25 <= call.armed_s < PLAYOUT_S + 0.25 + PROMPT_S
+    # Held for the caller's reply, then hung up as soon as their speech ended short of a barge-in.
+    assert PLAYOUT_S + 0.45 <= call.armed_s < PLAYOUT_S + 0.45 + PROMPT_S
+
+
+async def test_a_pause_inside_the_callers_sentence_does_not_end_the_hold():
+    # The ASR finalizes "wait" at the pause; the rest of the sentence is the barge-in.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, _interim("wait")),
+            (PLAYOUT_S + 0.2, _final("wait")),
+            (PLAYOUT_S + 0.5, _interim("I have one more question")),
+        ],
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
 
 
 async def test_speech_that_ends_without_words_lets_the_hangup_proceed():

@@ -6684,7 +6684,6 @@ class TaskManager(BaseManager):
                             )
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                             self._speech_started_before_welcome = False
-                            self._goodbye_caller_input_at = None
                             continue
 
                         # Starting a new turn here cancels the in-flight tool call before its result is
