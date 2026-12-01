@@ -27,6 +27,7 @@ from .logger_config import configure_logger
 from bolna.constants import (
     CARTESIA_PRONUNCIATION_DICT_MODEL_PREFIXES,
     CONTENT_POLICY_ERROR_MARKERS,
+    HAN_CHARACTER_RANGES,
     PREPROCESS_DIR,
     PRE_FUNCTION_CALL_MESSAGE,
     TRANSFERING_CALL_FILLER,
@@ -46,6 +47,24 @@ RECORDING_BUCKET_URL = os.getenv("RECORDING_BUCKET_URL")
 _LOG_DIR = "./logs"
 os.makedirs(_LOG_DIR, exist_ok=True)
 _log_header_written = set()
+
+
+HAN_CHARACTERS = "".join(f"{chr(low)}-{chr(high)}" for low, high in HAN_CHARACTER_RANGES)
+HAN_CHARACTER = re.compile(f"[{HAN_CHARACTERS}]")
+WORD_TOKEN = re.compile(f"[{HAN_CHARACTERS}]|[^\\W{HAN_CHARACTERS}]+")
+
+
+def word_tokens(text: str) -> list[str]:
+    """Word tokens (regex \\w runs), with each Chinese character its own token."""
+    return WORD_TOKEN.findall(text or "")
+
+
+def spoken_word_count(text: str) -> int:
+    """Words in a transcript, counting each Chinese character as a word: Chinese has no spaces, so a
+    whole sentence would otherwise read as one word. Text without Chinese counts as it always has."""
+    if not HAN_CHARACTER.search(text or ""):
+        return len(text.split(" "))
+    return len(word_tokens(text))
 
 
 class DictWithMissing(dict):

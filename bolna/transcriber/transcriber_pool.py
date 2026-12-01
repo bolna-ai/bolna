@@ -548,6 +548,12 @@ class TranscriberPool:
             return None
         return self._lid.buffer_age_seconds()
 
+    def lid_utterance_pending(self) -> bool:
+        """Whether the detector is still in an utterance it has not buffered yet (False if absent)."""
+        if self._lid is None or not hasattr(self._lid, "utterance_pending"):
+            return False
+        return self._lid.utterance_pending()
+
     def lid_buffer_language(self):
         """Latest detected language of the buffered detector speech (peek, no drain)."""
         if self._lid is None or not hasattr(self._lid, "buffer_language"):

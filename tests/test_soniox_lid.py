@@ -4,7 +4,9 @@ exactly 1.0 on essentially every segment (Soniox tags an utterance's tokens unif
 across all prod QA calls, including a full English→Telugu-script transliteration), so it carried
 no information while trivially passing the detector-corroboration threshold."""
 
-from bolna.constants import SONIOX_ENDPOINT_TOKEN
+import pytest
+
+from bolna.constants import SONIOX_DEFAULT_MULTILINGUAL_HINTS, SONIOX_ENDPOINT_TOKEN
 from bolna.lid.provider import LIDProvider
 from bolna.lid.sarvam import SarvamLID
 from bolna.lid.soniox import SonioxLID
@@ -34,6 +36,29 @@ def test_finals_accumulate_and_flush_on_endpoint():
     text, lang = d.take_turn_transcript()
     assert text == "Travel again"
     assert lang == "en"
+
+
+def test_an_utterance_is_pending_until_its_endpoint():
+    d = _detector()
+    assert not d.utterance_pending()
+    d._handle_message({"tokens": [_tok("Can get", "en", is_final=False)]})
+    assert d.utterance_pending()  # words still unconfirmed
+    d._handle_message({"tokens": [_tok("Can get on a call.", "en", start_ms=0, end_ms=700)]})
+    assert d.utterance_pending()  # confirmed, but not buffered before <end>
+    d._handle_message({"tokens": [_tok(SONIOX_ENDPOINT_TOKEN)]})
+    assert not d.utterance_pending()
+    assert d.take_turn_transcript() == ("Can get on a call.", "en")
+
+
+def test_a_reconnect_forgets_the_dead_sockets_unconfirmed_words():
+    d = _detector()
+    d._handle_message({"tokens": [_tok("Can get", "en", is_final=False)]})
+    d._on_reconnect_reset()
+    assert not d.utterance_pending()
+
+
+def test_sarvam_buffers_each_utterance_so_nothing_is_pending():
+    assert not SarvamLID(on_language=None, config={}).utterance_pending()
 
 
 def test_segment_duration_spans_utterance_not_tokens():
@@ -195,3 +220,23 @@ def test_untagged_tokens_leave_prob_none():
     d = _detector()
     d._handle_message({"tokens": [_tok("hello", start_ms=0, end_ms=1200), _tok(SONIOX_ENDPOINT_TOKEN)]})
     assert d.buffer_language_confidence() is None
+
+
+def test_an_agent_with_a_language_outside_the_default_set_hints_only_its_own():
+    # A Mandarin agent shouldn't steer Soniox toward the Indian languages it doesn't speak.
+    assert SonioxLID.hints_for(["en", "zh"]) == ["en", "zh"]
+    assert SonioxLID.hints_for(["zh-CN", "en"]) == ["zh", "en"]
+    config = SonioxLID(on_language=None, config={"labels": ["en", "zh"]})._build_config()
+    assert config["language_hints"] == ["en", "zh"]
+
+
+def test_indian_agents_keep_the_default_hints():
+    assert SonioxLID.hints_for(["hi", "en"]) == SONIOX_DEFAULT_MULTILINGUAL_HINTS
+    assert SonioxLID.hints_for(None) == SONIOX_DEFAULT_MULTILINGUAL_HINTS
+    assert _detector()._build_config()["language_hints"] == SONIOX_DEFAULT_MULTILINGUAL_HINTS
+
+
+@pytest.mark.parametrize("labels", [["hi", "od"], ["as", "en"], ["ne", "hi"], ["kok", "en"], ["multi"], ["zh", "or"]])
+def test_labels_soniox_rejects_as_hints_keep_the_default_hints(labels):
+    # Soniox answers an unsupported hint with 400 Invalid language hint, which would mute the detector all call.
+    assert SonioxLID.hints_for(labels) == SONIOX_DEFAULT_MULTILINGUAL_HINTS
