@@ -180,7 +180,6 @@ class TelephonyInputHandler(DefaultInputHandler):
 
                 elif packet["event"] == "stop":
                     logger.info("call stopping")
-                    self._end_input_stream("default")
                     break
 
             except WebSocketDisconnect as e:
@@ -196,9 +195,12 @@ class TelephonyInputHandler(DefaultInputHandler):
 
             except Exception as e:
                 traceback.print_exc()
-                self._end_input_stream("default")
                 logger.info(f"Exception in {self.io_provider} receiver reading events: {str(e)}")
                 break
+
+        if buffer:
+            await self.ingest_audio(b"".join(buffer), meta_info)
+        self._end_input_stream("default")
 
     async def handle(self):
         if not self.websocket_listen_task:

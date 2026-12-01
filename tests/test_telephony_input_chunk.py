@@ -24,9 +24,9 @@ def _plivo_credentials(monkeypatch):
 
 
 class _FakeWebSocket:
-    """Provider media frames then a stop; `before` maps a frame index to a coroutine run before that frame."""
+    """Provider media frames, then a stop or a dropped socket; `before` maps a frame index to a coroutine run first."""
 
-    def __init__(self, frames, before=None):
+    def __init__(self, frames, before=None, stop=True):
         self.messages = [
             json.dumps(
                 {
@@ -35,7 +35,7 @@ class _FakeWebSocket:
                 }
             )
             for i, f in enumerate(frames)
-        ] + [json.dumps({"event": "stop"})]
+        ] + ([json.dumps({"event": "stop"})] if stop else [])
         self.before = before or {}
         self.received = 0
 
@@ -44,6 +44,8 @@ class _FakeWebSocket:
         if hook is not None:
             await hook()
         self.received += 1
+        if not self.messages:
+            raise RuntimeError('WebSocket is not connected. Need to call "accept" first.')
         return self.messages.pop(0)
 
 
@@ -87,9 +89,9 @@ def _packet_sizes(queue):
     return sizes
 
 
-async def _forwarded(handler_class, frames, transcriber=None, before=None):
+async def _forwarded(handler_class, frames, transcriber=None, before=None, stop=True):
     queues = {"transcriber": asyncio.Queue()}
-    handler = handler_class(queues, websocket=_FakeWebSocket(frames, before), input_types={"audio": 0})
+    handler = handler_class(queues, websocket=_FakeWebSocket(frames, before, stop), input_types={"audio": 0})
     handler.transcriber = transcriber
     await handler._listen()
     return _packet_sizes(queues["transcriber"])
@@ -99,6 +101,13 @@ async def _forwarded(handler_class, frames, transcriber=None, before=None):
 async def test_without_a_transcriber_chunk_ten_provider_messages_make_one_packet():
     frames = [b"\x01" * 320] * 20
     assert await _forwarded(PlivoInputHandler, frames) == [3200, 3200]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False], ids=["stop event", "dropped socket"])
+async def test_the_end_of_the_stream_forwards_the_unfinished_batch(stop):
+    frames = [b"\x01" * 320] * 25
+    assert await _forwarded(PlivoInputHandler, frames, stop=stop) == [3200, 3200, 1600]
 
 
 @pytest.mark.asyncio
