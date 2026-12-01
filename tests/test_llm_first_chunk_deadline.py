@@ -1,13 +1,17 @@
-"""A conversation turn whose stream sends nothing within the first-chunk deadline is re-issued once."""
+"""A conversation turn whose stream sends nothing within the first-chunk deadline is re-issued once, or moved to
+the next fallback model."""
 
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
-from bolna.llms import AzureLLM, OpenAiLLM
+from bolna.helpers.fallbacks import FallbackEntry
+from bolna.llms import AzureLLM, GeminiLLM, OpenAiLLM
+from bolna.llms.fallback_llm import FallbackLLM
 from bolna.llms.first_chunk_deadline import chat_chunk_has_output, read_first_chunk
 from tests.test_azure_stream_drop_overflow import (
     DROP,
@@ -277,11 +281,95 @@ def test_reasoning_models_get_no_deadline():
     assert OpenAiLLM(model="gpt-4.1-mini", llm_key="k")._first_chunk_timeout_s == DEADLINE_S
 
 
-def test_openai_compatible_endpoints_get_no_deadline():
-    llm = OpenAiLLM(model="my-model", llm_key="k", base_url="https://llm.example.com/v1", provider="custom")
-    assert llm._first_chunk_timeout_s is None
+def test_every_endpoint_but_a_customers_own_gets_the_deadline():
+    custom = OpenAiLLM(model="my-model", llm_key="k", base_url="https://llm.example.com/v1", provider="custom")
+    hosted = OpenAiLLM(
+        model="google/gemma-4-26B-A4B-it", llm_key="k", base_url="https://gemma.example.com/v1", provider="bolna"
+    )
+    sarvam = OpenAiLLM(model="sarvam-m", llm_key="k", provider="sarvam")
+
+    assert custom._first_chunk_timeout_s is None
+    assert hosted._first_chunk_timeout_s == sarvam._first_chunk_timeout_s == DEADLINE_S
 
 
 def test_zero_turns_the_deadline_off(monkeypatch):
     monkeypatch.setenv("LLM_FIRST_CHUNK_TIMEOUT_S", "0")
     assert AzureLLM(model=POOL_MODEL, llm_key="k", base_url="https://x.openai.azure.com")._first_chunk_timeout_s is None
+
+
+class GeminiSilence:
+    """A Gemini stream that never sends a chunk."""
+
+    def __init__(self):
+        self.closed = False
+
+    async def stream(self):
+        try:
+            await wait_forever()
+            yield
+        finally:
+            self.closed = True
+
+
+async def gemini_reply(text):
+    yield SimpleNamespace(
+        usage_metadata=None,
+        candidates=[SimpleNamespace(content=SimpleNamespace(parts=[]))],
+        response_id="r1",
+        text=text,
+    )
+
+
+def gemini_llm(*streams, model="gemini-3.1-flash-lite"):
+    llm = GeminiLLM(model=model, llm_key="k")
+    llm.client = MagicMock()
+    llm.client.aio.models.generate_content_stream = AsyncMock(side_effect=list(streams))
+    return llm
+
+
+async def test_a_gemini_turn_that_sends_nothing_is_closed_and_reissued():
+    silence = GeminiSilence()
+    llm = gemini_llm(silence.stream(), gemini_reply(REPLY))
+    meta_info = {"sequence_id": 1}
+
+    with patch("bolna.llms.gemini_llm.convert_to_request_log"):
+        chunks = await within_test_budget(run_turn(llm, meta_info))
+
+    assert words(chunks) == REPLY.split()
+    assert llm.client.aio.models.generate_content_stream.await_count == 2
+    assert silence.closed
+    assert [e["error_type"] for e in meta_info["_non_fatal_errors"]] == ["first_chunk_timeout"]
+
+
+def test_gemini_pro_gets_no_deadline():
+    assert GeminiLLM(model="gemini-2.5-pro", llm_key="k")._first_chunk_timeout_s is None
+    assert GeminiLLM(model="gemini-3.1-flash-lite", llm_key="k")._first_chunk_timeout_s == DEADLINE_S
+
+
+def openai_llm(backend, model="gpt-4.1-mini"):
+    llm = OpenAiLLM(model=model, llm_key="k")
+    llm.async_client = backend.client()
+    return llm
+
+
+async def test_in_a_fallback_chain_a_silent_turn_moves_to_the_next_model():
+    primary_backend, backup_backend = Endpoint(NO_HEADERS), Endpoint(Body(HEALTHY))
+    backup = openai_llm(backup_backend, model="gpt-4o-mini")
+    chain = FallbackLLM(openai_llm(primary_backend), [FallbackEntry("openai", "gpt-4o-mini", lambda: backup)])
+
+    chunks = await within_test_budget(run_turn(chain))
+
+    assert words(chunks) == REPLY.split()
+    assert len(primary_backend.requests) == 1
+    assert chain.model == "gpt-4o-mini"
+
+
+async def test_in_a_fallback_chain_a_silent_azure_turn_still_spills_to_its_overflow():
+    pool, overflow = Endpoint(NO_HEADERS), Endpoint(Body(HEALTHY))
+    llm = azure_llm(pool, overflow)
+    llm.fail_fast()
+
+    chunks = await within_test_budget(run_turn(llm))
+
+    assert words(chunks) == REPLY.split()
+    assert chunks[-1].overflowed is True

@@ -28,6 +28,7 @@ from bolna.constants import (
 )
 from bolna.enums import Verbosity
 from bolna.helpers.utils import convert_to_request_log, compute_function_pre_call_message, now_ms
+from .first_chunk_deadline import chat_chunk_has_output
 from .openai_base import OpenAICompatibleLLM
 from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
@@ -218,6 +219,11 @@ class AzureLLM(OpenAICompatibleLLM):
             logger.warning(f"Azure OpenAI saturated, overflowing turn to {self._overflow_model} run_id={self.run_id}")
             return await self._overflow_completion(model_args), True
 
+    def fail_fast(self):
+        super().fail_fast()
+        # A silent turn spills to the overflow deployment, as a saturated one does, before the chain moves the call.
+        self._reissues_silent_turn = self._overflow_client is not None
+
     async def _open_turn_stream(self, model_args, meta_info):
         """(stream, overflowed); a turn that sends nothing in time is re-issued, on the overflow target if there is one."""
         overflowed = False
@@ -234,7 +240,7 @@ class AzureLLM(OpenAICompatibleLLM):
                 return await self._overflow_completion(model_args)
             return await first_attempt()
 
-        stream = await self._open_stream_with_deadline(first_attempt, reissue, meta_info)
+        stream = await self._open_stream_with_deadline(first_attempt, reissue, meta_info, chat_chunk_has_output)
         return stream, overflowed
 
     async def _overflow_completion(self, model_args):

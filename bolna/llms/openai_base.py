@@ -1,17 +1,11 @@
 import copy
 import json
-import os
 import re
 from typing import Optional
 
 from openai import BadRequestError, APIError
 
-from bolna.constants import (
-    IS_USER_ONLINE_MESSAGE,
-    LLM_FIRST_CHUNK_TIMEOUT_S,
-    ROUTING_REASONING_ALLOWANCE,
-    is_reasoning_model,
-)
+from bolna.constants import IS_USER_ONLINE_MESSAGE, ROUTING_REASONING_ALLOWANCE, is_reasoning_model
 from bolna.enums import ChatRole, ReasoningEffort, ResponseStreamEvent, ResponseItemType, LogComponent, LogDirection
 from bolna.helpers.utils import (
     convert_to_request_log,
@@ -19,12 +13,7 @@ from bolna.helpers.utils import (
     now_ms,
     SERVER_OWNED_CALL_IDENTIFIERS,
 )
-from .first_chunk_deadline import (
-    FirstChunkTimeout,
-    chat_chunk_has_output,
-    read_first_chunk,
-    responses_event_has_output,
-)
+from .first_chunk_deadline import responses_event_has_output
 from .llm import BaseLLM
 from .message_models import MessageFormatAdapter, strip_internal_keys
 from .routing_stream import read_routing_stream, responses_as_chat_chunks
@@ -109,9 +98,6 @@ class OpenAICompatibleLLM(BaseLLM):
     # A reasoning summary streams ahead of the answer text, so it is opt-in: requesting one costs
     # time to first spoken token on a live call. Set from config by subclasses; None omits it.
     reasoning_summary = None
-
-    # Seconds a turn's stream may send nothing before it is re-issued; None waits indefinitely.
-    _first_chunk_timeout_s = None
 
     @property
     def request_log_model(self):
@@ -320,27 +306,9 @@ class OpenAICompatibleLLM(BaseLLM):
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
 
     def _init_first_chunk_deadline(self):
-        """Arm the first-chunk deadline; reasoning models think before their first chunk, so they never get one."""
-        timeout_s = float(os.getenv("LLM_FIRST_CHUNK_TIMEOUT_S", str(LLM_FIRST_CHUNK_TIMEOUT_S)))
-        if timeout_s > 0 and not is_reasoning_model(self.model_family):
-            self._first_chunk_timeout_s = timeout_s
-
-    async def _open_stream_with_deadline(self, open_stream, reissue, meta_info, has_output=chat_chunk_has_output):
-        """open_stream(), or reissue() once when it sends no model output within the first-chunk deadline."""
-        if not self._first_chunk_timeout_s:
-            return await open_stream()
-        try:
-            return await read_first_chunk(open_stream, self._first_chunk_timeout_s, has_output)
-        except FirstChunkTimeout as e:
-            logger.warning(
-                f"LLM sent no output within {self._first_chunk_timeout_s}s, re-issuing the turn "
-                f"model={self.request_log_model} run_id={getattr(self, 'run_id', None)}"
-            )
-            if isinstance(meta_info, dict):
-                meta_info.setdefault("_non_fatal_errors", []).append(
-                    {"error_type": "first_chunk_timeout", "error": str(e), "model": self.model}
-                )
-        return await reissue()
+        """Reasoning models think before their first chunk, so they never get the deadline."""
+        if not is_reasoning_model(self.model_family):
+            super()._init_first_chunk_deadline()
 
     def _init_responses_api(self, use_responses_api: bool = False, compact_threshold: Optional[int] = None):
         self.use_responses_api = use_responses_api
@@ -351,6 +319,7 @@ class OpenAICompatibleLLM(BaseLLM):
         self._interruption_hint: Optional[str] = None
 
     def fail_fast(self):
+        super().fail_fast()
         for name in ("async_client", "_responses_api_client"):
             client = getattr(self, name, None)
             if client is not None:

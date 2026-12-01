@@ -19,6 +19,17 @@ def responses_event_has_output(event):
     return event.type not in _RESPONSES_PREAMBLE
 
 
+def gemini_chunk_has_output(chunk):
+    """False for a chunk with no candidate, such as one carrying only usage or prompt feedback."""
+    return bool(getattr(chunk, "candidates", None))
+
+
+async def close_stream(stream):
+    """Close an SDK stream, or the async generator a Gemini stream is."""
+    close = getattr(stream, "close", None) or stream.aclose
+    await close()
+
+
 class PrimedStream:
     """A provider stream read ahead to its first output; iterating replays what was read, then the rest."""
 
@@ -38,7 +49,7 @@ class PrimedStream:
             yield chunk
 
     async def close(self):
-        await self._stream.close()
+        await close_stream(self._stream)
 
 
 async def read_first_chunk(open_stream, timeout_s, has_output):
@@ -57,7 +68,7 @@ async def read_first_chunk(open_stream, timeout_s, has_output):
         except StopAsyncIteration:
             ended = True
         except asyncio.CancelledError:
-            await stream.close()
+            await close_stream(stream)
             raise
         except Exception as e:
             # Raised again when the stream is iterated, where a caller handles a stream that fails mid-way.

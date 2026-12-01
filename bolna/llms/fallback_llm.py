@@ -10,6 +10,7 @@ from openai import APIConnectionError
 from bolna.constants import RESPONSES_API_MODEL_PREFIXES
 from bolna.helpers.fallbacks import next_built
 from bolna.helpers.logger_config import configure_logger
+from .first_chunk_deadline import FirstChunkTimeout
 
 logger = configure_logger(__name__)
 
@@ -57,11 +58,13 @@ def status_of(error):
 
 
 def is_transient(error):
-    """A fault the same model may not repeat: no connection, or a server-side error."""
+    """A fault the same model may not repeat: no connection, a server-side error, or no output in time."""
     status = status_of(error)
     if status is not None:
         return status >= 500
-    return isinstance(error, (APIConnectionError, httpx.TransportError, ConnectionError, asyncio.TimeoutError))
+    return isinstance(
+        error, (APIConnectionError, httpx.TransportError, ConnectionError, asyncio.TimeoutError, FirstChunkTimeout)
+    )
 
 
 def is_provider_fault(error):
