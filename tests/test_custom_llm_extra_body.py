@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from bolna.agent_types.graph_agent import GraphAgent
 from bolna.agent_types.knowledgebase_agent import KnowledgeBaseAgent
+from bolna.llms.llm import BaseLLM
 from bolna.llms.openai_llm import OpenAiLLM
 from bolna.models import Llm
 
@@ -117,3 +118,10 @@ class TestPassthrough:
         ):
             KnowledgeBaseAgent(config)
         assert captured["extra_body"] == EXTRA_BODY
+
+    def test_knowledgebase_agent_wraps_its_llm_in_the_calls_fallbacks(self):
+        config = {"model": "qwen3-8b", "provider": "custom", "vector_store": {"provider": "lancedb", "vector_id": "t"}}
+        own = MagicMock(spec=BaseLLM)
+        with patch("bolna.agent_types.knowledgebase_agent.SUPPORTED_LLM_PROVIDERS", {"custom": lambda **kwargs: own}):
+            agent = KnowledgeBaseAgent(config, wrap_llm=lambda llm: ("wrapped", llm))
+        assert agent.llm == ("wrapped", own)

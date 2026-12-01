@@ -21,7 +21,7 @@ from typing import Optional
 from .base_transcriber import BaseTranscriber
 from bolna.helpers.logger_config import configure_logger
 from bolna.enums import TelephonyProvider
-from bolna.constants import SARVAM_MAX_KEYTERM_CHARACTERS, SARVAM_MAX_KEYTERMS
+from bolna.constants import SARVAM_END_SPEECH_DELAY_MS, SARVAM_MAX_KEYTERM_CHARACTERS, SARVAM_MAX_KEYTERMS
 from bolna.helpers.asr_keywords import keyword_terms
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
@@ -98,6 +98,8 @@ class SarvamTranscriber(BaseTranscriber):
         self.current_turn_id = None
         self.turn_latencies = []
         self._turn_start_epoch_ms = None
+        # When the open turn's latest text segment arrived; its text is final then, not at END_SPEECH.
+        self.turn_last_segment_epoch_ms = None
         self.first_result_latency_ms = None
         self.total_stream_duration_ms = None
         self.last_vocal_frame_timestamp = None
@@ -406,14 +408,14 @@ class SarvamTranscriber(BaseTranscriber):
                             # turn_latencies (observability/eval). Each Sarvam "data" message
                             # is a finalized segment; join the segments within the turn.
                             self.final_transcript = " ".join(filter(None, [self.final_transcript, transcript.strip()]))
+                            self.turn_last_segment_epoch_ms = timestamp_ms()
                             # Segments can arrive AFTER END_SPEECH closed the turn (short
                             # utterances) — backfill the closed entry, else it stores null text.
-                            if (
-                                self.current_turn_id is None
-                                and self.turn_latencies
-                                and not self.turn_latencies[-1].get("final_transcript")
-                            ):
-                                self.turn_latencies[-1]["final_transcript"] = self.final_transcript
+                            if self.current_turn_id is None and self.turn_latencies:
+                                closed_turn = self.turn_latencies[-1]
+                                # Its text is only final now, so ASR time runs to this segment, not to END_SPEECH.
+                                closed_turn["final_transcript"] = self.final_transcript
+                                closed_turn["asr_finalized_epoch_ms"] = self.turn_last_segment_epoch_ms
 
                             self.last_vocal_frame_timestamp = now_timestamp
                             self.meta_info["last_vocal_frame_timestamp"] = self.last_vocal_frame_timestamp
@@ -436,6 +438,7 @@ class SarvamTranscriber(BaseTranscriber):
                             # Reset the per-turn transcript so the final_transcript recorded
                             # in turn_latencies (below) only holds this turn's text.
                             self.final_transcript = ""
+                            self.turn_last_segment_epoch_ms = None
                             # New turn: drop the previous turn's speech-end stamp so it can't leak.
                             self.meta_info.pop("user_stop_ts_wall", None)
                             # Onset on the same clock as END_SPEECH; the transcript only arrives after it.
@@ -449,7 +452,8 @@ class SarvamTranscriber(BaseTranscriber):
                             self.meta_info["last_vocal_frame_timestamp"] = self.last_vocal_frame_timestamp
                             # Real speech end for user_end_ms (task_manager prefers this over
                             # dispatch time), so per-turn user timing stops being a late stamp.
-                            self.meta_info["user_stop_ts_wall"] = now
+                            # END_SPEECH itself arrives a silence window after the caller stopped.
+                            self.meta_info["user_stop_ts_wall"] = now - SARVAM_END_SPEECH_DELAY_MS / 1000
 
                             if self.current_turn_start_time:
                                 total_stream_duration = time.perf_counter() - self.current_turn_start_time
@@ -464,7 +468,8 @@ class SarvamTranscriber(BaseTranscriber):
                                     "first_result_latency_ms": self.turn_first_result_latency,
                                     "total_stream_duration_ms": total_stream_duration_ms,
                                     "asr_start_epoch_ms": self._turn_start_epoch_ms,
-                                    "asr_finalized_epoch_ms": timestamp_ms(),
+                                    # Text that has not arrived yet moves this when it does (see the data branch).
+                                    "asr_finalized_epoch_ms": self.turn_last_segment_epoch_ms or timestamp_ms(),
                                     "final_transcript": self.final_transcript or None,
                                 }
                                 # Via the base helper so meta_info["asr_turn_id"] is published —

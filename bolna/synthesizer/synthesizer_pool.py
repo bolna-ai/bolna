@@ -106,6 +106,11 @@ class SynthesizerPool:
         return all_latencies
 
     @property
+    def serving_config(self):
+        """The config of the voice serving the active language."""
+        return self._multilingual_config.get(self.active_label)
+
+    @property
     def labels(self):
         return list(self.synthesizers.keys())
 
@@ -227,6 +232,7 @@ class SynthesizerPool:
             entry, replacement = built
             failed = self.synthesizers[label]
             self.synthesizers[label] = replacement
+            failed_config = self._multilingual_config.get(label)
             if entry.config is not None:
                 self._multilingual_config = {**self._multilingual_config, label: entry.config}
             self.retire(failed, self._monitor_tasks.pop(label, None))
@@ -235,7 +241,7 @@ class SynthesizerPool:
             logger.warning(f"SynthesizerPool: '{label}' moved to its next provider after: {error}")
             if self.on_fallback is not None:
                 try:
-                    self.on_fallback(label, failed, replacement, entry, error)
+                    self.on_fallback(label, failed, replacement, entry, error, failed_config)
                 except Exception as e:
                     logger.error(f"SynthesizerPool: fallback callback failed: {e}")
             if self.open_turn:

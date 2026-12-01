@@ -104,7 +104,7 @@ _TIME_VAR_KEYS = (
 
 
 class GraphAgent(BaseAgent):
-    def __init__(self, config: GraphAgentConfig):
+    def __init__(self, config: GraphAgentConfig, wrap_llm=None):
         super().__init__()
         self.config = config
         self.agent_information = self.config.get("agent_information")
@@ -164,6 +164,13 @@ class GraphAgent(BaseAgent):
 
         # Initialize main LLM for response generation (supports api_tools/function calling + real streaming)
         self.llm = self._initialize_llm()
+        # Set when the conversation LLM was wrapped in the call's fallback chain, which each node's own LLM joins.
+        self._join_fallback_chain = None
+        if wrap_llm is not None:
+            own = self.llm
+            self.llm = wrap_llm(own)
+            if self.llm is not own:
+                self._join_fallback_chain = self.llm.for_node
         self._active_conversation_llm = self.llm
         self._prewarm_conversation_overrides()
 
@@ -278,6 +285,8 @@ class GraphAgent(BaseAgent):
             return self._activate_conversation_llm(self.llm)
 
         llm, kwargs = built
+        if self._join_fallback_chain is not None:
+            llm = self._join_fallback_chain(llm, kwargs.get("provider"), kwargs.get("model"))
         if len(self._conversation_llm_cache) >= self._conversation_llm_cache_max_size:
             evicted_key, evicted = self._conversation_llm_cache.popitem(last=False)
             self._close_conversation_llm(evicted, evicted_key)

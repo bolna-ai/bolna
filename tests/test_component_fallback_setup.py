@@ -229,6 +229,32 @@ async def test_an_llm_switch_is_recorded_and_the_call_follows_the_model_now_serv
     assert TaskManager._web_search_openai_fallback_key.__get__(tm, TaskManager)() is None
 
 
+async def test_a_graph_or_knowledge_base_agent_reads_its_fallbacks_from_llm_config_and_names_the_node_model_that_failed():
+    tm = setup_tm({})
+    tm.llm_agent_config = {
+        "agent_type": "graph_agent",
+        "llm_config": {"fallbacks": [{"provider": "openai", "model": "gpt-4.1-mini"}]},
+    }
+    tm.llm_config = {"provider": "azure", "model": "azure/gpt-4.1-mini", "max_tokens": 200, "temperature": 0.1}
+    tm.kwargs = {"llm_fallback_credentials": [{"llm_key": "openai-key"}]}
+    tm.on_turn_usage = tm.on_overflow = None
+    tm._report_provider_health = AsyncMock()
+    tm._cb_tasks = set()
+    bind(tm, "_TaskManager__on_llm_fallback", "_TaskManager__on_llm_retry", "_TaskManager__spawn_health_report")
+
+    chain = TaskManager._TaskManager__with_llm_fallbacks.__get__(tm, TaskManager)(MagicMock())
+    assert isinstance(chain, FallbackLLM)
+
+    node_model = {"provider": "openai", "model": "gpt-5"}
+    error = type("ServiceUnavailable", (Exception,), {"status_code": 503})("down")
+    tm._TaskManager__on_llm_fallback(error, chain._pending[0], {"sequence_id": 4}, node_model)
+    await asyncio.sleep(0)
+
+    (event,) = tm.fallback_recorder.events
+    assert event["from"] == node_model
+    tm._report_provider_health.assert_awaited_once_with("llm", "openai", "gpt-5", False)
+
+
 async def test_an_asr_switch_is_recorded_with_what_the_new_provider_served_and_the_call_follows_it():
     tm = setup_tm({})
     tm.transcriber_provider = "deepgram"
@@ -239,7 +265,8 @@ async def test_an_asr_switch_is_recorded_with_what_the_new_provider_served_and_t
     replacement = MagicMock()
     entry = MagicMock(provider="sarvam", model="saaras:v3")
 
-    tm._TaskManager__on_transcriber_fallback("hi", MagicMock(model="nova-3"), replacement, entry, "HTTP 429")
+    failed_config = {"provider": "deepgram", "model": "nova-3", "language": "hi"}
+    tm._TaskManager__on_transcriber_fallback("hi", MagicMock(), replacement, entry, "HTTP 429", failed_config)
     await asyncio.sleep(0)
     replacement.billed_audio_s.return_value = 41.25
 
@@ -529,3 +556,24 @@ async def test_a_request_the_model_refused_moves_the_call_without_counting_again
     (event,) = tm.fallback_recorder.events
     assert (event["reason"], event["to"]["model"]) == ("http_400", "gpt-4.1-mini")
     tm._report_provider_health.assert_not_awaited()
+
+
+def test_provider_health_names_each_speech_provider_by_its_configured_model():
+    # The live clients name these differently (voice id appended, engine, no model); the breaker reads the config.
+    tm = setup_tm(
+        {
+            "tools_config": {
+                "transcriber": {"provider": "azure", "model": "azure", "language": "hi"},
+                "synthesizer": {"provider": "deepgram", "provider_config": {"model": "aura-2", "voice_id": "thalia"}},
+            }
+        }
+    )
+    tm.tools = {"transcriber": MagicMock(model=None), "synthesizer": MagicMock(model="aura-2-thalia")}
+    component_model = TaskManager._component_model.__get__(tm, TaskManager)
+    assert (component_model("transcriber"), component_model("synthesizer")) == ("azure", "aura-2")
+
+    pool = MagicMock(spec=tmmod.SynthesizerPool)
+    # Polly's saved config names an engine and no model, the same None the breaker keys it on.
+    pool.serving_config = {"provider": "polly", "provider_config": {"engine": "neural", "voice": "Kajal"}}
+    tm.tools = {"synthesizer": pool}
+    assert component_model("synthesizer") is None

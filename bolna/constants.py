@@ -35,6 +35,9 @@ SMALLEST_MAX_KEYWORDS = 100
 
 SARVAM_MAX_KEYTERMS = 50
 SARVAM_MAX_KEYTERM_CHARACTERS = 64
+# Brings Sarvam's speech end in line with Deepgram's: END_SPEECH arrival lands ~125 ms (median) after Deepgram's
+# last-word end. Both run later than the speech end found in the recording (medians 233 ms and 108 ms).
+SARVAM_END_SPEECH_DELAY_MS = 120
 
 # Beyond this a phrase list costs Azure accuracy and latency rather than buying either.
 AZURE_MAX_PHRASES = 2000
@@ -96,6 +99,10 @@ DEFAULT_MAX_SILENCE_REPEATS = 2
 # no error, it just hangs - force it to fail after this many seconds and hang up, instead of
 # leaving the call stuck forever. BOLNA-2563.
 LLM_GENERATION_TIMEOUT_S = 60.0
+# A conversation turn that sends nothing for this long is re-issued once, or moved to the agent's
+# next fallback model. Sits above the healthy first-token tail of every model it is armed for; the
+# LLM_FIRST_CHUNK_TIMEOUT_S env overrides it and 0 turns it off.
+LLM_FIRST_CHUNK_TIMEOUT_S = 3.0
 
 # LLM-driven language-switch defaults, all overridable by the matching LANGUAGE_SWITCH_* env.
 # Read via os.getenv(..., CONSTANT) at call time, never frozen at import (load_dotenv runs later).
