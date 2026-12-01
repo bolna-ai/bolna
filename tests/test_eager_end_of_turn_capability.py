@@ -37,6 +37,7 @@ def _make_tm(transcriber):
     tm._TaskManager__get_updated_meta_info = MagicMock(side_effect=lambda m: dict(m))
     tm.task_config = {"tools_config": {"transcriber": {"provider": "bolna"}}}
     tm._should_ignore_transcriber_input = TaskManager._should_ignore_transcriber_input.__get__(tm, TaskManager)
+    tm._is_agent_echo = MagicMock(return_value=False)
     tm._listen_transcriber = TaskManager._listen_transcriber.__get__(tm, TaskManager)
     return tm
 

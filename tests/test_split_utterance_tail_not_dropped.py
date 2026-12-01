@@ -46,6 +46,7 @@ def _make_tm(*, audio_playing, response_in_pipeline, function_call_in_flight=Fal
     tm._report_component_health = AsyncMock()
     tm.task_config = {"tools_config": {"transcriber": {"provider": "deepgram"}}}
     tm._should_ignore_transcriber_input = TaskManager._should_ignore_transcriber_input.__get__(tm, TaskManager)
+    tm._is_agent_echo = MagicMock(return_value=False)
     tm._listen_transcriber = TaskManager._listen_transcriber.__get__(tm, TaskManager)
     return tm
 
