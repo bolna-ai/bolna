@@ -209,38 +209,51 @@ class AzureLLM(OpenAICompatibleLLM):
     async def _route_completion(self, model_args):
         return await self._create_completion(model_args)
 
-    async def _create_completion(self, model_args):
-        """Start a completion, overflowing when the pool cannot serve it. Returns (completion, overflowed)."""
+    async def _create_completion(self, model_args, on_overflow=None):
+        """Start a completion, overflowing when the pool cannot serve it. Returns (completion, overflowed).
+
+        on_overflow() runs as the turn moves to the overflow, before the overflow answers.
+        """
         try:
             return await self.async_client.chat.completions.create(**model_args), False
         except (APIStatusError, APIConnectionError) as e:
             if self._overflow_client is None or not should_overflow(e):
                 raise
             logger.warning(f"Azure OpenAI saturated, overflowing turn to {self._overflow_model} run_id={self.run_id}")
+            if on_overflow is not None:
+                on_overflow()
             return await self._overflow_completion(model_args), True
 
-    def fail_fast(self):
-        super().fail_fast()
-        # A silent turn spills to the overflow deployment, as a saturated one does, before the chain moves the call.
-        self._reissues_silent_turn = self._overflow_client is not None
-
     async def _open_turn_stream(self, model_args, meta_info):
-        """(stream, overflowed); a turn that sends nothing in time is re-issued, on the overflow target if there is one."""
+        """(stream, overflowed); a turn that sends nothing in time is re-issued, on the overflow target if there is one.
+
+        In a fallback chain a silent turn still spills to the overflow, as a saturated one does, before the chain
+        moves the call; one already on the overflow goes to the chain.
+        """
         overflowed = False
+
+        def overflowing():
+            nonlocal overflowed
+            overflowed = True
 
         async def first_attempt():
             nonlocal overflowed
-            stream, overflowed = await self._create_completion(model_args)
+            stream, overflowed = await self._create_completion(model_args, on_overflow=overflowing)
             return stream
 
         async def reissue():
-            nonlocal overflowed
             if self._overflow_client is not None and not overflowed:
-                overflowed = True
+                overflowing()
                 return await self._overflow_completion(model_args)
             return await first_attempt()
 
-        stream = await self._open_stream_with_deadline(first_attempt, reissue, meta_info, chat_chunk_has_output)
+        stream = await self._open_stream_with_deadline(
+            first_attempt,
+            reissue,
+            meta_info,
+            chat_chunk_has_output,
+            has_spare=lambda: self._overflow_client is not None and not overflowed,
+        )
         return stream, overflowed
 
     async def _overflow_completion(self, model_args):

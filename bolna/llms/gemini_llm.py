@@ -86,8 +86,11 @@ class GeminiLLM(BaseLLM):
         self.bolna_tools_raw = bolna_tools if isinstance(bolna_tools, list) else []
         self.thinking_budget = kwargs.get("thinking_budget", 0)
         self.run_id = kwargs.get("run_id", None)
-        # Pro models cannot turn thinking down far enough to send a first chunk within the deadline.
-        if "-pro" not in self.model:
+        # A model that thinks before its first chunk never gets the deadline.
+        thinking = self._get_thinking_config()
+        if thinking is None or (
+            not thinking.thinking_budget and thinking.thinking_level in (None, types.ThinkingLevel.MINIMAL)
+        ):
             self._init_first_chunk_deadline()
         self.language = kwargs.get("language", "en")
         # Cache of original types.Part objects keyed by function call id.

@@ -12,7 +12,7 @@ import pytest
 from bolna.helpers.fallbacks import FallbackEntry
 from bolna.llms import AzureLLM, GeminiLLM, OpenAiLLM
 from bolna.llms.fallback_llm import FallbackLLM
-from bolna.llms.first_chunk_deadline import chat_chunk_has_output, read_first_chunk
+from bolna.llms.first_chunk_deadline import FirstChunkTimeout, chat_chunk_has_output, read_first_chunk
 from tests.test_azure_stream_drop_overflow import (
     DROP,
     HEALTHY,
@@ -341,9 +341,19 @@ async def test_a_gemini_turn_that_sends_nothing_is_closed_and_reissued():
     assert [e["error_type"] for e in meta_info["_non_fatal_errors"]] == ["first_chunk_timeout"]
 
 
-def test_gemini_pro_gets_no_deadline():
-    assert GeminiLLM(model="gemini-2.5-pro", llm_key="k")._first_chunk_timeout_s is None
-    assert GeminiLLM(model="gemini-3.1-flash-lite", llm_key="k")._first_chunk_timeout_s == DEADLINE_S
+@pytest.mark.parametrize(
+    "model, kwargs, deadline",
+    [
+        ("gemini-3.1-flash-lite", {}, DEADLINE_S),
+        ("gemini-2.5-flash", {}, DEADLINE_S),
+        ("gemini-2.5-flash", {"thinking_budget": 1024}, None),
+        ("gemini-2.5-pro", {}, None),
+        ("gemini-3.7-flash", {}, None),
+        ("gemini-3.1-pro-preview", {}, None),
+    ],
+)
+def test_a_gemini_model_that_thinks_before_its_first_chunk_gets_no_deadline(model, kwargs, deadline):
+    assert GeminiLLM(model=model, llm_key="k", **kwargs)._first_chunk_timeout_s == deadline
 
 
 def openai_llm(backend, model="gpt-4.1-mini"):
@@ -373,3 +383,16 @@ async def test_in_a_fallback_chain_a_silent_azure_turn_still_spills_to_its_overf
 
     assert words(chunks) == REPLY.split()
     assert chunks[-1].overflowed is True
+
+
+@pytest.mark.parametrize("silence", [NO_HEADERS, SilentBody()], ids=["before headers", "after headers"])
+async def test_in_a_fallback_chain_a_silent_turn_already_on_the_overflow_moves_to_the_next_model(silence):
+    pool, overflow = Endpoint(429), Endpoint(silence)
+    llm = azure_llm(pool, overflow)
+    llm.fail_fast()
+
+    with pytest.raises(FirstChunkTimeout):
+        await within_test_budget(run_turn(llm))
+
+    assert len(pool.requests) == 1
+    assert len(overflow.requests) == 1

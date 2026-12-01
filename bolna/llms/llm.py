@@ -43,17 +43,18 @@ class BaseLLM:
         if timeout_s > 0:
             self._first_chunk_timeout_s = timeout_s
 
-    async def _open_stream_with_deadline(self, open_stream, reissue, meta_info, has_output):
+    async def _open_stream_with_deadline(self, open_stream, reissue, meta_info, has_output, has_spare=None):
         """open_stream(), or reissue() once when it sends no model output within the first-chunk deadline.
 
-        In a fallback chain the FirstChunkTimeout is raised instead, so the chain moves the turn to its next model.
+        In a fallback chain the FirstChunkTimeout is raised instead, so the chain moves the turn to its next model,
+        unless has_spare() says reissue() still has another deployment of this model to send it to.
         """
         if not self._first_chunk_timeout_s:
             return await open_stream()
         try:
             return await read_first_chunk(open_stream, self._first_chunk_timeout_s, has_output)
         except FirstChunkTimeout as e:
-            if not self._reissues_silent_turn:
+            if not (self._reissues_silent_turn or (has_spare is not None and has_spare())):
                 raise
             logger.warning(
                 f"LLM sent no output within {self._first_chunk_timeout_s}s, re-issuing the turn "
@@ -61,7 +62,12 @@ class BaseLLM:
             )
             if isinstance(meta_info, dict):
                 meta_info.setdefault("_non_fatal_errors", []).append(
-                    {"error_type": "first_chunk_timeout", "error": str(e), "model": getattr(self, "model", None)}
+                    {
+                        "error_type": "first_chunk_timeout",
+                        "error": str(e),
+                        "model": getattr(self, "model", None),
+                        "reissued": True,
+                    }
                 )
         return await reissue()
 
