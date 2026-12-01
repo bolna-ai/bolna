@@ -5110,9 +5110,10 @@ class TaskManager(BaseManager):
         empty_turn_detail = None
         if not llm_response.strip():
             # Newest first: a turn that recovered from a stale response id and then came back empty
-            # records both, and the later error is the one that silenced it.
+            # records both, and the later error is the one that silenced it. An error the turn was
+            # re-issued after did not silence it.
             errors = meta_info.get("_non_fatal_errors", [])
-            reason = next((e.get("error") for e in reversed(errors) if e.get("error")), None)
+            reason = next((e.get("error") for e in reversed(errors) if e.get("error") and not e.get("reissued")), None)
             if reason is None:
                 # Chat-completions has no incomplete event, so record the empty turn here to keep it observable.
                 reason = meta_info.get("llm_finish_reason")

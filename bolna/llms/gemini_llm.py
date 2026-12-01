@@ -14,6 +14,7 @@ from bolna.helpers.utils import (
     convert_to_request_log,
     clean_gemini_schema,
 )
+from .first_chunk_deadline import gemini_chunk_has_output
 from .llm import BaseLLM
 from .types import LLMStreamChunk, LatencyData, FunctionCallPayload
 
@@ -85,6 +86,12 @@ class GeminiLLM(BaseLLM):
         self.bolna_tools_raw = bolna_tools if isinstance(bolna_tools, list) else []
         self.thinking_budget = kwargs.get("thinking_budget", 0)
         self.run_id = kwargs.get("run_id", None)
+        # A model that thinks before its first chunk never gets the deadline.
+        thinking = self._get_thinking_config()
+        if thinking is None or (
+            not thinking.thinking_budget and thinking.thinking_level in (None, types.ThinkingLevel.MINIMAL)
+        ):
+            self._init_first_chunk_deadline()
         self.language = kwargs.get("language", "en")
         # Cache of original types.Part objects keyed by function call id.
         # Gemini 3 thought_signatures cannot survive bytes serialisation — the only
@@ -314,11 +321,12 @@ class GeminiLLM(BaseLLM):
         _pending_dispatch: dict[str, dict] = {}
         _tool_dispatched = False
 
+        def open_stream():
+            return self.client.aio.models.generate_content_stream(model=self.model, contents=history, config=config)
+
         try:
-            response_stream = await self.client.aio.models.generate_content_stream(
-                model=self.model,
-                contents=history,
-                config=config,
+            response_stream = await self._open_stream_with_deadline(
+                open_stream, open_stream, meta_info, gemini_chunk_has_output
             )
             async for chunk in response_stream:
                 now = now_ms()
