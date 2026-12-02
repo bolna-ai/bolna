@@ -132,6 +132,7 @@ def goodbye_target(monkeypatch):
     tm._hangup_cancelled = False
     tm._end_call_in_progress = False
     tm._end_call_hangup_task = None
+    tm.tools = {}
     tm.run_id = "run"
     tm.conversation_history = MagicMock()
     tm._enter_hangup_state = MagicMock()
