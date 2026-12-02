@@ -13,7 +13,7 @@ import traceback
 from collections import deque
 
 from bolna.helpers.ssl_context import get_ssl_context
-from .base_synthesizer import BaseSynthesizer
+from .base_synthesizer import BaseSynthesizer, handshake_rejection
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
@@ -369,7 +369,7 @@ class PixaSynthesizer(BaseSynthesizer):
                 logger.error(f"Pixa endpoint not found: {e}")
             else:
                 logger.error(f"Pixa handshake failed: {e}")
-            self.connection_error = str(e)
+            self.connection_error = handshake_rejection("Pixa", e) or self.connection_error
             return None
         except Exception as e:
             logger.error(f"Failed to connect to Pixa: {e}")

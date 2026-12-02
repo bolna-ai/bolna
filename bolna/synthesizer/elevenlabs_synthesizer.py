@@ -12,7 +12,7 @@ import base64
 import aiohttp
 import websockets
 
-from .base_synthesizer import raise_if_rejected
+from .base_synthesizer import handshake_rejection, raise_if_rejected
 from .stream_synthesizer import StreamSynthesizer
 from bolna.constants import ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES, ELEVENLABS_MAX_PRONUNCIATION_DICTIONARIES
 from bolna.helpers.logger_config import configure_logger
@@ -621,7 +621,7 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 logger.error(f"ElevenLabs authentication failed: Invalid or expired API key - {e}")
             else:
                 logger.error(f"ElevenLabs handshake failed: {e}")
-            self.connection_error = str(e)
+            self.connection_error = handshake_rejection("ElevenLabs", e) or self.connection_error
             return None
         except Exception as e:
             logger.error(f"Failed to connect to ElevenLabs: {e}")
@@ -764,7 +764,7 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                 logger.error(f"ElevenLabs v3 authentication failed: invalid or expired API key - {e}")
             else:
                 logger.error(f"ElevenLabs v3 handshake failed: {e}")
-            self.connection_error = str(e)
+            self.connection_error = handshake_rejection("ElevenLabs", e) or self.connection_error
             return None
         except Exception as e:
             logger.error(f"Failed to connect to ElevenLabs v3: {e}")
