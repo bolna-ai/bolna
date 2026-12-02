@@ -1,6 +1,7 @@
+import bisect
 import time
 from abc import ABC, abstractmethod
-from typing import AsyncGenerator, List, Optional
+from typing import AsyncGenerator, Callable, List, Optional
 
 from .events import S2SUsage
 
@@ -43,20 +44,66 @@ class BaseS2SProvider(ABC):
         self.usage_total = S2SUsage()
         self._turn_start_time: Optional[float] = None
         self._turn_first_audio_ms: Optional[float] = None
+        # The call's sequence id for the open response; the task manager owns it. Standalone, responses count up.
+        self.sequence_id_source: Callable[[], int] = lambda: len(self.turn_latencies)
+        self.reset_audio_frame_state()
+
+    def set_sequence_id_source(self, source: Callable[[], int]) -> None:
+        """Number latency rows with the call's own sequence ids, which its end-to-end rows carry too."""
+        self.sequence_id_source = source
 
     def _accumulate_usage(self, usage: S2SUsage) -> S2SUsage:
         self.usage_total = self.usage_total + usage
         return usage
+
+    def reset_audio_frame_state(self) -> None:
+        """Restart the audio position -> send-time map; a provider's audio positions restart per session."""
+        self.audio_cursor_s = 0.0
+        self.audio_frame_timestamps: list = []
+
+    def record_audio_frame(self, pcm_bytes: bytes) -> None:
+        """Book PCM-16 audio just sent against the stream cursor, keyed to its send time."""
+        frame_seconds = len(pcm_bytes) / (2 * self.input_sample_rate)
+        if frame_seconds <= 0.0:
+            return
+        frame_start = self.audio_cursor_s
+        self.audio_cursor_s += frame_seconds
+        self.audio_frame_timestamps.append((frame_start, self.audio_cursor_s, time.time()))
+
+    def audio_position_wall_time(self, audio_position_s: Optional[float]) -> Optional[float]:
+        """Wall-clock seconds the caller spoke this position of the audio sent this session, None if unknown.
+
+        Frames are sent as the caller's audio arrives, so a frame's last sample was spoken at its send time.
+        Mapping through the frames keeps audio held back (welcome gate, reconnects) out of the result."""
+        if audio_position_s is None or not self.audio_frame_timestamps:
+            return None
+        index = bisect.bisect_left(self.audio_frame_timestamps, audio_position_s, key=lambda frame: frame[1])
+        if index == len(self.audio_frame_timestamps):
+            last_start, last_end, last_sent = self.audio_frame_timestamps[-1]
+            return last_sent + (audio_position_s - last_end)
+        frame_start, frame_end, sent_at = self.audio_frame_timestamps[index]
+        if audio_position_s < frame_start:
+            return None
+        return sent_at - (frame_end - audio_position_s)
+
+    def audio_ms_wall_time(self, audio_position_ms) -> Optional[float]:
+        """audio_position_wall_time for a position in milliseconds."""
+        return None if audio_position_ms is None else self.audio_position_wall_time(audio_position_ms / 1000)
 
     def start_turn(self) -> None:
         """Open the latency clock for one model response."""
         self._turn_start_time = time.time()
         self._turn_first_audio_ms = None
 
-    def cancel_turn(self) -> None:
-        """Drop the open turn: the caller barged in, so its timings never completed."""
+    def clear_turn(self) -> None:
         self._turn_start_time = None
         self._turn_first_audio_ms = None
+
+    def cancel_turn(self) -> None:
+        """The caller barged in: record the open response as cancelled, then close it."""
+        if self._turn_start_time is not None:
+            self.turn_latencies.append({**self.turn_row(), "cancelled_at_epoch_ms": round(time.time() * 1000, 2)})
+        self.clear_turn()
 
     def record_first_audio(self) -> None:
         if self._turn_start_time is None or self._turn_first_audio_ms is not None:
@@ -64,23 +111,32 @@ class BaseS2SProvider(ABC):
         self._turn_first_audio_ms = round((time.time() - self._turn_start_time) * 1000, 2)
         self.first_audio_latencies.append(self._turn_first_audio_ms)
 
+    def turn_row(self) -> dict:
+        """The open response as an LLM-shaped latency entry, which is the shape observability reads.
+        Epoch stamps are put on the call clock at teardown."""
+        sequence_id = self.sequence_id_source()
+        return {
+            "sequence_id": sequence_id,
+            "turn_id": sequence_id,
+            # No ASR leg: a response answers the caller turn it is numbered by, which joins it to its end-to-end row.
+            "asr_turn_id": sequence_id,
+            "model": self.model,
+            "llm_start_epoch_ms": round(self._turn_start_time * 1000, 2),
+            "first_token_latency_ms": self._turn_first_audio_ms,
+        }
+
     def end_turn(self, usage: Optional[S2SUsage] = None) -> None:
-        """Close the turn as an LLM-shaped latency entry, which is the shape observability reads."""
+        """Close the turn as a latency entry."""
         if self._turn_start_time is None:
             return
-        entry = {
-            "sequence_id": len(self.turn_latencies),
-            "turn_id": len(self.turn_latencies),
-            "model": self.model,
-            "first_token_latency_ms": self._turn_first_audio_ms,
-            "total_stream_duration_ms": round((time.time() - self._turn_start_time) * 1000, 2),
-        }
+        entry = self.turn_row()
+        entry["total_stream_duration_ms"] = round((time.time() - self._turn_start_time) * 1000, 2)
         if usage is not None:
             entry["input_tokens"] = usage.input_tokens
             entry["output_tokens"] = usage.output_tokens
             entry["cached_tokens"] = usage.cached_tokens
         self.turn_latencies.append(entry)
-        self.cancel_turn()
+        self.clear_turn()
 
     @abstractmethod
     async def connect(self) -> None:

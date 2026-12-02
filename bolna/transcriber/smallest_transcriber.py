@@ -488,6 +488,10 @@ class SmallestTranscriber(BaseTranscriber):
                 if end_of_stream:
                     break
 
+                # A final closes its segment; the next caller frame starts the next segment's ASR clock.
+                if self.speech_start_time is None and not ws_data_packet.get("keepalive"):
+                    self.speech_start_time = timestamp_ms()
+
                 # Track audio frame timing
                 frame_start = self.num_frames * self.audio_frame_duration
                 frame_end = (self.num_frames + 1) * self.audio_frame_duration
@@ -642,6 +646,7 @@ class SmallestTranscriber(BaseTranscriber):
                         # Let utterance timeout or explicit end signal reset state
                         self.is_transcript_sent_for_processing = True
                         self.current_turn_interim_details = []
+                        self.speech_start_time = None
                     else:
                         # Interim transcript
                         interim_packet = {"type": "interim_transcript_received", "content": transcript}

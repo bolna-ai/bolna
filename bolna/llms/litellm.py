@@ -128,6 +128,8 @@ class LiteLLM(BaseLLM):
             logger.error(f"LiteLLM unexpected error: {e}")
             raise
 
+        # The streaming handlers of the providers routed here return once the response headers are in.
+        connection_latency_ms = round(now_ms() - start_time, 2)
         async for chunk in completion_stream:
             now = now_ms()
             if not first_token_time:
@@ -136,6 +138,7 @@ class LiteLLM(BaseLLM):
                 latency_data = LatencyData(
                     sequence_id=meta_info.get("sequence_id"),
                     first_token_latency_ms=first_token_time - start_time,
+                    connection_latency_ms=connection_latency_ms,
                 )
                 self._log_llm_request_id(completion_stream, getattr(chunk, "id", None))
 

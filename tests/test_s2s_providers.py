@@ -932,7 +932,8 @@ class TestTurnLatencyRecords:
         assert turn["model"] == provider.model
         assert "total_stream_duration_ms" in turn
 
-    async def test_barge_in_drops_the_turn_instead_of_recording_a_partial(self):
+    async def test_barge_in_records_the_response_once_as_cancelled(self):
+        # Dropping it hid every response the caller cut off; the cancelled response.done adds no second row.
         provider = make_openai()
         attach_ws(
             provider,
@@ -944,7 +945,10 @@ class TestTurnLatencyRecords:
         )
         await drain(provider)
 
-        assert provider.turn_latencies == []
+        assert len(provider.turn_latencies) == 1
+        turn = provider.turn_latencies[0]
+        assert turn["cancelled_at_epoch_ms"] >= turn["llm_start_epoch_ms"]
+        assert "total_stream_duration_ms" not in turn
 
     async def test_sequence_ids_increment_across_turns(self):
         provider = make_openai()

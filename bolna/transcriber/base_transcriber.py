@@ -5,6 +5,7 @@ import uuid
 from typing import Callable
 from dotenv import load_dotenv
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.utils import timestamp_ms
 
 load_dotenv()
 logger = configure_logger(__name__)
@@ -34,6 +35,34 @@ class BaseTranscriber:
         self.closed_connections_billed_s = 0.0
         self.audio_sent_s = 0.0
         self.provider_audio_duration_s = None
+        # Caller speech the provider heard start but returned no words for: start/end epoch ms and provider.
+        self.speech_without_transcript_events = []
+        self.open_speech_burst = None
+
+    def speech_burst_started(self, provider: str) -> None:
+        """The provider heard speech start. It stays recorded as unheard unless words arrive before it closes."""
+        self.close_speech_burst()
+        self.open_speech_burst = {"start_epoch_ms": timestamp_ms(), "end_epoch_ms": None, "provider": provider}
+        self.speech_without_transcript_events.append(self.open_speech_burst)
+
+    def speech_burst_heard(self) -> None:
+        """Words arrived for the open burst, so the caller was heard."""
+        if self.open_speech_burst is not None:
+            self.speech_without_transcript_events.remove(self.open_speech_burst)
+            self.open_speech_burst = None
+
+    def speech_burst_ended(self) -> None:
+        """The provider's end of speech. Words can still trail it, so the burst stays open until it closes."""
+        if self.open_speech_burst is not None and self.open_speech_burst["end_epoch_ms"] is None:
+            self.open_speech_burst["end_epoch_ms"] = timestamp_ms()
+
+    def close_speech_burst(self) -> bool:
+        """Stop waiting for words; True when the burst it closes got none."""
+        if self.open_speech_burst is None:
+            return False
+        self.speech_burst_ended()
+        self.open_speech_burst = None
+        return True
 
     def reset_billed_audio(self) -> None:
         """Start a connection's billing window. A pool reconnect reuses the instance, so the window

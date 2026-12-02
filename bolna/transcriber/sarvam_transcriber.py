@@ -20,7 +20,7 @@ from typing import Optional
 
 from .base_transcriber import BaseTranscriber
 from bolna.helpers.logger_config import configure_logger
-from bolna.enums import TelephonyProvider
+from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.constants import SARVAM_END_SPEECH_DELAY_MS, SARVAM_MAX_KEYTERM_CHARACTERS, SARVAM_MAX_KEYTERMS
 from bolna.helpers.asr_keywords import keyword_terms
 from bolna.helpers.ssl_context import get_ssl_context
@@ -387,6 +387,7 @@ class SarvamTranscriber(BaseTranscriber):
 
                         if transcript and transcript.strip():
                             logger.debug(f"Sarvam transcript received: {transcript.strip()[:50]}...")
+                            self.speech_burst_heard()
                             now_timestamp = time.time()
 
                             if self.first_result_latency_ms is None and self.audio_submission_time:
@@ -430,6 +431,7 @@ class SarvamTranscriber(BaseTranscriber):
                         vad = data.get("data", {})
                         if vad.get("signal_type") == "START_SPEECH":
                             logger.debug("Sarvam VAD: speech started")
+                            self.speech_burst_started(TranscriberProvider.SARVAM.value)
                             self.current_turn_start_time = time.perf_counter()
                             self._turn_start_epoch_ms = timestamp_ms()
                             self.turn_counter += 1
@@ -447,6 +449,8 @@ class SarvamTranscriber(BaseTranscriber):
 
                         elif vad.get("signal_type") == "END_SPEECH":
                             logger.debug("Sarvam VAD: speech ended")
+                            # A short utterance's text can arrive after END_SPEECH, so the burst stays open for it.
+                            self.speech_burst_ended()
                             now = time.time()
                             self.last_vocal_frame_timestamp = now
                             self.meta_info["last_vocal_frame_timestamp"] = self.last_vocal_frame_timestamp

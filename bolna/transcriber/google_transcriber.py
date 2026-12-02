@@ -220,6 +220,13 @@ class GoogleTranscriber(BaseTranscriber):
                     self._audio_q.put(None)
                     break
 
+                # A final closes the turn; the next caller frame opens the next one, or later turns get no row.
+                if self.current_turn_id is None and not ws_data_packet.get("keepalive"):
+                    self.current_turn_start_time = time.perf_counter()
+                    self._turn_start_epoch_ms = timestamp_ms()
+                    self.turn_counter += 1
+                    self.current_turn_id = self.turn_counter
+
                 # get raw audio bytes from packet and track frames
                 data = ws_data_packet.get("data")
                 if data:

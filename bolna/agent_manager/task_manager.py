@@ -53,6 +53,7 @@ from bolna.constants import (
     END_CALL_FUNCTION_PREFIX,
     END_CALL_TOOL_DEFINITION,
     HANGUP_AFTER_REPLY,
+    NODE_LLM_MODEL,
     WEB_SEARCH_FUNCTION_NAME,
     WEB_SEARCH_TOOL_DEFINITION,
     UPDATE_MEMORY_FUNCTION_NAME,
@@ -182,7 +183,7 @@ from ..helpers.observable_variable import ObservableVariable
 from bolna.models import MemoryVariable, S2SConfig, WebSearchConfig, tts_render_settings
 from bolna.helpers.web_search import SEARCH_UNAVAILABLE, run_web_search
 from bolna.helpers.call_memory import CallMemory
-from .models import ComponentLatencies
+from .models import ComponentLatencies, TranscriberLatencies
 from .voicemail_handler import VoicemailHandler
 
 logger = configure_logger(__name__)
@@ -400,6 +401,17 @@ def asr_id_to_int(value):
     return value
 
 
+EPOCH_MS_SUFFIX = "_epoch_ms"
+
+
+def to_call_relative_ms(row: dict, call_start_ms: float) -> dict:
+    """Replace each *_epoch_ms key of row with its call-relative *_ms key, None when the stamp is unknown."""
+    for key in [key for key in row if key.endswith(EPOCH_MS_SUFFIX)]:
+        epoch_ms = row.pop(key)
+        row[key[: -len(EPOCH_MS_SUFFIX)] + "_ms"] = None if epoch_ms is None else round(epoch_ms - call_start_ms, 2)
+    return row
+
+
 def trailing_utterance_text(segments, gap_seconds=4.0):
     """Text of the caller's LAST utterance: trailing detector segments in the same
     language, back to a real silence boundary. Breaks on either a gap > gap_seconds
@@ -488,7 +500,7 @@ class TaskManager(BaseManager):
 
         self.conversation_start_init_ts = time.time() * 1000
         self.llm_latencies = ComponentLatencies()
-        self.transcriber_latencies = ComponentLatencies()
+        self.transcriber_latencies = TranscriberLatencies()
         self.synthesizer_latencies = ComponentLatencies()
         self.rag_latencies = {"turn_latencies": []}
         self.routing_latencies = {"turn_latencies": []}
@@ -1259,14 +1271,44 @@ class TaskManager(BaseManager):
         _t = self.tools.get("transcriber")
         if hasattr(_t, "transcribers") and hasattr(_t, "active_label"):
             _t = _t.transcribers.get(_t.active_label, _t)
-        latency_dict["asr_turn_id"] = getattr(_t, "turn_counter", None)
-        latency_dict["model"] = self.llm_config.get("model") if self.llm_config else None
+        # The ASR turn the stub saw when the call started: by completion the caller may have spoken again.
+        stub = self.llm_latency_row(meta_info.get("sequence_id"))
+        latency_dict["asr_turn_id"] = (
+            stub["asr_turn_id"] if stub is not None and "asr_turn_id" in stub else getattr(_t, "turn_counter", None)
+        )
+        latency_dict["model"] = self.llm_model_label(meta_info)
         latency_dict["input_tokens"] = actual_input_tokens
         latency_dict["output_tokens"] = actual_output_tokens
         latency_dict["reasoning_tokens"] = actual_reasoning_tokens
         latency_dict["cached_tokens"] = actual_cached_tokens
         if response_text:
             latency_dict["response_text"] = response_text.strip()
+
+    def llm_latency_row(self, sequence_id):
+        """The latest LLM turn row for sequence_id, None when there is none."""
+        return next(
+            (row for row in reversed(self.llm_latencies.turn_latencies) if row.get("sequence_id") == sequence_id),
+            None,
+        )
+
+    def llm_model_label(self, meta_info):
+        """The model that served the generation: a graph node's own when it has one, else the agent's."""
+        return meta_info.get(NODE_LLM_MODEL) or (self.llm_config.get("model") if self.llm_config else None)
+
+    def stamp_llm_cancelled(self, meta_info):
+        """Stamp the cancellation on the generation's row, so a hung or cut-off call reads apart from a running one."""
+        row = self.llm_latency_row(meta_info.get("sequence_id"))
+        if row is not None:
+            row["cancelled_at_ms"] = round(time.time() * 1000 - self.conversation_start_init_ts, 2)
+            row["model"] = self.llm_model_label(meta_info)
+
+    def unheard_caller_speech(self):
+        """Caller speech the ASR heard start but returned no words for: start_ms, end_ms (None when unknown)
+        and provider, on the call clock."""
+        return [
+            to_call_relative_ms(dict(event), self.conversation_start_init_ts)
+            for event in self.tools["transcriber"].speech_without_transcript_events
+        ]
 
     @staticmethod
     def _extract_api_call_runtime_args(resp):
@@ -1902,7 +1944,8 @@ class TaskManager(BaseManager):
                     engine=self.tools["synthesizer"].get_engine(),
                     run_id=self.run_id,
                 )
-                await self.tools["output"].handle(message)
+                if await self.tools["output"].handle(message):
+                    self.note_agent_audio_sent(message)
                 try:
                     data = message.get("data")
                     if data is not None:
@@ -3461,6 +3504,8 @@ class TaskManager(BaseManager):
         # That cleared the pending final-chunk mark, whose echo is the only other thing that turns this flag off.
         if self.tools["input"].is_audio_being_played_to_user():
             self.tools["input"].update_is_audio_being_played(False, AudioPlaybackReason.DOWNSTREAM_CLEANUP)
+        # Queued agent audio was cleared too, so the speaking window ends now, not at its playback end.
+        self.interruption_manager.on_agent_speech_ended()
         # Before handle_interruption, which may itself drop the open turn's timer without recording it.
         self.tools["synthesizer"].abandon_open_turn()
         await self.tools["synthesizer"].handle_interruption()
@@ -3597,6 +3642,17 @@ class TaskManager(BaseManager):
             meta_info.get("turn_id"),
         )
         return followup_meta_info
+
+    async def generate_followup(self, messages, followup_meta_info, next_step, **generation_kwargs):
+        """Generate a follow-up as its own LLM turn: its own start time, stub row and cancel stamp.
+        Its meta_info is a copy of its parent's, whose llm_start_time it would otherwise report."""
+        followup_meta_info["llm_start_time"] = time.time()
+        self._append_eager_llm_stub(followup_meta_info)
+        try:
+            await self.__do_llm_generation(messages, followup_meta_info, next_step, **generation_kwargs)
+        except asyncio.CancelledError:
+            self.stamp_llm_cancelled(followup_meta_info)
+            raise
 
     def _extract_sequence_and_meta(self, message):
         sequence, meta_info = None, None
@@ -4213,7 +4269,7 @@ class TaskManager(BaseManager):
                     )
 
                     followup_meta_info = self._spawn_followup_meta_info(meta_info)
-                    await self.__do_llm_generation(
+                    await self.generate_followup(
                         messages, followup_meta_info, next_step, should_trigger_function_call=False
                     )
                     self._enter_hangup_state()
@@ -4270,7 +4326,7 @@ class TaskManager(BaseManager):
                 self._chat_transfer_declined = True
                 messages = self.conversation_history.get_copy()
                 followup_meta_info = self._spawn_followup_meta_info(meta_info)
-                await self.__do_llm_generation(
+                await self.generate_followup(
                     messages, followup_meta_info, next_step, should_bypass_synth=True, should_trigger_function_call=True
                 )
                 self.execute_function_call_task = None
@@ -4350,7 +4406,7 @@ class TaskManager(BaseManager):
 
                 messages = self.conversation_history.get_copy()
                 followup_meta_info = self._spawn_followup_meta_info(meta_info)
-                await self.__do_llm_generation(
+                await self.generate_followup(
                     messages,
                     followup_meta_info,
                     next_step,
@@ -4449,7 +4505,7 @@ class TaskManager(BaseManager):
 
             messages = self.conversation_history.get_copy()
             followup_meta_info = self._spawn_followup_meta_info(meta_info)
-            await self.__do_llm_generation(
+            await self.generate_followup(
                 messages, followup_meta_info, next_step, should_bypass_synth=False, should_trigger_function_call=True
             )
             self.execute_function_call_task = None
@@ -4492,7 +4548,7 @@ class TaskManager(BaseManager):
             )
             messages = self.conversation_history.get_copy()
             followup_meta_info = self._spawn_followup_meta_info(meta_info)
-            await self.__do_llm_generation(
+            await self.generate_followup(
                 messages,
                 followup_meta_info,
                 next_step,
@@ -4674,7 +4730,7 @@ class TaskManager(BaseManager):
         if not called_fun.startswith("transfer_call"):
             should_bypass_synth = meta_info.get("bypass_synth", False)
         followup_meta_info = self._spawn_followup_meta_info(meta_info)
-        await self.__do_llm_generation(
+        await self.generate_followup(
             messages,
             followup_meta_info,
             next_step,
@@ -5319,9 +5375,10 @@ class TaskManager(BaseManager):
                 latency=llm_first_token_latency,
             )
 
-        # Stamp full response text on the last LLM turn entry (new field, no existing fields changed)
-        if llm_response.strip() and self.llm_latencies.turn_latencies:
-            self.llm_latencies.turn_latencies[-1]["response_text"] = llm_response.strip()
+        # On this generation's own row: a newer turn's stub may already be the last one.
+        response_row = self.llm_latency_row(meta_info.get("sequence_id"))
+        if llm_response.strip() and response_row is not None:
+            response_row["response_text"] = llm_response.strip()
 
         # Only __listen_synthesizer clears this on the success path, and a silent turn never
         # reaches it, leaving every silence-recovery branch in __check_for_completion gated off.
@@ -5354,7 +5411,7 @@ class TaskManager(BaseManager):
                 "sequence_id": meta_info.get("sequence_id"),
                 "turn_id": meta_info.get("turn_id"),
                 "asr_turn_id": getattr(_t_s, "turn_counter", None),
-                "model": self.llm_config.get("model") if self.llm_config else None,
+                "model": self.llm_model_label(meta_info),
                 "llm_start_ms": round(start * 1000 - self.conversation_start_init_ts, 2) if start else None,
             }
         )
@@ -5396,13 +5453,8 @@ class TaskManager(BaseManager):
                     "llm", self.llm_config.get("provider"), self.llm_config.get("model"), True, _ttft
                 )
         except asyncio.CancelledError:
-            # Stamp cancellation on this sequence's latency entry (eager stub or completed entry)
-            # so hung/cancelled LLM calls are distinguishable from still-running ones in progression.
-            cancelled_seq = meta_info.get("sequence_id")
-            for latency_entry in reversed(self.llm_latencies.turn_latencies):
-                if latency_entry.get("sequence_id") == cancelled_seq:
-                    latency_entry["cancelled_at_ms"] = round(time.time() * 1000 - self.conversation_start_init_ts, 2)
-                    break
+            # On the eager stub or the completed entry.
+            self.stamp_llm_cancelled(meta_info)
             raise
 
         # TODO : Write a better check for completion prompt
@@ -5430,15 +5482,17 @@ class TaskManager(BaseManager):
             )
 
             # Track hangup check latency (latency returned by agent)
+            completion_llm = getattr(self.tools["llm_agent"], "conversation_completion_llm", None)
             self.llm_latencies.other_latencies.append(
                 {
                     "type": "hangup_check",
                     "ts_ms": round(time.time() * 1000 - self.conversation_start_init_ts, 2),
                     "latency_ms": metadata.get("latency_ms", None),
                     "model": self.check_for_completion_llm,
-                    "provider": "openai",  # TODO: Make dynamic based on provider used
+                    "provider": getattr(completion_llm, "provider", None),
                     "service_tier": metadata.get("service_tier", None),
-                    "llm_host": metadata.get("llm_host", None),
+                    # A failed check returns no metadata, but the client it ran on still names its host.
+                    "llm_host": metadata.get("llm_host") or getattr(completion_llm, "llm_host", None),
                     "sequence_id": meta_info.get("sequence_id"),
                     "turn_id": meta_info.get("turn_id"),
                 }
@@ -6787,7 +6841,7 @@ class TaskManager(BaseManager):
                             and self.number_of_words_for_interruption != 0
                         ):
                             # Not enough words for interruption - ignore (don't set callee_speaking)
-                            self.interruption_manager.note_ignored_interim()
+                            self.interruption_manager.note_ignored_interim(meta_info.get("user_start_ts_wall"))
                             logger.info(f"Ignoring transcript: {transcript_content.strip()}")
                             continue
                         else:
@@ -8814,14 +8868,12 @@ class TaskManager(BaseManager):
         non-done llm_task seen here can only belong to a NEWER concurrent turn, and
         cancelling that would kill the wrong response.
         """
-        # Bypasses _process_conversation_task, so stamp the eager stub here to record the turn normally.
-        followup_meta_info["llm_start_time"] = time.time()
-        self._append_eager_llm_stub(followup_meta_info)
         # Revalidate the follow-up's sequence_id — the truncate path's
         # invalidate_pending_responses would otherwise leave its audio permanently BLOCKed.
         self.interruption_manager.revalidate_sequence_id(followup_meta_info["sequence_id"])
         self.response_in_pipeline = True
-        await self.__do_llm_generation(
+        # Bypasses _process_conversation_task, so the follow-up stamps its own turn to be recorded normally.
+        await self.generate_followup(
             messages, followup_meta_info, next_step, should_bypass_synth=False, should_trigger_function_call=True
         )
 
@@ -8956,6 +9008,7 @@ class TaskManager(BaseManager):
                                 # TODO handle is audio playing over here
                                 if await self.tools["output"].handle(message):
                                     self.__observe_tts_audio(message)
+                                    self.note_agent_audio_sent(message)
                                 if meta_info.get("end_of_synthesizer_stream", False):
                                     self._turn_audio_flushed.set()
 
@@ -9073,7 +9126,9 @@ class TaskManager(BaseManager):
                 self._stamp_cached_clip_text(meta_info)
                 meta_info["format"] = audio_format
                 meta_info["end_of_synthesizer_stream"] = True
-                await self.tools["output"].handle(create_ws_data_packet(audio_chunk, meta_info))
+                clip_message = create_ws_data_packet(audio_chunk, meta_info)
+                if await self.tools["output"].handle(clip_message):
+                    self.note_agent_audio_sent(clip_message)
                 if static_node_audio:
                     # Sent directly rather than through the output loop, which is what marks a clip flushed.
                     self._turn_audio_flushed.set()
@@ -9263,6 +9318,16 @@ class TaskManager(BaseManager):
             logger.warning(f"TTS audio monitor summary failed: {e}")
             return None
 
+    def note_agent_audio_sent(self, message):
+        """Open or extend the agent speaking window for audio handed to the caller, to its estimated playback end.
+        Only real audio bytes count: BOS/EOS control packets are strings and fire before _synthesize() sets
+        tts_start_ms, causing inversion."""
+        sequence_id = message["meta_info"].get("sequence_id")
+        if sequence_id is not None and isinstance(message.get("data"), bytes):
+            self.interruption_manager.on_agent_speech_started(
+                sequence_id, self.mark_event_meta_data.get_all_audio_playing_until()
+            )
+
     # Currently this loop only closes in case of interruption
     # but it shouldn't be the case.
     async def __process_output_loop(self):
@@ -9323,11 +9388,8 @@ class TaskManager(BaseManager):
                                 self._sent_audio_sequences.add(sequence_id)
                             self._commit_staged_assistant_history(sequence_id)
                             self.__observe_tts_audio(message)
-                        # Track when agent audio first starts flowing for this sequence.
-                        # Only fire on real audio bytes — BOS/EOS control packets are strings
-                        # and fire before _synthesize() sets tts_start_ms, causing inversion.
-                        if sequence_id is not None and sequence_id != -1 and isinstance(message.get("data"), bytes):
-                            self.interruption_manager.on_agent_speech_started(sequence_id)
+                        # Track when agent audio first starts flowing, fixed lines (sequence_id -1) included.
+                        self.note_agent_audio_sent(message)
                         try:
                             duration = calculate_audio_duration(
                                 len(message["data"]), self.sampling_rate, format=message["meta_info"]["format"]
@@ -9404,8 +9466,8 @@ class TaskManager(BaseManager):
                             self._agent_end_timestamps[_seq] = round(
                                 time.time() * 1000 - self.conversation_start_init_ts, 2
                             )
+                        # The speaking window ends at the playout estimate, not here: streaming ends well before playback.
                         self.interruption_manager.on_successful_response_delivered(sequence_id)
-                        self.interruption_manager.on_agent_speech_ended()
                         if (
                             self.__is_graph_agent()
                             and message["meta_info"].get("message_category", "") not in _NON_NODE_RESPONSE_CATEGORIES
@@ -9955,7 +10017,10 @@ class TaskManager(BaseManager):
         self._s2s_started_at = time.time()
         self._s2s_agent_speaking = False
         self._s2s_turn_seq = 0
+        # Whether the open response has sent audio; only one that did moves _s2s_turn_seq on.
+        self.s2s_response_spoke = False
         self._s2s_playout_until = 0.0
+        s2s.set_sequence_id_source(lambda: self._s2s_turn_seq)
 
         logger.info(f"S2S connecting | provider={self.s2s_provider_name} model={self.s2s_model}")
         try:
@@ -10156,6 +10221,7 @@ class TaskManager(BaseManager):
                 break
 
             if isinstance(event, s2s_events.AudioDelta):
+                self.s2s_response_spoke = True
                 if not self._s2s_agent_speaking:
                     self._s2s_agent_speaking = True
                     self.interruption_manager.on_agent_speech_started(self._s2s_turn_seq)
@@ -10178,12 +10244,20 @@ class TaskManager(BaseManager):
                     # Cleared here rather than in the output loop: the prompt's audio is not
                     # distinguishable from any other turn, but the caller answering is.
                     self.asked_if_user_is_still_there = False
-                    self.interruption_manager.on_user_speech_ended()
+
+            # The caller's times come from the provider's speech events: a final transcript can land after the reply began.
+            elif isinstance(event, s2s_events.SpeechStarted):
+                self.interruption_manager.on_user_speech_started(event.user_start_ts_wall)
+
+            elif isinstance(event, s2s_events.SpeechStopped):
+                self.interruption_manager.on_user_speech_ended(user_stop_ts_wall=event.user_stop_ts_wall)
 
             elif isinstance(event, s2s_events.FunctionCall):
                 self._s2s_track_task(asyncio.create_task(self._s2s_execute_tool(event)), call_id=event.call_id)
 
             elif isinstance(event, s2s_events.Interrupted):
+                # The provider dropped the response whatever the gate decides; Gemini sends no turn end for it.
+                self.s2s_close_response()
                 if self._s2s_within_welcome_gate():
                     continue
                 # The provider reports every speech start here, so this is only a barge-in
@@ -10270,6 +10344,13 @@ class TaskManager(BaseManager):
             except asyncio.QueueEmpty:
                 break
 
+    def s2s_close_response(self) -> None:
+        """The open response is over. Only one the caller heard takes a sequence id of its own: a tool call's
+        silent response shares the id of the reply that follows it, as its latency row and audio do."""
+        if self.s2s_response_spoke:
+            self._s2s_turn_seq += 1
+            self.s2s_response_spoke = False
+
     async def _s2s_finish_turn(self, event):
         if self._s2s_agent_speaking:
             self.interruption_manager.on_agent_speech_ended()
@@ -10277,7 +10358,7 @@ class TaskManager(BaseManager):
             # from whatever interrupted the previous one.
             self.interruption_manager.on_successful_response_delivered(self._s2s_turn_seq)
             self._s2s_agent_speaking = False
-        self._s2s_turn_seq += 1
+        self.s2s_close_response()
 
         usage = event.usage
         if usage and self.task_id == 0 and self.on_turn_usage:
@@ -10761,11 +10842,15 @@ class TaskManager(BaseManager):
                     self.synthesizer_latencies.connection_latency_ms = self.tools["synthesizer"].connection_time
 
                     self.transcriber_latencies.turn_latencies = self.tools["transcriber"].turn_latencies
+                    self.transcriber_latencies.speech_without_transcript = self.unheard_caller_speech()
                     self.synthesizer_latencies.turn_latencies = self.tools["synthesizer"].turn_latencies
                 elif "s2s" in self.tools:
                     # One socket covers both legs, so its timings land on the LLM component.
                     self.llm_latencies.connection_latency_ms = self.tools["s2s"].connection_time
-                    self.llm_latencies.turn_latencies = self.tools["s2s"].turn_latencies
+                    self.llm_latencies.turn_latencies = [
+                        to_call_relative_ms(turn, self.conversation_start_init_ts)
+                        for turn in self.tools["s2s"].turn_latencies
+                    ]
 
                 # Annotate each transcriber turn with was_interrupted so callers
                 # can see which ASR turns had a user barge-in without cross-referencing
@@ -10776,14 +10861,7 @@ class TaskManager(BaseManager):
                 for _turn in self.transcriber_latencies.turn_latencies:
                     _tid = _turn.get("turn_id")
                     _turn["was_interrupted"] = _tid in _interrupted_ids if _tid is not None else False
-                    if _turn.get("asr_start_epoch_ms") is not None:
-                        _turn["asr_start_ms"] = round(_turn.pop("asr_start_epoch_ms") - _call_start_ms, 2)
-                    if _turn.get("asr_finalized_epoch_ms") is not None:
-                        _turn["asr_finalized_ms"] = round(_turn.pop("asr_finalized_epoch_ms") - _call_start_ms, 2)
-                    if _turn.get("asr_turn_start_epoch_ms") is not None:
-                        _turn["asr_turn_start_ms"] = round(_turn.pop("asr_turn_start_epoch_ms") - _call_start_ms, 2)
-                    if _turn.get("user_speech_end_epoch_ms") is not None:
-                        _turn["user_speech_end_ms"] = round(_turn.pop("user_speech_end_epoch_ms") - _call_start_ms, 2)
+                    to_call_relative_ms(_turn, _call_start_ms)
 
                 # Collect language detection latency if available
                 if hasattr(self, "language_detector") and self.language_detector.latency_data:

@@ -15,7 +15,7 @@ from bolna.helpers.asr_keywords import keyword_entries
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, resolve_deepgram_mip_opt_out, timestamp_ms
-from bolna.enums import TelephonyProvider
+from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.constants import (
     DEEPGRAM_FLUX_EOT_THRESHOLD,
     MEASURED_FRAME_PROVIDERS,
@@ -30,6 +30,10 @@ load_dotenv()
 
 
 class DeepgramTranscriber(BaseTranscriber):
+    # A SpeechStarted burst closes at the next UtteranceEnd or SpeechStarted, or this long after it began, since
+    # one without words may never get an UtteranceEnd. With no words by then it stays recorded as unheard.
+    unheard_speech_timeout_ms = 3000
+
     @property
     def is_english(self):
         return bool(self.language and self.language.startswith("en"))
@@ -438,6 +442,11 @@ class DeepgramTranscriber(BaseTranscriber):
         # Reset state (same as normal UtteranceEnd)
         self._reset_turn_state()
 
+    def end_unheard_speech_burst(self):
+        """Close the open speech burst. One that got no words must not lend its start to the next turn."""
+        if self.close_speech_burst() and not isinstance(self.current_turn_id, int):
+            self._turn_first_speech_epoch_ms = None
+
     async def monitor_utterance_timeout(self):
         """Monitor for stuck utterances that never receive UtteranceEnd"""
         try:
@@ -458,6 +467,10 @@ class DeepgramTranscriber(BaseTranscriber):
                             f"Force-finalizing turn {self.current_turn_id}"
                         )
                         await self._force_finalize_utterance()
+
+                burst = self.open_speech_burst
+                if burst is not None and timestamp_ms() - burst["start_epoch_ms"] > self.unheard_speech_timeout_ms:
+                    self.end_unheard_speech_burst()
         except asyncio.CancelledError:
             logger.info("Utterance timeout monitoring task cancelled")
             raise
@@ -626,7 +639,7 @@ class DeepgramTranscriber(BaseTranscriber):
                 transcription["meta_info"]["include_latency"] = True
                 # HTTP path: first and total are same
                 try:
-                    elapsed = timestamp_ms() - start_time
+                    elapsed = (timestamp_ms() - start_time) / 1000
                     transcription["meta_info"]["transcriber_first_result_latency"] = elapsed
                     transcription["meta_info"]["transcriber_total_stream_duration"] = elapsed
                     transcription["meta_info"]["transcriber_latency"] = elapsed
@@ -671,6 +684,11 @@ class DeepgramTranscriber(BaseTranscriber):
                 if end_of_stream:
                     break
 
+                # A later turn starts at the first caller frame sent after the previous one closed. A pool
+                # keepalive is not caller audio, so it must not start a standby leg's next turn.
+                if not self.current_turn_start_time and not ws_data_packet.get("keepalive"):
+                    self.current_turn_start_time = timestamp_ms()
+
                 data = ws_data_packet.get("data")
                 if isinstance(data, (bytes, bytearray)):
                     frame_seconds = self._audio_frame_seconds(len(data), measured=bool(ws_data_packet.get("keepalive")))
@@ -695,7 +713,7 @@ class DeepgramTranscriber(BaseTranscriber):
                         "turn_id": self.current_turn_id,
                         "asr_start_epoch_ms": self.current_turn_start_time,
                         "asr_turn_start_epoch_ms": self._turn_first_speech_epoch_ms,
-                        "cancelled_at_ms": timestamp_ms(),
+                        "cancelled_at_epoch_ms": timestamp_ms(),
                     }
                 )
             raise
@@ -709,6 +727,7 @@ class DeepgramTranscriber(BaseTranscriber):
                 msg = json.loads(msg)
 
                 if msg["type"] == "SpeechStarted":
+                    self.speech_burst_started(TranscriberProvider.DEEPGRAM.value)
                     if not isinstance(self.current_turn_id, int):
                         self._turn_first_speech_epoch_ms = timestamp_ms()
                         self._turn_pending = True  # counter incremented on first real interim
@@ -744,6 +763,7 @@ class DeepgramTranscriber(BaseTranscriber):
                             self.latest_final_word_end = words[-1]["end"]
 
                     if transcript.strip():
+                        self.speech_burst_heard()
                         if self._turn_pending:
                             self.turn_counter += 1
                             self.current_turn_id = self.turn_counter
@@ -894,6 +914,7 @@ class DeepgramTranscriber(BaseTranscriber):
                     )
 
                 elif msg["type"] == "UtteranceEnd":
+                    self.end_unheard_speech_burst()
                     logger.info(
                         f"Value of is_transcript_sent_for_processing in utterance end - {self.is_transcript_sent_for_processing}"
                     )

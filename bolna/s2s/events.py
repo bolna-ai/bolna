@@ -107,6 +107,20 @@ class Interrupted:
 
 
 @dataclass
+class SpeechStarted:
+    """The caller started speaking: wall-clock seconds the provider placed it at, None if it gave no position."""
+
+    user_start_ts_wall: Optional[float] = None
+
+
+@dataclass
+class SpeechStopped:
+    """The caller stopped speaking: wall-clock seconds the provider placed it at, None if it gave no position."""
+
+    user_stop_ts_wall: Optional[float] = None
+
+
+@dataclass
 class SessionExpiring:
     """The provider will close this session soon and it must be resumed."""
 

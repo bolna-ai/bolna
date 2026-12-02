@@ -272,7 +272,9 @@ class StreamSynthesizer(BaseSynthesizer):
             # Pop meta_info from the text_queue when available
             if self.text_queue:
                 self.meta_info = self.text_queue.popleft()
-                self._compute_first_result_latency()
+                # The end-of-stream marker is not audio, so it never stands in for the turn's first audio.
+                if audio != b"\x00":
+                    self._compute_first_result_latency()
 
             if self.meta_info is None:
                 self.meta_info = {}
@@ -338,7 +340,9 @@ class StreamSynthesizer(BaseSynthesizer):
                         "turn_id": self.current_turn_id,
                         "sequence_id": self.current_sequence_id,
                         "tts_start_ms": self.current_tts_start_ms,
-                        "first_result_latency_ms": round((self.current_turn_ttfb or 0) * 1000),
+                        "first_result_latency_ms": (
+                            round(self.current_turn_ttfb * 1000) if self.current_turn_ttfb is not None else None
+                        ),
                         "total_stream_duration_ms": round(total_stream_duration * 1000),
                         "characters": self.current_sequence_chars,
                         "message_category": self.current_message_category,
