@@ -32,8 +32,8 @@ load_dotenv()
 class SonioxTranscriber(BaseTranscriber):
     """Soniox real-time STT over a single WebSocket (config-first-frame, binary audio, token stream)."""
 
-    # No voice activity event: speech starts with the first token, measured 0.85-1.1s after onset.
-    speech_onset_lag_s = 1.2
+    # No voice activity event: speech starts with the first token, measured 0.85-1.23s after onset.
+    speech_onset_lag_s = 1.5
 
     def __init__(
         self,
