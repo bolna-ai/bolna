@@ -128,6 +128,33 @@ async def test_an_event_triggered_static_clip_uses_the_voice_bound_key(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_an_event_triggered_static_node_is_keyed_to_the_language_its_text_was_picked_in(monkeypatch):
+    # Mid language switch the call speaks Hindi while the pool's active voice is still English.
+    pool = _pool(monkeypatch, active="en")
+    pool.language = "hi"
+    pool.repeat_after_silence_seconds = None
+    pool._apply_node_interruption_threshold = MagicMock()
+    pool.conversation_history = MagicMock()
+    pool.tools["llm_agent"] = MagicMock(render_static_text=lambda text: text)
+    pool.tools["output"] = MagicMock(get_provider=MagicMock(return_value="plivo"))
+    played = []
+
+    async def play(ws_packet, ends_call):
+        played.append(ws_packet["meta_info"])
+
+    pool._TaskManager__play_static_clip = play
+    node = {"node_type": "static", "static_message": {"en": "Hello", "hi": "Namaste"}}
+
+    await TaskManager._proactive_generate_for_event.__get__(pool, TaskManager)(
+        {}, {"node_type": "static", "target_node": node}
+    )
+
+    meta_info = {key: value for key, value in played[0].items() if key not in ("text", "message_category")}
+    key = await _looked_up_key(monkeypatch, pool, text="Namaste", message_category="event_proactive", **meta_info)
+    assert key == _key("Namaste", HI)
+
+
+@pytest.mark.asyncio
 async def test_a_stamped_audio_identity_wins_and_never_reaches_the_synthesizer(monkeypatch):
     constructed = []
     single = _task_manager(monkeypatch, {**EN, "audio_identity": "single-stamp"}, constructed)

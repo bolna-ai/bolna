@@ -233,7 +233,7 @@ def _inject_end_call_tool(api_tools, *, scope, nodes, description=None):
     return api_tools
 
 
-def _static_clip_identity(provider, provider_config, pronunciation_rules, on_platform_key, audio_identity=None):
+def static_clip_identity(provider, provider_config, pronunciation_rules, on_platform_key, audio_identity=None):
     """(audio identity, pronunciation key) a voice's static-node clips are cached under; a stamped identity wins."""
     return (
         audio_identity or tts_audio_identity(provider, provider_config),
@@ -2326,7 +2326,7 @@ class TaskManager(BaseManager):
         """What the call reads about the voice serving `label`: logs, health reports and its static clip cache key."""
         self.synthesizer_provider = provider
         self.synthesizer_voice = provider_config["voice"]
-        self.static_audio_identities[label] = _static_clip_identity(
+        self.static_audio_identities[label] = static_clip_identity(
             provider, provider_config, pronunciation_rules, on_platform_key, audio_identity
         )
 
@@ -2336,7 +2336,7 @@ class TaskManager(BaseManager):
         if self.__plays_at_web_rate():
             provider_config = {**provider_config, "sampling_rate": WEBCALL_TTS_SAMPLE_RATE}
         leg_kwargs = self.__pool_leg_kwargs(synthesizer_kwargs, "synthesizer_key", cfg["provider"], fallback=fallback)
-        return _static_clip_identity(
+        return static_clip_identity(
             cfg["provider"],
             provider_config,
             cfg.get("pronunciation_rules"),
@@ -3833,6 +3833,8 @@ class TaskManager(BaseManager):
                     "end_of_llm_stream": True,
                     "text": static_text,
                     "message_category": "event_proactive",
+                    # The language the text was picked in, so the clip is looked up under that language's voice.
+                    "detected_language": self.language,
                 }
                 ws_packet = create_ws_data_packet(get_md5_hash(static_text), meta_info=meta_info, is_md5_hash=True)
                 await self.__play_static_clip(ws_packet, ends_call=static_node_ends_call(target_node))
