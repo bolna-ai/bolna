@@ -688,12 +688,22 @@ async def test_a_reply_while_the_goodbye_waits_on_its_next_sentence_still_barges
     assert call.armed_s is None
 
 
-async def test_a_language_switch_decided_during_the_goodbye_does_not_cut_it(language_switch_tm):
-    # Decided for the caller's last turn, it lands on the goodbye that turn led to.
+@pytest.mark.parametrize("goodbye_began", ["before_the_decision", "during_the_decision"])
+async def test_no_language_switch_lands_on_the_goodbye(language_switch_tm, goodbye_began):
+    # Switching the voice drops the goodbye audio not yet rendered, so the switch is abandoned.
     tm = language_switch_tm()
-    tm._end_call_in_progress = True
+    decision = await tm.language_switcher.decide()
+
+    async def decide_while_the_goodbye_begins(*args, **kwargs):
+        tm._end_call_in_progress = True
+        return decision
+
+    if goodbye_began == "before_the_decision":
+        tm._end_call_in_progress = True
+    else:
+        tm.language_switcher.decide = AsyncMock(side_effect=decide_while_the_goodbye_begins)
 
     await TaskManager._TaskManager__run_language_switch(tm, "garbled hi", {"sequence_id": 1}, "hi")
 
+    tm.switch_language.assert_not_awaited()
     tm._TaskManager__cleanup_downstream_tasks.assert_not_awaited()
-    tm.switch_language.assert_awaited_once()
