@@ -12,6 +12,7 @@ import base64
 import aiohttp
 import websockets
 
+from .base_synthesizer import CloseRejections, handshake_rejection, raise_if_rejected
 from .stream_synthesizer import StreamSynthesizer
 from bolna.constants import ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES, ELEVENLABS_MAX_PRONUNCIATION_DICTIONARIES
 from bolna.helpers.logger_config import configure_logger
@@ -23,6 +24,9 @@ logger = configure_logger(__name__)
 
 # PCM rates ElevenLabs renders natively.
 NATIVE_PCM_RATES = (16000, 22050, 24000, 44100)
+
+# Socket errors that fail every turn for the rest of the call; they arrive on a socket that already served.
+REJECTED_SOCKET_ERRORS = ("quota_exceeded",)
 
 # Left to split a reply itself, ElevenLabs can cut mid-sentence and repeat or garble the word at the cut.
 SENTENCE_END = re.compile(r"""[।॥。！？؟۔]+["'”’)]*|[?!.]+["'”’)]*(?=\s|$)""")
@@ -249,7 +253,9 @@ class ElevenlabsBase(StreamSynthesizer):
                 if response.status == 200:
                     return await response.read()
                 else:
-                    logger.error(f"Error: {response.status} - {await response.text()}")
+                    detail = await response.text()
+                    logger.error(f"Error: {response.status} - {detail}")
+                    raise_if_rejected("ElevenLabs", response.status, detail)
                     return None
 
 
@@ -479,6 +485,10 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 # Before the ignore check: a rejection that lands on an interrupted context still has to drop them.
                 if data.get("error") and self._drop_rejected_dictionaries(data.get("error"), data.get("message")):
                     continue
+                if data.get("error") in REJECTED_SOCKET_ERRORS:
+                    logger.error(f"ElevenLabs rejected the stream: {data}")
+                    self.connection_error = f"ElevenLabs {data['error']}: {data.get('message')}"
+                    return
                 if ctx in self.context_ids_to_ignore:
                     continue
 
@@ -611,7 +621,7 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 logger.error(f"ElevenLabs authentication failed: Invalid or expired API key - {e}")
             else:
                 logger.error(f"ElevenLabs handshake failed: {e}")
-            self.connection_error = str(e)
+            self.connection_error = handshake_rejection("ElevenLabs", e) or self.connection_error
             return None
         except Exception as e:
             logger.error(f"Failed to connect to ElevenLabs: {e}")
@@ -754,7 +764,7 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                 logger.error(f"ElevenLabs v3 authentication failed: invalid or expired API key - {e}")
             else:
                 logger.error(f"ElevenLabs v3 handshake failed: {e}")
-            self.connection_error = str(e)
+            self.connection_error = handshake_rejection("ElevenLabs", e) or self.connection_error
             return None
         except Exception as e:
             logger.error(f"Failed to connect to ElevenLabs v3: {e}")
@@ -776,8 +786,13 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
 
     async def monitor_connection(self):
         consecutive_failures = 0
+        rejections = CloseRejections(self.provider_name, 3)
         while consecutive_failures < 3 and not self.conversation_ended:
             if not self._is_ws_connected():
+                rejection = rejections.closed(self.websocket)
+                if rejection:
+                    self.connection_error = self.connection_error or rejection
+                    break
                 logger.info("Re-establishing ElevenLabs v3 connection...")
                 if await self._ensure_connection():
                     consecutive_failures = 0
@@ -788,6 +803,8 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                         logger.error("Max connection failures reached for ElevenLabs v3")
                         self.connection_error = self.connection_error or "Max connection failures reached"
                         break
+            else:
+                rejections.seen_open()
             if self._keep_alive_task is None or self._keep_alive_task.done():
                 self._keep_alive_task = asyncio.create_task(self._keep_alive_loop())
             await asyncio.sleep(1)

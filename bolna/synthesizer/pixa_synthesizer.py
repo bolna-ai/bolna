@@ -13,7 +13,7 @@ import traceback
 from collections import deque
 
 from bolna.helpers.ssl_context import get_ssl_context
-from .base_synthesizer import BaseSynthesizer
+from .base_synthesizer import BaseSynthesizer, CloseRejections, handshake_rejection
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
@@ -369,7 +369,7 @@ class PixaSynthesizer(BaseSynthesizer):
                 logger.error(f"Pixa endpoint not found: {e}")
             else:
                 logger.error(f"Pixa handshake failed: {e}")
-            self.connection_error = str(e)
+            self.connection_error = handshake_rejection("Pixa", e) or self.connection_error
             return None
         except Exception as e:
             logger.error(f"Failed to connect to Pixa: {e}")
@@ -378,12 +378,15 @@ class PixaSynthesizer(BaseSynthesizer):
     async def monitor_connection(self):
         consecutive_failures = 0
         max_failures = 3
+        rejections = CloseRejections("Pixa", max_failures)
 
         while consecutive_failures < max_failures:
-            if (
-                self.websocket_holder["websocket"] is None
-                or self.websocket_holder["websocket"].state != websockets.protocol.State.OPEN
-            ):
+            websocket = self.websocket_holder["websocket"]
+            if websocket is None or websocket.state != websockets.protocol.State.OPEN:
+                rejection = rejections.closed(websocket)
+                if rejection:
+                    self.connection_error = self.connection_error or rejection
+                    break
                 logger.info("Re-establishing Pixa connection...")
                 result = await self.establish_connection()
                 if result is None:
@@ -396,6 +399,8 @@ class PixaSynthesizer(BaseSynthesizer):
                 else:
                     self.websocket_holder["websocket"] = result
                     consecutive_failures = 0
+            else:
+                rejections.seen_open()
             await asyncio.sleep(1)
 
     def update_context(self, meta_info):

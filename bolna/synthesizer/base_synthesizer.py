@@ -4,10 +4,74 @@ import asyncio
 import re
 
 from pydub import AudioSegment
+from bolna.exceptions import SynthesizerError
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
 logger = configure_logger(__name__)
+
+# Statuses that fail every request for the rest of the call: key, credits, access or voice.
+REJECTED_STATUSES = (401, 402, 403, 404)
+
+
+def rejection(provider, status, detail):
+    """The provider's reason when it rejects a request for good, or None when a retry may pass."""
+    if status in REJECTED_STATUSES:
+        return f"{provider} rejected the request ({status}): {detail}"
+    return None
+
+
+def raise_if_rejected(provider, status, detail):
+    """End the call with the provider's reason when it rejects a request for good."""
+    reason = rejection(provider, status, detail)
+    if reason:
+        raise SynthesizerError(reason, provider=provider)
+
+
+def handshake_rejection(provider, error):
+    """The provider's reason when it refused the socket handshake for good, or None when a redial may pass."""
+    response = getattr(error, "response", None)
+    body = (getattr(response, "body", None) or b"").decode(errors="replace").strip()
+    return rejection(provider, getattr(response, "status_code", None), body[:300] or error)
+
+
+# Close codes that refuse the call: unsupported data, policy (key, quota) and the application range.
+# Every other code, such as a server error, restart or try again later, is redialled.
+REJECTED_CLOSE_CODES = frozenset((1003, 1008, *range(4000, 5000)))
+
+
+def server_rejection(provider, ws):
+    """The reason the provider gave for closing `ws` with a rejection code, or None."""
+    protocol = getattr(ws, "protocol", None)
+    frame = getattr(protocol, "close_rcvd", None)
+    if frame is None or frame.code not in REJECTED_CLOSE_CODES or protocol.close_rcvd_then_sent is False:
+        return None
+    return f"{provider} closed the connection ({frame.code}): {frame.reason}"
+
+
+class CloseRejections:
+    """Counts the fresh sockets in a row that a provider closed with a rejection code."""
+
+    def __init__(self, provider, limit):
+        self.provider = provider
+        self.limit = limit
+        self.count = 0
+        self.last_rejected = None
+
+    def seen_open(self):
+        self.count = 0
+
+    def closed(self, ws):
+        """The provider's reason once `limit` sockets in a row were rejected, else None."""
+        reason = server_rejection(self.provider, ws)
+        if reason is None:
+            self.count = 0
+            return None
+        if ws is not self.last_rejected:
+            self.last_rejected = ws
+            self.count += 1
+            logger.warning(reason)
+        return reason if self.count >= self.limit else None
 
 
 class BaseSynthesizer:

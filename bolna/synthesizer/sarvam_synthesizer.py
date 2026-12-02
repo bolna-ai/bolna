@@ -11,6 +11,7 @@ import aiohttp
 import websockets
 from websockets.exceptions import InvalidHandshake
 
+from .base_synthesizer import handshake_rejection, raise_if_rejected
 from .stream_synthesizer import StreamSynthesizer
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
@@ -342,7 +343,7 @@ class SarvamSynthesizer(StreamSynthesizer):
                 logger.error(f"Sarvam TTS endpoint not found: {e}")
             else:
                 logger.error(f"Sarvam TTS handshake failed: {e}")
-            self.connection_error = str(e)
+            self.connection_error = handshake_rejection("Sarvam", e) or self.connection_error
             return None
         except Exception as e:
             logger.error(f"Failed to connect to Sarvam TTS: {e}")
@@ -361,7 +362,9 @@ class SarvamSynthesizer(StreamSynthesizer):
                     if data and isinstance(data.get("audios", []), list) and data["audios"]:
                         return data["audios"][0]
                 else:
-                    logger.error(f"Error: {response.status} - {await response.text()}")
+                    detail = await response.text()
+                    logger.error(f"Error: {response.status} - {detail}")
+                    raise_if_rejected("Sarvam", response.status, detail)
 
     async def synthesize(self, text):
         return await self._generate_http(text)

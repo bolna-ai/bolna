@@ -23,7 +23,7 @@ from collections import deque
 
 import websockets
 
-from .base_synthesizer import BaseSynthesizer
+from .base_synthesizer import BaseSynthesizer, CloseRejections
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
@@ -400,9 +400,15 @@ class StreamSynthesizer(BaseSynthesizer):
 
     async def monitor_connection(self):
         consecutive_failures = 0
+        # A provider that keeps closing fresh sockets with a rejection code is rejecting the call.
+        rejections = CloseRejections(self.provider_name, MAX_CONNECTION_FAILURES)
 
         while consecutive_failures < MAX_CONNECTION_FAILURES:
             if not self._is_ws_connected():
+                rejection = rejections.closed(self.websocket)
+                if rejection:
+                    self.connection_error = self.connection_error or rejection
+                    break
                 logger.info(f"Re-establishing {self.provider_name} connection...")
                 result = await self.establish_connection()
                 if result is None:
@@ -419,6 +425,8 @@ class StreamSynthesizer(BaseSynthesizer):
                     self.websocket = result
                     self.websocket_ready.set()
                     consecutive_failures = 0
+            else:
+                rejections.seen_open()
             await asyncio.sleep(1)
 
     async def close_connection(self):
