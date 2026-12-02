@@ -24,6 +24,7 @@ PLAYOUT_S = CHUNKS * CHUNK_S
 STALE_S = 0.5
 GRACE_S = 2.0
 WORDLESS_S = 1.2
+LAG_S = 0.4
 # Scheduling slack for asserting "at once".
 PROMPT_S = 0.12
 
@@ -259,6 +260,8 @@ async def _goodbye_call(
     reports_speech_end=False,
     finalizes_at_pauses=True,
     speaking_before_goodbye=False,
+    onset_lag_s=0.0,
+    interruptible=True,
 ):
     """Play a goodbye while the caller follows script, a list of (seconds from goodbye start, event).
 
@@ -268,6 +271,8 @@ async def _goodbye_call(
     # Sarvam and OpenAI close every speech start with an end, and can deliver the words after it.
     tm.tools["transcriber"].reports_speech_end = reports_speech_end
     tm.tools["transcriber"].finalizes_at_pauses = finalizes_at_pauses
+    tm.tools["transcriber"].speech_onset_lag_s = onset_lag_s
+    tm.interruptible_hangup_message = interruptible
     if synthesizing:
         # The goodbye's next sentence is still being synthesized after the queued audio has played.
         tm._turn_audio_flushed.clear()
@@ -565,6 +570,69 @@ async def test_speech_while_the_goodbye_is_generated_still_holds_it():
 
     assert call.resumed
     assert call.armed_s is None
+
+
+# ------------------------------------------------------------------ the onset grace after playout
+
+
+async def test_a_silent_caller_is_hung_up_once_the_onset_grace_has_passed():
+    call = await _goodbye_call("end_call", onset_lag_s=LAG_S)
+
+    assert not call.resumed
+    assert call.played_s + LAG_S <= call.armed_s < call.played_s + LAG_S + PROMPT_S
+
+
+async def test_a_caller_first_heard_inside_the_onset_grace_can_still_barge_in():
+    # Soniox's first token for speech begun in the goodbye's last moments arrives after playout.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S + 0.3, SPEECH_STARTED),
+            (PLAYOUT_S + 0.3, _interim("I")),
+            (PLAYOUT_S + 0.6, _interim("I have one more question")),
+        ],
+        onset_lag_s=LAG_S,
+        finalizes_at_pauses=False,
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
+
+
+async def test_a_sign_off_first_heard_inside_the_onset_grace_lets_the_hangup_proceed():
+    call = await _goodbye_call(
+        "end_call",
+        [(PLAYOUT_S + 0.3, SPEECH_STARTED), (PLAYOUT_S + 0.3, _interim("Bye.")), (PLAYOUT_S + 0.5, _final("Bye."))],
+        onset_lag_s=LAG_S,
+        finalizes_at_pauses=False,
+    )
+
+    assert not call.resumed
+    assert call.tm.turns == []
+    assert PLAYOUT_S + 0.5 <= call.armed_s < PLAYOUT_S + 0.5 + PROMPT_S
+
+
+async def test_a_goodbye_the_caller_cannot_barge_into_has_no_onset_grace():
+    call = await _goodbye_call("end_call", onset_lag_s=LAG_S, interruptible=False)
+
+    assert call.played_s <= call.armed_s < call.played_s + PROMPT_S
+
+
+async def test_a_call_that_ends_during_the_onset_grace_is_not_torn_down():
+    call = await _goodbye_call("end_call", [(PLAYOUT_S + 0.2, "transcriber_failed")], onset_lag_s=LAG_S)
+
+    assert call.armed_s is None
+    assert call.tm.hangup_detail == HangupReason.TRANSCRIBER_CONNECTION_ERROR
+
+
+async def test_speech_first_heard_after_the_onset_grace_does_not_hold_the_hangup():
+    call = await _goodbye_call(
+        "end_call", [(PLAYOUT_S + LAG_S + 0.15, _interim("wait I have a question"))], onset_lag_s=LAG_S
+    )
+
+    assert not call.resumed
+    assert call.armed_s < call.played_s + LAG_S + PROMPT_S
+    assert call.tm.turns == []
 
 
 # ------------------------------------------------------------------ speech whose words trail its end

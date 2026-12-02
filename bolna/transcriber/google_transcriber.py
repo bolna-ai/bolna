@@ -25,6 +25,8 @@ class GoogleTranscriber(BaseTranscriber):
 
     # toggle_connection joins the gRPC thread on the event loop, which stalls it for up to 2 s.
     reopens_mid_call = False
+    # No voice activity event: onset shows up as the first interim result.
+    speech_onset_lag_s = 1.0
 
     def __init__(
         self,
