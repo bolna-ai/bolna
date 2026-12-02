@@ -199,7 +199,9 @@ class TestSourceGuards:
 
     def test_end_call_branch_bails_out_when_cancelled(self):
         src = inspect.getsource(TaskManager._TaskManager__execute_function_call)
-        assert "__hang_up_after_goodbye(" in src, "end_call branch must commit through the shared goodbye step"
+        assert "__detach_goodbye_hangup(" in src, "end_call branch must commit through the shared goodbye step"
+        detach = inspect.getsource(TaskManager._TaskManager__detach_goodbye_hangup)
+        assert "__hang_up_after_goodbye(" in detach, "the detached goodbye must run the shared goodbye step"
         step = inspect.getsource(TaskManager._TaskManager__hang_up_after_goodbye)
         assert "_hangup_cancelled" in step, (
             "the goodbye step must re-check _hangup_cancelled after its playout wait, or a barge-in "
