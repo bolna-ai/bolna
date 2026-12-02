@@ -35,6 +35,45 @@ def handshake_rejection(provider, error):
     return rejection(provider, getattr(response, "status_code", None), body[:300] or error)
 
 
+# Close codes that refuse the call: unsupported data, policy (key, quota) and the application range.
+# Every other code, such as a server error, restart or try again later, is redialled.
+REJECTED_CLOSE_CODES = frozenset((1003, 1008, *range(4000, 5000)))
+
+
+def server_rejection(provider, ws):
+    """The reason the provider gave for closing `ws` with a rejection code, or None."""
+    protocol = getattr(ws, "protocol", None)
+    frame = getattr(protocol, "close_rcvd", None)
+    if frame is None or frame.code not in REJECTED_CLOSE_CODES or protocol.close_rcvd_then_sent is False:
+        return None
+    return f"{provider} closed the connection ({frame.code}): {frame.reason}"
+
+
+class CloseRejections:
+    """Counts the fresh sockets in a row that a provider closed with a rejection code."""
+
+    def __init__(self, provider, limit):
+        self.provider = provider
+        self.limit = limit
+        self.count = 0
+        self.last_rejected = None
+
+    def seen_open(self):
+        self.count = 0
+
+    def closed(self, ws):
+        """The provider's reason once `limit` sockets in a row were rejected, else None."""
+        reason = server_rejection(self.provider, ws)
+        if reason is None:
+            self.count = 0
+            return None
+        if ws is not self.last_rejected:
+            self.last_rejected = ws
+            self.count += 1
+            logger.warning(reason)
+        return reason if self.count >= self.limit else None
+
+
 class BaseSynthesizer:
     # Set where a one-shot render is verified to match the stream's voice and loudness, so a stored clip can replace it.
     one_shot_matches_stream = False
