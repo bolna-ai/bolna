@@ -35,6 +35,9 @@ class AzureTranscriber(BaseTranscriber):
         self.service_region = os.getenv("AZURE_SPEECH_REGION")
         self.push_stream = None
         self.recognizer = None
+        # Kept so the SDK's connected event stays subscribed; connection_time is measured from connect_started_at.
+        self.service_connection = None
+        self.connect_started_at = None
         # Liveness for is_connected(), driven by the SDK session events.
         self.connection_live = False
         self.transcriber_output_queue = output_queue
@@ -251,17 +254,23 @@ class AzureTranscriber(BaseTranscriber):
             self.recognizer.canceled.connect(self._sync_canceled_handler)
             self.recognizer.session_started.connect(self._sync_session_started_handler)
             self.recognizer.session_stopped.connect(self._sync_session_stopped_handler)
+            # start_continuous_recognition returns before the service socket opens; its connected event is the real one.
+            self.service_connection = speechsdk.Connection.from_recognizer(self.recognizer)
+            self.service_connection.connected.connect(self.record_connection_time)
 
             # Start continuous recognition (blocking call until started)
-            start_time = time.perf_counter()
+            self.connect_started_at = time.perf_counter()
             self.recognizer.start_continuous_recognition_async().get()
             logger.info("Azure speech recognition started successfully")
-            if not self.connection_time:
-                self.connection_time = round((time.perf_counter() - start_time) * 1000)
 
         except Exception as e:
             self.connection_error = str(e)
             logger.error(f"Error in initialize_connection - {e}")
+
+    def record_connection_time(self, evt):
+        """The SDK's connected event, on its own thread: the first connection's open time is the call's."""
+        if not self.connection_time and self.connect_started_at is not None:
+            self.connection_time = round((time.perf_counter() - self.connect_started_at) * 1000)
 
     # Synchronous wrapper functions that schedule the async handlers
     def _sync_recognizing_handler(self, evt):

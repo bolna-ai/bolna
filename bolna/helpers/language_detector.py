@@ -47,7 +47,8 @@ class LanguageDetector:
                 "latency_ms": self._latency_ms,
                 "detected_at_epoch_ms": self.detected_at_epoch_ms,
                 "model": self._llm.model if self._llm else None,
-                "provider": "openai",
+                "provider": self._llm.provider if self._llm else None,
+                "llm_host": self._llm.llm_host if self._llm else None,
             }
         return None
 

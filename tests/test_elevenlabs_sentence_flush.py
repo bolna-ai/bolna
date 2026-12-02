@@ -1,6 +1,8 @@
 """ElevenLabs gets each reply one sentence at a time, so every generation boundary is a sentence boundary."""
 
+import asyncio
 import json
+import time
 
 import pytest
 import websockets
@@ -171,12 +173,34 @@ async def test_a_live_turns_unsent_text_is_spoken_before_the_follow_up():
     assert _spoken(synth) == ["Sure, let me check the order status for you", "Your refund was processed yesterday."]
 
 
-async def test_first_audio_latency_is_measured_from_the_first_push_even_when_it_is_held():
+@pytest.mark.asyncio
+async def test_first_audio_clock_starts_when_the_first_sentence_is_sent_not_while_it_is_held():
     synth = _synth()
     await synth.sender("Sure, let me check the order status for", 1)
 
     assert synth.websocket.sent == []
+    assert synth.ws_send_time is None
+
+    await synth.sender("you.", 1)
+
+    assert _spoken(synth) == ["Sure, let me check the order status for you."]
     assert synth.ws_send_time is not None
+
+
+@pytest.mark.asyncio
+async def test_first_audio_clock_starts_only_once_the_socket_is_ready():
+    synth = _synth()
+    synth.websocket = None
+    sending = asyncio.create_task(synth.sender("Your order has shipped.", 1, end_of_llm_stream=True))
+    await asyncio.sleep(0.05)
+
+    connected_at = time.perf_counter()
+    synth.websocket = FakeSocket()
+    synth.websocket_ready.set()
+    await sending
+
+    assert _spoken(synth) == ["Your order has shipped."]
+    assert synth.ws_send_time >= connected_at
 
 
 async def test_interruption_drops_the_unsent_text():

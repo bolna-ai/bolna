@@ -2,6 +2,7 @@ import os
 
 from bolna.constants import LLM_FIRST_CHUNK_TIMEOUT_S
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.utils import now_ms
 from .first_chunk_deadline import FirstChunkTimeout, read_first_chunk
 
 logger = configure_logger(__name__)
@@ -44,15 +45,27 @@ class BaseLLM:
             self._first_chunk_timeout_s = timeout_s
 
     async def _open_stream_with_deadline(self, open_stream, reissue, meta_info, has_output, has_spare=None):
-        """open_stream(), or reissue() once when it sends no model output within the first-chunk deadline.
+        """(stream, opened_at): open_stream(), or reissue() once when it sends no model output within the
+        first-chunk deadline. opened_at is now_ms() when the served stream's open call returned.
 
         In a fallback chain the FirstChunkTimeout is raised instead, so the chain moves the turn to its next model,
         unless has_spare() says reissue() still has another deployment of this model to send it to.
         """
+        opened_at = None
+
+        async def stamped(open_fn):
+            nonlocal opened_at
+            stream = await open_fn()
+            opened_at = now_ms()
+            return stream
+
         if not self._first_chunk_timeout_s:
-            return await open_stream()
+            stream = await stamped(open_stream)
+            return stream, opened_at
         try:
-            return await read_first_chunk(open_stream, self._first_chunk_timeout_s, has_output)
+            # Stamped inside the read-ahead, which otherwise runs on to the first output chunk.
+            stream = await read_first_chunk(lambda: stamped(open_stream), self._first_chunk_timeout_s, has_output)
+            return stream, opened_at
         except FirstChunkTimeout as e:
             if not (self._reissues_silent_turn or (has_spare is not None and has_spare())):
                 raise
@@ -69,7 +82,8 @@ class BaseLLM:
                         "reissued": True,
                     }
                 )
-        return await reissue()
+        stream = await stamped(reissue)
+        return stream, opened_at
 
     def invalidate_response_chain(self):
         """Reset stateful response chaining (e.g., previous_response_id).

@@ -9,7 +9,7 @@ import time
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
-from bolna.enums import TelephonyProvider
+from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
@@ -179,6 +179,15 @@ class RealtimeTranscriber(BaseTranscriber):
         if item["eager"] is not None and transcript != item["eager"]:
             packets.append(create_ws_data_packet({"type": "turn_resumed"}, self.meta_info))
         if not transcript:
+            if not item["text"]:
+                stopped_at = item["stopped_at"]
+                self.speech_without_transcript_events.append(
+                    {
+                        "start_epoch_ms": item["start_ms"],
+                        "end_epoch_ms": stopped_at * 1000 if stopped_at is not None else timestamp_ms(),
+                        "provider": TranscriberProvider.BOLNA.value,
+                    }
+                )
             packets.append(create_ws_data_packet({"type": "speech_ended"}, self.meta_info))
             return packets
         self._mark_last_interim_final(item)

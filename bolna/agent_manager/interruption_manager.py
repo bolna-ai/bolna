@@ -57,7 +57,8 @@ class InterruptionManager:
         self._total_user_speaking_ms: float = 0.0
         self._total_agent_speaking_ms: float = 0.0
         self._agent_speaking_start_time: float = -1  # -1 when agent not speaking
-        self._last_sent_sequence_id: Optional[int] = None  # dedup guard for on_agent_speech_started
+        self.agent_speaking_end_ts: float = -1  # estimated playback end of the open window; -1 when unknown
+        self._last_sent_sequence_id: Optional[int] = None  # one user_bot_latencies row per reply
         self.longest_agent_monologue_ms: float = 0.0
 
         self._adjusted_user_stop_ts: Optional[float] = None
@@ -155,10 +156,18 @@ class InterruptionManager:
         if not self.callee_speaking:
             self.callee_speaking = True
             self.callee_speaking_start_time = time.time()
-            # Providers replace the onset at each turn start, so a repeat is a later segment of the same turn.
-            onset_is_current = user_start_ts_wall is not None and user_start_ts_wall <= self.callee_speaking_start_time
-            self._last_user_start_ts = user_start_ts_wall if onset_is_current else self.callee_speaking_start_time
+            self.stamp_user_start(user_start_ts_wall, self.callee_speaking_start_time)
             logger.info("User started speaking")
+
+    def stamp_user_start(self, user_start_ts_wall: Optional[float], fallback_ts: float) -> None:
+        """Record the start of the caller's current utterance: the provider's onset, else fallback_ts
+        (when its first interim arrived) unless this utterance already has a start."""
+        # Providers replace the onset at each turn start, so a repeat is a later segment of the same turn.
+        if user_start_ts_wall is not None and user_start_ts_wall <= time.time():
+            self._last_user_start_ts = user_start_ts_wall
+        # A start stamped since the caller last stopped is kept: it came from this utterance's ignored interim.
+        elif self._last_user_start_ts <= self.last_speech_ended_ts:
+            self._last_user_start_ts = fallback_ts
 
     def on_interim_transcript_received(self) -> None:
         """Called on each interim transcript to update timing state."""
@@ -196,7 +205,9 @@ class InterruptionManager:
                 self._adjusted_user_stop_ts = user_stop_ts_wall
             else:
                 self._adjusted_user_stop_ts = now_s - (stop_offset_ms / 1000.0)
-            self._pending_user_start_ts = self._last_user_start_ts
+            # A start after this utterance's end is not its start (speech begun since, or stamped on arrival).
+            start_is_own = self._last_user_start_ts <= self._adjusted_user_stop_ts
+            self._pending_user_start_ts = self._last_user_start_ts if start_is_own else -1
 
         if self.callee_speaking_start_time > 0:
             self._total_user_speaking_ms += (now_s - self.callee_speaking_start_time) * 1000
@@ -263,32 +274,41 @@ class InterruptionManager:
 
     # ── Agent speaking lifecycle ──────────────────────────────────────────────
 
-    def on_agent_speech_started(self, sequence_id: int) -> None:
-        """First audio chunk entering SEND path. Deduplicated by sequence_id."""
-        if sequence_id == self._last_sent_sequence_id:
+    def on_agent_speech_started(self, sequence_id: int, playing_until: Optional[float] = None) -> None:
+        """Agent audio entering the SEND path. playing_until is the estimated playback end of the audio
+        queued so far, which ends the speaking window; without it the window runs to on_agent_speech_ended.
+        Replies (sequence_id != -1) get one user_bot_latencies row each, on their first audio."""
+        now_s = time.time()
+        if 0 < self.agent_speaking_end_ts < now_s:
+            # The previous stretch had finished playing before this audio went out.
+            self._finalize_agent_speaking_session()
+        if self._agent_speaking_start_time <= 0:
+            self._agent_speaking_start_time = now_s
+        if playing_until is not None:
+            self.agent_speaking_end_ts = max(playing_until, self._agent_speaking_start_time)
+
+        # Fixed lines (welcome, idle prompt, hangup, handoff) answer no caller utterance.
+        if sequence_id == -1 or sequence_id == self._last_sent_sequence_id:
             return
         self._last_sent_sequence_id = sequence_id
-        now_s = time.time()
-        self._agent_speaking_start_time = now_s
 
         if self._adjusted_user_stop_ts is not None:
             latency_ms = (now_s - self._adjusted_user_stop_ts) * 1000
-            # A start after the end belongs to speech begun since this utterance ended; keep the utterance's own.
-            user_start_ts = (
-                self._last_user_start_ts
-                if self._last_user_start_ts <= self._adjusted_user_stop_ts
-                else self._pending_user_start_ts
-            )
+            # Start and end both come from the snapshot taken when the utterance ended.
+            user_start_ts = self._pending_user_start_ts
             self.user_bot_latencies.append(
                 {
                     "sequence_id": sequence_id,
                     "user_start_s": user_start_ts if user_start_ts > 0 else None,
-                    "user_first_start_s": self._pending_user_start_ts if self._pending_user_start_ts > 0 else None,
+                    "user_first_start_s": user_start_ts if user_start_ts > 0 else None,
                     "user_end_s": self._adjusted_user_stop_ts,
                     "agent_start_s": now_s,
                     "latency_ms": round(latency_ms, 2),
                 }
             )
+            # Answered: a later utterance whose start goes unstamped must not reuse this one.
+            if self._last_user_start_ts == user_start_ts and not self.callee_speaking:
+                self._last_user_start_ts = -1
             self._adjusted_user_stop_ts = None
             self._pending_user_start_ts = -1
         else:
@@ -309,7 +329,7 @@ class InterruptionManager:
         logger.info(f"Agent speech started (sequence_id={sequence_id})")
 
     def on_agent_speech_ended(self) -> None:
-        """Clean end of agent audio (end_of_synthesizer_stream in SEND path)."""
+        """Agent audio stopped by now: an S2S response finished, or queued audio was cleared."""
         self._finalize_agent_speaking_session()
 
     def on_agent_audio_fully_played(self, sequence_id: int, ts: float) -> None:
@@ -317,8 +337,7 @@ class InterruptionManager:
 
         Called from final_chunk_played_observer via task_manager when is_final_chunk
         mark is received back. This is the actual end of audio playback at the caller's
-        phone — more accurate than on_agent_speech_ended which fires at ElevenLabs
-        stream-end (much earlier than real playback end).
+        phone — more accurate than the TTS stream end (much earlier than real playback end).
         """
         for entry in reversed(self.user_bot_latencies):
             if entry.get("sequence_id") == sequence_id:
@@ -327,15 +346,23 @@ class InterruptionManager:
                 return
 
     def _finalize_agent_speaking_session(self) -> None:
-        """Close current agent speaking window; called on clean end or barge-in."""
+        """Close the agent speaking window at its playback end, or now if the audio was cut before that."""
         if self._agent_speaking_start_time <= 0:
             return
-        duration_ms = (time.time() - self._agent_speaking_start_time) * 1000
+        duration_ms = self.agent_window_ms(time.time())
         self._total_agent_speaking_ms += duration_ms
         if duration_ms > self.longest_agent_monologue_ms:
             self.longest_agent_monologue_ms = duration_ms
         self._agent_speaking_start_time = -1
+        self.agent_speaking_end_ts = -1
         logger.info(f"Agent speaking session closed: {duration_ms:.0f}ms")
+
+    def agent_window_ms(self, now_s: float) -> float:
+        """Played length of the open agent speaking window: up to its playback end, never past now_s."""
+        if self._agent_speaking_start_time <= 0:
+            return 0.0
+        end_s = min(self.agent_speaking_end_ts, now_s) if self.agent_speaking_end_ts > 0 else now_s
+        return max(0.0, end_s - self._agent_speaking_start_time) * 1000
 
     def on_successful_response_delivered(self, sequence_id: Optional[int] = None) -> None:
         """Agent delivered a full response after an interruption — counts as recovery."""
@@ -382,10 +409,9 @@ class InterruptionManager:
                 entry["user_duration_ms"] = round(entry["user_end_ms"] - entry["user_start_ms"], 2)
             events.append(entry)
 
-        # Snapshot agent_ms including any still-open session
-        agent_ms = self._total_agent_speaking_ms
-        if self._agent_speaking_start_time > 0:
-            agent_ms += (time.time() - self._agent_speaking_start_time) * 1000
+        # Snapshot agent_ms including any still-open session, cut at now (the call may end mid-playback)
+        open_window_ms = self.agent_window_ms(time.time())
+        agent_ms = self._total_agent_speaking_ms + open_window_ms
 
         # Snapshot user_ms including any still-open session (mid-speech hangup)
         user_ms = self._total_user_speaking_ms
@@ -408,7 +434,7 @@ class InterruptionManager:
             "agent_speaking_ms": round(agent_ms),
             "user_speaking_ms": round(user_ms),
             "talk_to_listen_ratio": talk_to_listen_ratio,
-            "longest_agent_monologue_ms": round(self.longest_agent_monologue_ms),
+            "longest_agent_monologue_ms": round(max(self.longest_agent_monologue_ms, open_window_ms)),
         }
 
     # ── Sequence management ───────────────────────────────────────────────────
@@ -478,10 +504,12 @@ class InterruptionManager:
         """Returns True if user is currently speaking."""
         return self.callee_speaking
 
-    def note_ignored_interim(self) -> None:
-        """An interim too short to barge in arrived over agent audio: the earliest sign the caller started."""
+    def note_ignored_interim(self, user_start_ts_wall: Optional[float] = None) -> None:
+        """An interim too short to barge in arrived over agent audio: the earliest sign the caller started.
+        Stamps the utterance's start without marking the caller as speaking, so the barge-in gate is unchanged."""
         if self.first_ignored_interim_ts <= self.last_speech_ended_ts:
             self.first_ignored_interim_ts = time.time()
+        self.stamp_user_start(user_start_ts_wall, self.first_ignored_interim_ts)
 
     def get_barge_in_onset(self, user_start_ts_wall: Optional[float] = None) -> Optional[float]:
         """When the caller began talking over the agent in the current utterance, None if unknown.

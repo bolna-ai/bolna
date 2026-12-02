@@ -13,7 +13,7 @@ from websockets.exceptions import ConnectionClosedError, InvalidHandshake, Conne
 from dotenv import load_dotenv
 
 from .base_transcriber import BaseTranscriber
-from bolna.enums import TelephonyProvider
+from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.helpers.asr_keywords import keyword_terms
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
@@ -571,6 +571,7 @@ class GladiaTranscriber(BaseTranscriber):
                     detected_language = utterance.get("language")
 
                     if text:
+                        self.speech_burst_heard()
                         now_timestamp = time.time()
 
                         # Calculate latency using end position
@@ -648,6 +649,7 @@ class GladiaTranscriber(BaseTranscriber):
                 ):
                     # Speech started event (VAD detected voice)
                     logger.info("Received speech_begin event from Gladia")
+                    self.speech_burst_started(TranscriberProvider.GLADIA.value)
                     self.turn_counter += 1
                     self.current_turn_id = self.turn_counter
                     self.speech_start_time = timestamp_ms()
@@ -663,6 +665,8 @@ class GladiaTranscriber(BaseTranscriber):
                     # Speech ended event
                     logger.info("Received speech_end event from Gladia")
                     self.speech_end_time = timestamp_ms()
+                    # The final transcript can arrive after speech_end, so the burst stays open for it.
+                    self.speech_burst_ended()
 
                 elif msg_type == "error":
                     error_data = data.get("data", {})

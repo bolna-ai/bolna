@@ -393,6 +393,8 @@ AUDIO_STREAM_END_SENTINELS = (b"\x00", b"\x00\x00")
 END_CALL_FUNCTION_PREFIX = "end_call"
 # meta_info flag a graph end node sets so the task manager hangs up once its reply has played.
 HANGUP_AFTER_REPLY = "hangup_after_reply"
+# meta_info key: the model a graph node's own LLM served the turn on; None when the agent's LLM did.
+NODE_LLM_MODEL = "node_llm_model"
 WEB_SEARCH_FUNCTION_NAME = "web_search"
 
 END_CALL_TOOL_DEFINITION = {

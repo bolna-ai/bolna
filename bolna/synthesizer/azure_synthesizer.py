@@ -206,6 +206,7 @@ class AzureSynthesizer(BaseSynthesizer):
 
                 ssml = self._build_ssml(text)
                 start_time = time.perf_counter()
+                self._begin_turn_timing(meta_info, start_time)
                 try:
                     if ssml:
                         synthesizer.speak_ssml_async(ssml)
@@ -231,6 +232,9 @@ class AzureSynthesizer(BaseSynthesizer):
                             self.latency_stats["total_first_byte_latency"] += first_chunk_time
                             self.latency_stats["min_latency"] = min(self.latency_stats["min_latency"], first_chunk_time)
                             self.latency_stats["max_latency"] = max(self.latency_stats["max_latency"], first_chunk_time)
+                            if self._timed_turn.get("first_result_latency_ms") is None:
+                                self._timed_turn["first_result_latency_ms"] = first_chunk_time
+                                self._upsert_turn_latency(dict(self._timed_turn))
                             try:
                                 if "synthesizer_first_result_latency" not in meta_info:
                                     meta_info["synthesizer_first_result_latency"] = time.perf_counter() - meta_info.get(
@@ -261,6 +265,7 @@ class AzureSynthesizer(BaseSynthesizer):
                     logger.info(f"Caching audio for text: {text}")
                     self.cache.set(text, bytes(full_audio))
 
+                self._finish_chunk_timing(meta_info, len(text), start_time, time.perf_counter())
                 self.synthesized_characters += len(text)
                 try:
                     meta_info["synthesizer_total_stream_duration"] = time.perf_counter() - meta_info.get(

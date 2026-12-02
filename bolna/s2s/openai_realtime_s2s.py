@@ -18,6 +18,8 @@ from .events import (
     S2SUsage,
     SessionReady,
     SessionResumed,
+    SpeechStarted,
+    SpeechStopped,
     TranscriptDelta,
 )
 
@@ -102,6 +104,8 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
 
         started = time.time()
         self._ws = await websockets.connect(url, additional_headers=headers, max_size=None)
+        # audio_start_ms / audio_end_ms count from the start of this session's audio.
+        self.reset_audio_frame_state()
 
         event = json.loads(await self._ws.recv())
         if event.get("type") != "session.created":
@@ -210,7 +214,10 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
         return formatted
 
     async def send_audio(self, pcm_bytes: bytes) -> None:
+        if not self._ws:
+            return  # mid-reconnect: nothing is sent, so the session's audio positions do not move
         await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm_bytes).decode("ascii")})
+        self.record_audio_frame(pcm_bytes)
 
     async def receive_events(self) -> AsyncGenerator:
         yield SessionReady(connection_time_ms=self.connection_time or 0.0)
@@ -306,7 +313,11 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
                 # Keep the transcript accumulated so far: the caller already heard that much,
                 # and response.done still needs to report it before clearing.
                 self.cancel_turn()
+                yield SpeechStarted(user_start_ts_wall=self.audio_ms_wall_time(event.get("audio_start_ms")))
                 yield Interrupted()
+
+            elif event_type == "input_audio_buffer.speech_stopped":
+                yield SpeechStopped(user_stop_ts_wall=self.audio_ms_wall_time(event.get("audio_end_ms")))
 
             elif event_type == "error":
                 error = event.get("error", {})
