@@ -133,6 +133,9 @@ class DeepgramTranscriber(BaseTranscriber):
         # Flux model support
         self.is_flux_model = model.startswith("flux-")
         self.is_flux_multi = model == "flux-general-multi"
+        # Read by task_manager: a nova final can land at a pause inside the caller's sentence (endpointing), and
+        # UtteranceEnd reports the end of their speech after it. Flux finalizes whole turns.
+        self.finalizes_at_pauses = not self.is_flux_model
         _eot_threshold = kwargs.get("eot_threshold")
         self.eot_threshold = _eot_threshold if _eot_threshold is not None else DEEPGRAM_FLUX_EOT_THRESHOLD
         self.eager_eot_threshold = kwargs.get("eager_eot_threshold")

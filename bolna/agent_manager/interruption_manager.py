@@ -1,6 +1,7 @@
+import re
 import time
 from typing import Dict, List, Optional, Set, Tuple
-from bolna.constants import GOODBYE_SIGN_OFF_PHRASES
+from bolna.constants import GOODBYE_SIGN_OFF_WORDS
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -144,10 +145,15 @@ class InterruptionManager:
 
     def _is_stop_phrase(self, transcript: str, over_goodbye: bool) -> bool:
         """A phrase that cuts the agent off on its own; said over a goodbye, a sign-off answers it instead."""
-        phrase = transcript.strip()
-        if phrase not in self.accidental_interruption_phrases:
+        if transcript.strip() not in self.accidental_interruption_phrases:
             return False
-        return not (over_goodbye and phrase in GOODBYE_SIGN_OFF_PHRASES)
+        return not (over_goodbye and self.is_sign_off(transcript))
+
+    @staticmethod
+    def is_sign_off(transcript: str) -> bool:
+        """The reply ends with a sign-off word, whatever its casing and punctuation ("bye", " bye", "Okay, bye.")."""
+        words = re.findall(r"[a-z']+", transcript.lower())
+        return bool(words) and words[-1] in GOODBYE_SIGN_OFF_WORDS
 
     # ── Speech lifecycle callbacks ────────────────────────────────────────────
 

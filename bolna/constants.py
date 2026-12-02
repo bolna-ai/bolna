@@ -256,8 +256,9 @@ ACCIDENTAL_INTERRUPTION_PHRASES = [
     "stop there",
     "stop speaking",
 ]
-# Interruption phrases that answer a goodbye rather than stop it: over one, they need the word threshold to barge in.
-GOODBYE_SIGN_OFF_PHRASES = {"bye"}
+# Words that answer a goodbye rather than stop it. Said over one they need the word threshold to barge in, and a
+# short reply ending in one is the caller's whole reply.
+GOODBYE_SIGN_OFF_WORDS = {"bye", "goodbye"}
 
 PRE_FUNCTION_CALL_MESSAGE = {
     "en": "Just give me a moment, I'll be back with you.",

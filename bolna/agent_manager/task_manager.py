@@ -5474,17 +5474,24 @@ class TaskManager(BaseManager):
             self._goodbye_caller_input_at = None
 
     def _transcriber_reports_speech_end(self) -> bool:
-        return getattr(self._active_tool("transcriber"), "reports_speech_end", False) is True
+        return self._transcriber_declares("reports_speech_end")
 
-    def _note_goodbye_caller_short_reply(self):
-        """A final too short to barge in is the caller's whole reply once their speech has ended. Over speech still
-        open it may be one segment of a longer sentence: speech a transcriber reports the end of stays open until it
-        does, and otherwise the input stays pending until the speech ends or goes stale."""
-        if self._goodbye_caller_speech != "open":
-            self._goodbye_caller_speech = None
-            self._goodbye_caller_input_at = None
-        elif not self._transcriber_reports_speech_end():
-            self._goodbye_caller_speech = "finalized"
+    def _transcriber_declares(self, capability) -> bool:
+        return getattr(self._active_tool("transcriber"), capability, False) is True
+
+    def _note_goodbye_caller_short_reply(self, transcript):
+        """A final too short to barge in is the caller's whole reply when it signs off, when their speech has ended,
+        or when the transcriber's finals end the speech they transcribe. Otherwise it may be one segment of a longer
+        sentence: speech a transcriber reports the end of stays open until it does, and a final at a pause leaves the
+        input pending until the utterance ends or goes stale."""
+        if self._goodbye_caller_speech == "open" and not self.interruption_manager.is_sign_off(transcript):
+            if self._transcriber_reports_speech_end():
+                return
+            if self._transcriber_declares("finalizes_at_pauses"):
+                self._goodbye_caller_speech = "finalized"
+                return
+        self._goodbye_caller_speech = None
+        self._goodbye_caller_input_at = None
 
     def _goodbye_caller_input_pending(self) -> bool:
         """The caller spoke or keyed over the goodbye and that input still awaits its barge-in decision."""
@@ -6771,7 +6778,7 @@ class TaskManager(BaseManager):
                             )
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                             self._speech_started_before_welcome = False
-                            self._note_goodbye_caller_short_reply()
+                            self._note_goodbye_caller_short_reply(transcript_content)
                             continue
 
                         # Starting a new turn here cancels the in-flight tool call before its result is
