@@ -66,6 +66,7 @@ async def test_teardown_finishing_after_run_released_the_tools_does_not_raise():
     task_manager.hangup_message_queued = False
     task_manager.turn_based_conversation = False
     task_manager.llm_task = None
+    task_manager._end_call_hangup_task = None
     task_manager.tools = {}
     task_manager.voicemail_handler = SimpleNamespace(cancel_task=lambda: None)
 
@@ -248,6 +249,7 @@ def _task_manager_ending_the_call(reason, caller_on_line):
     task_manager.hangup_message_queued = False
     task_manager.turn_based_conversation = False
     task_manager.llm_task = None
+    task_manager._end_call_hangup_task = None
     task_manager.wait_for_current_message = AsyncMock()
     task_manager.voicemail_handler = SimpleNamespace(cancel_task=lambda: None)
     return task_manager

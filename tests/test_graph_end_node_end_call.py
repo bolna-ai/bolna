@@ -158,6 +158,7 @@ async def test_generate_on_an_end_node_speaks_with_tool_choice_none_and_flags_th
 def _hangup_tm(interruptible_flag):
     tm = TaskManager.__new__(TaskManager)
     tm.run_id = "run"
+    tm.conversation_ended = False
     tm.check_if_user_online = True
     tm.hangup_decision_at = None
     tm.interruption_manager = MagicMock()
