@@ -23,6 +23,7 @@ CHUNK_S = 0.1
 PLAYOUT_S = CHUNKS * CHUNK_S
 STALE_S = 0.5
 GRACE_S = 2.0
+WORDLESS_S = 1.2
 # Scheduling slack for asserting "at once".
 PROMPT_S = 0.12
 
@@ -43,6 +44,7 @@ def _final(text):
 @pytest.fixture(autouse=True)
 def _short_bounds(monkeypatch):
     monkeypatch.setattr("bolna.agent_manager.task_manager.STUCK_AUDIO_GATE_RELEASE_S", STALE_S)
+    monkeypatch.setattr("bolna.agent_manager.task_manager.GOODBYE_WORDLESS_HOLD_S", WORDLESS_S)
     monkeypatch.setattr("bolna.agent_manager.task_manager.convert_to_request_log", lambda *a, **k: None)
 
 
@@ -579,8 +581,18 @@ async def test_a_closing_reply_that_arrives_after_its_speech_ended_ends_the_hold
     assert PLAYOUT_S + 0.45 <= call.armed_s < PLAYOUT_S + 0.45 + PROMPT_S
 
 
-async def test_open_speech_never_outlasts_the_playout_deadline():
+async def test_open_speech_without_words_holds_only_until_the_wordless_cap():
+    # Voice activity on line noise that never ends, or never turns into words.
     call = await _goodbye_call("end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED)], reports_speech_end=True)
+
+    assert not call.resumed
+    assert PLAYOUT_S + WORDLESS_S - PROMPT_S <= call.armed_s < PLAYOUT_S + WORDLESS_S + PROMPT_S
+
+
+async def test_open_speech_that_produced_words_holds_until_the_playout_deadline():
+    call = await _goodbye_call(
+        "end_call", [(PLAYOUT_S - 0.3, SPEECH_STARTED), (PLAYOUT_S - 0.2, _interim("umm"))], reports_speech_end=True
+    )
 
     assert not call.resumed
     assert PLAYOUT_S + GRACE_S - PROMPT_S <= call.armed_s < PLAYOUT_S + GRACE_S + PROMPT_S
