@@ -3890,6 +3890,12 @@ class TaskManager(BaseManager):
                 logger.info("__process_end_of_conversation: Cancelling LLM task")
                 self.llm_task.cancel()
             self.llm_task = None
+        # A goodbye still playing out in its own task has nothing left to end. Once process_call_hangup
+        # runs, that task is the teardown, which this may be running inside.
+        goodbye = self._end_call_hangup_task
+        if goodbye is not None and goodbye is not asyncio.current_task() and not self._hangup_processing:
+            logger.info("__process_end_of_conversation: cancelling the goodbye still playing out")
+            goodbye.cancel()
 
         # Turn-based chat clears its spinner only on the <end_of_stream> marker. When the
         # conversation ends mid-turn, close() below would drop it, so flush it first.
@@ -5422,6 +5428,10 @@ class TaskManager(BaseManager):
         # playout wait above returns normally and we would disconnect a call just rescued.
         if self._hangup_cancelled:
             logger.info(f"{source}: hangup was cancelled by a barge-in, not arming the teardown")
+            return
+        # The call ended another way meanwhile, under its own hangup reason.
+        if self.conversation_ended:
+            logger.info(f"{source}: the call ended during the goodbye, not arming the teardown")
             return
         # The playout wait also returns when the caller hangs up mid-goodbye; that hangup is theirs, not ours.
         if self._caller_disconnected():

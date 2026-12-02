@@ -190,6 +190,7 @@ async def test_end_of_conversation_hands_the_chat_loop_its_sentinel():
     tm.conversation_history = MagicMock()
     tm.history = []
     tm.llm_task = None
+    tm._end_call_hangup_task = None
     tm.tools["input"] = MagicMock(stop_handler=AsyncMock())
     tm.voicemail_handler = MagicMock()
     await tm._TaskManager__process_end_of_conversation()

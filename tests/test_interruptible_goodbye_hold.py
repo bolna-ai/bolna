@@ -15,6 +15,7 @@ import pytest
 from bolna.agent_manager.interruption_manager import InterruptionManager
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.constants import ACCIDENTAL_INTERRUPTION_PHRASES, HANGUP_AFTER_REPLY
+from bolna.enums import HangupReason
 from bolna.helpers.mark_event_meta_data import MarkEventMetaData
 
 CHUNKS = 6
@@ -227,6 +228,10 @@ async def _caller(tm, t0, script):
         await _at(t0, offset)
         if data == "hang_up":
             tm.tools["input"].input_stream_ended = True
+        elif data == "transcriber_failed":
+            # Another path ends the call, as _end_call_on_component_error does.
+            tm.hangup_detail = HangupReason.TRANSCRIBER_CONNECTION_ERROR
+            tm.conversation_ended = True
         elif isinstance(data, str) and data.startswith("dtmf:"):
             await tm.queues["dtmf"].put(data.removeprefix("dtmf:"))
         else:
@@ -512,6 +517,15 @@ async def test_a_caller_who_hangs_up_during_the_hold_is_not_hung_up_on():
 
     assert not call.resumed
     assert call.armed_s is None
+
+
+async def test_a_call_that_ends_another_way_during_the_hold_keeps_its_hangup_reason():
+    call = await _goodbye_call(
+        "end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED), (PLAYOUT_S + 0.15, "transcriber_failed")]
+    )
+
+    assert call.armed_s is None
+    assert call.tm.hangup_detail == HangupReason.TRANSCRIBER_CONNECTION_ERROR
 
 
 async def test_speech_while_the_goodbye_is_generated_still_holds_it():
