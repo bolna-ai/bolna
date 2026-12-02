@@ -7,6 +7,7 @@ import time
 import aiohttp
 import websockets
 
+from .base_synthesizer import handshake_rejection, raise_if_rejected
 from .stream_synthesizer import StreamSynthesizer
 from bolna.constants import SMALLEST_TTS_SPEED_MAX, SMALLEST_TTS_SPEED_MIN
 from bolna.helpers.logger_config import configure_logger
@@ -164,6 +165,10 @@ class SmallestSynthesizer(StreamSynthesizer):
         except asyncio.TimeoutError:
             logger.error("Timeout while connecting to Smallest websocket")
             return None
+        except websockets.exceptions.InvalidStatus as e:
+            logger.error(f"Smallest WebSocket rejected with status {e.response.status_code}: {e}")
+            self.connection_error = handshake_rejection("Smallest", e) or self.connection_error
+            return None
         except Exception as e:
             logger.error(f"Failed to connect to Smallest: {e}")
             return None
@@ -200,7 +205,9 @@ class SmallestSynthesizer(StreamSynthesizer):
                 if response.status == 200:
                     return await response.read()
                 else:
-                    logger.error(f"Error: {response.status} - {await response.text()}")
+                    detail = await response.text()
+                    logger.error(f"Error: {response.status} - {detail}")
+                    raise_if_rejected("Smallest", response.status, detail)
                     return None
 
     async def synthesize(self, text):
