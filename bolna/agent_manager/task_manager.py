@@ -78,7 +78,7 @@ from bolna.helpers.prompt_transcript import with_prompt_transcript
 from bolna.helpers.conversation_history import ConversationHistory
 from .base_manager import BaseManager
 from .interruption_manager import InterruptionManager
-from .echo_guard import ECHO_TAIL_MIN_WORDS, ECHO_TAIL_S
+from .echo_guard import ECHO_SHORT_TAIL_S, ECHO_TAIL_MIN_WORDS, ECHO_TAIL_S
 from bolna.agent_types import *
 from bolna.providers import *
 from bolna.s2s import events as s2s_events
@@ -5330,7 +5330,7 @@ class TaskManager(BaseManager):
         # Hangup gates transcriber input, so release the audio gate now or the goodbye stalls on WAIT.
         self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
 
-    def _is_agent_echo(self, transcript) -> bool:
+    def _is_agent_echo(self, transcript, is_final: bool = False) -> bool:
         """True when a transcript is the agent's own audio leaking back through the caller's line.
         Speech heard while the agent is audible is checked against its reply; speech heard just
         after is checked only against the reply's last words, and only when it is long enough
@@ -5341,11 +5341,12 @@ class TaskManager(BaseManager):
             score = guard.score(transcript)
         else:
             played_ts = getattr(input_handler, "last_final_chunk_played_ts", None)
-            if (
-                not played_ts
-                or time.time() - played_ts > ECHO_TAIL_S
-                or len((transcript or "").split()) < ECHO_TAIL_MIN_WORDS
-            ):
+            if not played_ts:
+                return False
+            elapsed, words = time.time() - played_ts, len((transcript or "").split())
+            long_tail = words >= ECHO_TAIL_MIN_WORDS and elapsed <= ECHO_TAIL_S
+            short_tail = is_final and words >= 2 and elapsed <= ECHO_SHORT_TAIL_S
+            if not (long_tail or short_tail):
                 return False
             score = guard.score(transcript, tail_only=True)
         if score < guard.threshold:
@@ -6665,7 +6666,7 @@ class TaskManager(BaseManager):
                         )
 
                         # A speculative reply already owns this turn; dropping its final would orphan it.
-                        if self.eager_llm_task is None and self._is_agent_echo(transcript_content):
+                        if self.eager_llm_task is None and self._is_agent_echo(transcript_content, is_final=True):
                             self._echo_utterance = False
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                             self._speech_started_before_welcome = False
