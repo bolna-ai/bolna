@@ -409,8 +409,9 @@ class AssemblyAITranscriberConfig(BaseModel):
 class BolnaTranscriberConfig(BaseModel):
     """Self-hosted ASR (provider `bolna`) session parameters; an unset field keeps the server's configured value."""
 
-    # Silero speech probability that starts the caller's speech; it ends 0.15 below. The servers accept 0.3 to 0.7
-    # (bolna-inference `vad.threshold_range`) and refuse the session otherwise; accuracy was measured only at 0.5.
+    # Silero speech probability that starts the caller's speech; it ends 0.15 below. syl (bolna-inference qwen-asr)
+    # accepts 0.3 to 0.7 (`vad.threshold_range`) and refuses the session otherwise; accuracy was measured only at 0.5.
+    # nemo-asr ignores it.
     vad_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.7)
 
 
