@@ -257,6 +257,7 @@ async def _goodbye_call(
     eager_transcriber=False,
     synthesizing=False,
     reports_speech_end=False,
+    speaking_before_goodbye=False,
 ):
     """Play a goodbye while the caller follows script, a list of (seconds from goodbye start, event)."""
     tm = _task_manager()
@@ -273,6 +274,10 @@ async def _goodbye_call(
     mark_ids = _queue_goodbye(tm, chunks)
     listener = asyncio.create_task(tm._listen_transcriber())
     keypad = asyncio.create_task(tm.inject_digits_to_conversation())
+    if speaking_before_goodbye:
+        # The caller started a sentence before the agent decided to end the call.
+        await tm.transcriber_output_queue.put({"data": SPEECH_STARTED, "meta_info": {"io": "plivo", "sequence_id": 1}})
+        await asyncio.sleep(0.02)
     t0 = time.monotonic()
     goodbye = _start_goodbye(tm, path, generation_s)
     player = asyncio.create_task(_play_out(tm, mark_ids)) if acked else None
@@ -598,10 +603,9 @@ async def test_open_speech_that_produced_words_holds_until_the_playout_deadline(
     assert PLAYOUT_S + GRACE_S - PROMPT_S <= call.armed_s < PLAYOUT_S + GRACE_S + PROMPT_S
 
 
-async def test_voice_activity_during_the_hold_neither_extends_nor_ends_it():
-    # The caller's speech ended just after playout and its words are on the way; noise then starts and stops
-    # again and again through the hold.
-    blips = [(PLAYOUT_S + 0.2 + i * 0.2, (SPEECH_STARTED, BARE_SPEECH_ENDED)[i % 2]) for i in range(8)]
+async def test_voice_activity_starting_and_stopping_through_the_hold_ends_it_at_the_wordless_cap():
+    # Noise on the line opens and closes voice activity over and over, and never turns into words.
+    blips = [(PLAYOUT_S + 0.2 + i * 0.2, (SPEECH_STARTED, BARE_SPEECH_ENDED)[i % 2]) for i in range(12)]
     call = await _goodbye_call(
         "end_call",
         [(PLAYOUT_S - 0.15, SPEECH_STARTED), (PLAYOUT_S + 0.1, BARE_SPEECH_ENDED), *blips],
@@ -609,7 +613,74 @@ async def test_voice_activity_during_the_hold_neither_extends_nor_ends_it():
     )
 
     assert not call.resumed
-    assert PLAYOUT_S + 0.1 + STALE_S <= call.armed_s < PLAYOUT_S + 0.1 + STALE_S + PROMPT_S
+    assert PLAYOUT_S + WORDLESS_S - PROMPT_S <= call.armed_s < PLAYOUT_S + WORDLESS_S + PROMPT_S
+
+
+async def test_a_short_segment_inside_a_longer_sentence_does_not_end_the_hold():
+    # Sarvam finalizes "haan ji" while the caller is still talking; the rest arrives after their speech ends.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.3, _interim("haan ji")),
+            (PLAYOUT_S + 0.3, _final("haan ji")),
+            (PLAYOUT_S + 0.9, BARE_SPEECH_ENDED),
+            (PLAYOUT_S + 1.1, _interim("mujhe ek aur cheez chahiye")),
+        ],
+        reports_speech_end=True,
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
+
+
+async def test_a_short_reply_landing_while_the_caller_speaks_again_does_not_end_the_hold():
+    # "Okay." is transcribed after the caller has already started their next sentence.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.1, BARE_SPEECH_ENDED),
+            (PLAYOUT_S + 0.3, SPEECH_STARTED),
+            (PLAYOUT_S + 0.5, _interim("Okay.")),
+            (PLAYOUT_S + 0.5, _final("Okay.")),
+            (PLAYOUT_S + 1.4, BARE_SPEECH_ENDED),
+            (PLAYOUT_S + 1.6, _interim("actually wait I need one more thing")),
+        ],
+        reports_speech_end=True,
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
+
+
+async def test_speech_begun_before_the_goodbye_holds_it_like_speech_begun_over_it():
+    call = await _goodbye_call(
+        "end_call",
+        [(PLAYOUT_S + 0.8, BARE_SPEECH_ENDED), (PLAYOUT_S + 1.0, _interim("wait I have one more question"))],
+        reports_speech_end=True,
+        speaking_before_goodbye=True,
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
+
+
+async def test_a_closing_reply_finalized_before_its_speech_ended_waits_for_trailing_words():
+    # The accepted cost: Sarvam may still deliver more of the sentence after its speech ends.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.1, _interim("okay bye")),
+            (PLAYOUT_S + 0.1, _final("okay bye")),
+            (PLAYOUT_S + 0.3, BARE_SPEECH_ENDED),
+        ],
+        reports_speech_end=True,
+    )
+
+    assert not call.resumed
+    assert PLAYOUT_S + 0.3 + STALE_S <= call.armed_s < PLAYOUT_S + 0.3 + STALE_S + PROMPT_S
 
 
 async def test_open_speech_on_a_transcriber_that_never_reports_its_end_goes_stale():

@@ -565,8 +565,8 @@ class TaskManager(BaseManager):
         self._hangup_cancelled = False
         # Last sign of caller speech or keypad input during an interruptible goodbye, None once none awaits a decision.
         self._goodbye_caller_input_at = None
-        # The caller's speech over the goodbye as the transcriber reported it: None, "open" (started, neither ended
-        # nor finalized), "finalized" (a final arrived while open, before its end) or "ignored" (started in the hold).
+        # The caller's speech as the transcriber reported it: None, "open" (started, not yet ended) or "finalized"
+        # (a final arrived while open, on a transcriber that does not report where speech ends).
         self._goodbye_caller_speech = None
         # The caller's speech over the goodbye has produced words (or a key press) since it last started.
         self._goodbye_caller_words_heard = False
@@ -5387,7 +5387,9 @@ class TaskManager(BaseManager):
         self._end_call_in_progress = True
         self._hangup_cancelled = False
         self._goodbye_caller_input_at = None
-        self._goodbye_caller_speech = None
+        # Speech a transcriber reports the end of may have begun before the goodbye; it holds the goodbye too.
+        if not self._transcriber_reports_speech_end():
+            self._goodbye_caller_speech = None
         self._goodbye_caller_words_heard = False
         self._hangup_interruptible_window = bool(self.interruptible_hangup_message)
 
@@ -5451,24 +5453,21 @@ class TaskManager(BaseManager):
             self._goodbye_caller_words_heard = True
 
     def _note_goodbye_caller_speech_started(self):
-        if self._hangup_interruptible_window is not True:
-            return
-        if self._goodbye_held is True:
-            # Only words extend a hold already running, so voice activity alone cannot chain it.
-            if self._goodbye_caller_speech != "open":
-                self._goodbye_caller_speech = "ignored"
-            return
-        self._goodbye_caller_input_at = time.time()
+        held = self._goodbye_held is True
+        if not self._transcriber_reports_speech_end():
+            if held or self._hangup_interruptible_window is not True:
+                # Only words extend a hold already running, so voice activity alone cannot chain it.
+                return
+        # Speech that a transcriber reports the end of is tracked all call long, so a goodbye that starts mid-speech
+        # holds for it. Begun during the hold, it holds no longer than the wordless cap until it produces words.
         self._goodbye_caller_speech = "open"
         self._goodbye_caller_words_heard = False
+        if self._hangup_interruptible_window is True and not held:
+            self._goodbye_caller_input_at = time.time()
 
     def _note_goodbye_caller_speech_ended(self):
         speech, self._goodbye_caller_speech = self._goodbye_caller_speech, None
-        reports_end = self._transcriber_reports_speech_end()
-        if speech == "ignored" and reports_end:
-            # The end of speech whose start the hold ignored, so it leaves earlier input pending.
-            return
-        if speech == "open" and reports_end and self._hangup_interruptible_window is True:
+        if speech == "open" and self._hangup_interruptible_window is True and self._transcriber_reports_speech_end():
             # Its words can still arrive after the end, and they get their barge-in decision.
             self._goodbye_caller_input_at = time.time()
         else:
@@ -5479,13 +5478,13 @@ class TaskManager(BaseManager):
 
     def _note_goodbye_caller_short_reply(self):
         """A final too short to barge in is the caller's whole reply once their speech has ended. Over speech still
-        open it may mark a pause inside a longer sentence, so the input stays pending until that speech ends or goes
-        stale."""
-        if self._goodbye_caller_speech == "open":
-            self._goodbye_caller_speech = "finalized"
-        else:
+        open it may be one segment of a longer sentence: speech a transcriber reports the end of stays open until it
+        does, and otherwise the input stays pending until the speech ends or goes stale."""
+        if self._goodbye_caller_speech != "open":
             self._goodbye_caller_speech = None
             self._goodbye_caller_input_at = None
+        elif not self._transcriber_reports_speech_end():
+            self._goodbye_caller_speech = "finalized"
 
     def _goodbye_caller_input_pending(self) -> bool:
         """The caller spoke or keyed over the goodbye and that input still awaits its barge-in decision."""
