@@ -96,23 +96,23 @@ async def test_end_call_hangup_teardown_is_not_awaited_inline():
     tm.tools = {"input": MagicMock(input_stream_ended=False)}
 
     hangup_started = asyncio.Event()
+    hangup_finished = asyncio.Event()
 
     async def _slow_teardown():
         hangup_started.set()
         await asyncio.sleep(0.2)
+        hangup_finished.set()
 
     tm.process_call_hangup = AsyncMock(side_effect=_slow_teardown)
 
     meta_info = {"request_id": "r1", "turn_id": 1, "response_uid": "u1"}
     resp = {"model_response": [], "tool_call_id": "tc1", "textual_response": "Goodbye!"}
 
-    start = asyncio.get_event_loop().time()
     await TaskManager._TaskManager__execute_function_call(
         tm, None, None, None, None, None, None, meta_info, None, END_CALL_FUNCTION_PREFIX, **resp
     )
-    elapsed = asyncio.get_event_loop().time() - start
 
-    assert elapsed < 0.1  # returned well before the mocked 0.2s teardown finished
+    assert not hangup_finished.is_set()  # returned before the mocked 0.2s teardown finished
     await asyncio.wait_for(hangup_started.wait(), timeout=1.0)  # the detached task did start
 
 
