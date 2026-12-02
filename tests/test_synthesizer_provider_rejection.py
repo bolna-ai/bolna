@@ -18,7 +18,9 @@ from bolna.synthesizer import stream_synthesizer
 from bolna.synthesizer.base_synthesizer import raise_if_rejected
 from bolna.synthesizer.cartesia_synthesizer import CartesiaSynthesizer
 from bolna.synthesizer.deepgram_synthesizer import DeepgramSynthesizer
-from bolna.synthesizer.elevenlabs_synthesizer import ElevenlabsSynthesizer
+from bolna.synthesizer.elevenlabs_synthesizer import ElevenlabsSynthesizer, ElevenlabsV3Synthesizer
+from bolna.synthesizer.navana_synthesizer import NavanaSynthesizer
+from bolna.synthesizer.pixa_synthesizer import PixaSynthesizer
 from bolna.synthesizer.rime_synthesizer import RimeSynthesizer
 from bolna.synthesizer.sarvam_synthesizer import SarvamSynthesizer
 from bolna.synthesizer.smallest_synthesizer import SmallestSynthesizer
@@ -235,6 +237,32 @@ async def test_cartesia_out_of_credits_ends_the_call():
     assert synth.connection_error == "Cartesia rejected the request (402): Insufficient credits"
 
 
+async def test_cartesia_rejecting_a_deleted_dictionary_on_every_message_keeps_the_call():
+    # A turn sent in one go carries the dictionary on its text and closing messages, and each comes back rejected.
+    tm = MagicMock()
+    synth = CartesiaSynthesizer(
+        voice_id="v",
+        voice="v",
+        synthesizer_key="test-key",
+        stream=True,
+        task_manager_instance=tm,
+        pronunciation_dict_id="pdict_1",
+    )
+    rejection = {
+        "type": "error",
+        "context_id": "ctx-1",
+        "status_code": 404,
+        "done": True,
+        "error": "Pronunciation dictionary not found",
+    }
+
+    await received(synth, [rejection, rejection])
+
+    assert synth.connection_error is None
+    assert synth.pronunciation_dict_id is None
+    tm.record_non_fatal_synthesizer_error.assert_called_once()
+
+
 def deepgram():
     return DeepgramSynthesizer(voice_id="aura-2-thalia-en", voice="Thalia", synthesizer_key="test-key", stream=True)
 
@@ -247,9 +275,42 @@ def smallest():
     return SmallestSynthesizer(voice_id="meher", synthesizer_key="test-key", stream=True)
 
 
+def cartesia():
+    return CartesiaSynthesizer(voice_id="v", voice="v", synthesizer_key="test-key", stream=True)
+
+
+def elevenlabs_v1():
+    return ElevenlabsSynthesizer(voice="v", voice_id="vid", synthesizer_key="test-key", caching=False)
+
+
+def elevenlabs_v3():
+    return ElevenlabsV3Synthesizer(voice="v", voice_id="vid", synthesizer_key="test-key", caching=False)
+
+
+def pixa():
+    return PixaSynthesizer(voice_id="v", voice="v", synthesizer_key="test-key")
+
+
+def navana():
+    return NavanaSynthesizer(
+        voice="Default Female", voice_id="default_female", synthesizer_key="test-key", stream=True, caching=False
+    )
+
+
 @pytest.mark.parametrize(
     "make, provider",
-    [(deepgram, "Deepgram"), (rime, "Rime"), (smallest, "Smallest"), (sarvam, "Sarvam"), (soniox, "Soniox")],
+    [
+        (deepgram, "Deepgram"),
+        (rime, "Rime"),
+        (smallest, "Smallest"),
+        (sarvam, "Sarvam"),
+        (soniox, "Soniox"),
+        (cartesia, "Cartesia"),
+        (elevenlabs_v1, "ElevenLabs"),
+        (elevenlabs_v3, "ElevenLabs"),
+        (pixa, "Pixa"),
+        (navana, "Navana"),
+    ],
 )
 @pytest.mark.parametrize("status, fatal", [(401, True), (402, True), (503, False)])
 async def test_a_rejected_handshake_ends_the_call_with_the_providers_reason(monkeypatch, make, provider, status, fatal):

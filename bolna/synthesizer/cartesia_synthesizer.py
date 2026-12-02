@@ -9,7 +9,7 @@ import base64
 import websockets
 from websockets.exceptions import InvalidHandshake
 
-from .base_synthesizer import REJECTED_STATUSES, raise_if_rejected
+from .base_synthesizer import REJECTED_STATUSES, handshake_rejection, raise_if_rejected
 from .stream_synthesizer import StreamSynthesizer
 from bolna.constants import CARTESIA_VOLUME_MAX, CARTESIA_VOLUME_MIN, CARTESIA_VOLUME_MODELS
 from bolna.helpers.logger_config import configure_logger
@@ -56,6 +56,8 @@ class CartesiaSynthesizer(StreamSynthesizer):
         if not CARTESIA_VOLUME_MIN <= self.volume <= CARTESIA_VOLUME_MAX:
             raise ValueError(f"Cartesia volume must be between {CARTESIA_VOLUME_MIN} and {CARTESIA_VOLUME_MAX}")
         self.pronunciation_dict_id = None
+        # Kept once dropped: every message already sent with it can still come back rejected.
+        self._rejected_pronunciation_dict_id = None
         if pronunciation_dict_id:
             if cartesia_supports_pronunciation_dict(model):
                 self.pronunciation_dict_id = pronunciation_dict_id
@@ -214,18 +216,21 @@ class CartesiaSynthesizer(StreamSynthesizer):
 
     def _drop_rejected_dictionary(self, error) -> bool:
         """True when Cartesia rejected the pronunciation dictionary, e.g. deleted after the save; later requests go without it."""
-        if not (self.pronunciation_dict_id and "pronunciation" in str(error).lower()):
+        dictionary_id = self.pronunciation_dict_id or self._rejected_pronunciation_dict_id
+        if not (dictionary_id and "pronunciation" in str(error).lower()):
             return False
-        logger.error(f"Cartesia rejected pronunciation dictionary {self.pronunciation_dict_id}: {error}")
-        if self.task_manager_instance is not None:
-            self.task_manager_instance.record_non_fatal_synthesizer_error(
-                {
-                    "error_type": "pronunciation_dictionary_rejected",
-                    "error": error,
-                    "dictionaries": [self.pronunciation_dict_id],
-                }
-            )
-        self.pronunciation_dict_id = None
+        if self.pronunciation_dict_id:
+            logger.error(f"Cartesia rejected pronunciation dictionary {dictionary_id}: {error}")
+            if self.task_manager_instance is not None:
+                self.task_manager_instance.record_non_fatal_synthesizer_error(
+                    {
+                        "error_type": "pronunciation_dictionary_rejected",
+                        "error": error,
+                        "dictionaries": [dictionary_id],
+                    }
+                )
+            self._rejected_pronunciation_dict_id = dictionary_id
+            self.pronunciation_dict_id = None
         return True
 
     async def receiver(self):
@@ -312,7 +317,7 @@ class CartesiaSynthesizer(StreamSynthesizer):
                 logger.error(f"Cartesia endpoint not found: {e}")
             else:
                 logger.error(f"Cartesia handshake failed: {e}")
-            self.connection_error = str(e)
+            self.connection_error = handshake_rejection("Cartesia", e) or self.connection_error
             return None
         except Exception as e:
             logger.error(f"Failed to connect to Cartesia: {e}")
