@@ -564,6 +564,8 @@ class TaskManager(BaseManager):
         self._hangup_cancelled = False
         # Last sign of caller speech or keypad input during an interruptible goodbye, None once that speech ends.
         self._goodbye_caller_input_at = None
+        # The transcriber reported the caller starting to speak over the goodbye, and neither its end nor a final yet.
+        self._goodbye_caller_speaking = False
         # The goodbye has played and its disconnect waits on the caller's speech; barge-in treats it as still playing.
         self._goodbye_held = False
         self._end_call_tool_call_id = None
@@ -5375,6 +5377,7 @@ class TaskManager(BaseManager):
         self._end_call_in_progress = True
         self._hangup_cancelled = False
         self._goodbye_caller_input_at = None
+        self._goodbye_caller_speaking = False
         self._hangup_interruptible_window = bool(self.interruptible_hangup_message)
 
     async def __speak_end_call_goodbye(self, textual_response, meta_info, next_step):
@@ -5429,6 +5432,23 @@ class TaskManager(BaseManager):
     def _note_goodbye_caller_input(self):
         if self._hangup_interruptible_window is True:
             self._goodbye_caller_input_at = time.time()
+
+    def _note_goodbye_caller_speech_started(self):
+        # Only words extend a hold already running, so voice activity alone cannot chain it.
+        if self._hangup_interruptible_window is True and self._goodbye_held is not True:
+            self._goodbye_caller_input_at = time.time()
+            self._goodbye_caller_speaking = True
+
+    def _note_goodbye_caller_speech_ended(self):
+        self._goodbye_caller_speaking = False
+        self._goodbye_caller_input_at = None
+
+    def _note_goodbye_caller_short_reply(self):
+        """A final too short to barge in is the caller's whole reply once their speech has ended. Over speech still
+        open it may mark a pause inside a longer sentence, so the input stays pending until that speech ends."""
+        if self._goodbye_caller_speaking is not True:
+            self._goodbye_caller_input_at = None
+        self._goodbye_caller_speaking = False
 
     def _goodbye_caller_input_pending(self) -> bool:
         """The caller spoke or keyed over the goodbye, that input has not ended, and it is still fresh."""
@@ -6454,15 +6474,17 @@ class TaskManager(BaseManager):
 
                     # Handling of transcriber events
                     if message["data"] == "speech_started":
-                        # Only words extend a hold already running, so voice activity alone cannot chain it.
-                        if self._goodbye_held is not True:
-                            self._note_goodbye_caller_input()
+                        self._note_goodbye_caller_speech_started()
                         if not self.tools["input"].welcome_message_played() and self.discard_pre_welcome_utterance:
                             self._speech_started_before_welcome = True
                         if self.tools["input"].welcome_message_played():
                             self._speech_started_before_welcome = False
                             logger.info(f"User has started speaking")
                             # self.callee_silent = False
+
+                    # A bare speech_ended (Sarvam's VAD end) closes no turn; it ends the caller's speech over a goodbye.
+                    elif message["data"] == "speech_ended":
+                        self._note_goodbye_caller_speech_ended()
 
                     # Whenever interim results would be received from Deepgram, this condition would get triggered
                     elif (
@@ -6692,6 +6714,7 @@ class TaskManager(BaseManager):
                             )
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                             self._speech_started_before_welcome = False
+                            self._note_goodbye_caller_short_reply()
                             continue
 
                         # Starting a new turn here cancels the in-flight tool call before its result is
@@ -6788,7 +6811,7 @@ class TaskManager(BaseManager):
                         logger.info(f"Received speech_ended notification, resetting callee_speaking state")
                         self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                         self._speech_started_before_welcome = False
-                        self._goodbye_caller_input_at = None
+                        self._note_goodbye_caller_speech_ended()
                         temp_transcriber_message = ""
 
                     elif message["data"] == "transcriber_connection_closed":
