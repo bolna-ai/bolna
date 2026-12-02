@@ -163,7 +163,7 @@ from ..helpers.tts_audio_monitor import TtsAudioMonitor
 from ..helpers.tts_clips import clip_pieces, load_fixed_line_clip, recall_clip, render_clip, wire_seconds
 from ..helpers.tts_response_cache import Capture, TtsResponseCache
 from ..helpers.observable_variable import ObservableVariable
-from bolna.models import S2SConfig, WebSearchConfig, tts_render_settings
+from bolna.models import S2SConfig, WebSearchConfig, tts_audio_identity
 from bolna.helpers.web_search import SEARCH_UNAVAILABLE, run_web_search
 from .models import ComponentLatencies
 from .voicemail_handler import VoicemailHandler
@@ -231,6 +231,14 @@ def _inject_end_call_tool(api_tools, *, scope, nodes, description=None):
         "nodes": list(nodes or []),
     }
     return api_tools
+
+
+def _static_clip_identity(provider, provider_config, pronunciation_rules, on_platform_key, audio_identity=None):
+    """(audio identity, pronunciation key) a voice's static-node clips are cached under; a stamped identity wins."""
+    return (
+        audio_identity or tts_audio_identity(provider, provider_config),
+        pronunciation_dictionary_key(provider, provider_config, pronunciation_rules, on_platform_key=on_platform_key),
+    )
 
 
 def _inject_web_search_tool(api_tools, cfg: WebSearchConfig):
@@ -466,10 +474,9 @@ class TaskManager(BaseManager):
 
         self.timezone = pytz.timezone(DEFAULT_TIMEZONE)
         self.language = DEFAULT_LANGUAGE_CODE
-        self.synthesizer_voice_id = None
-        self.synthesizer_model = None
-        self.synthesizer_render_settings = ""
-        self.synthesizer_pronunciation_key = None
+        # Synth label -> (audio identity, pronunciation key) its static-node clips are cached under; None keys a
+        # single synth.
+        self.static_audio_identities = {}
         self.transfer_call_params = self.kwargs.get("transfer_call_params", None)
 
         if task["tools_config"].get("api_tools", None) is not None:
@@ -2215,6 +2222,16 @@ class TaskManager(BaseManager):
                 }
                 synthesizers = {label: start.instance for label, start in starts.items()}
                 fallbacks = {label: start.fallbacks for label, start in starts.items()}
+                self.static_audio_identities.update(
+                    {
+                        label: self.__leg_static_identity(
+                            start.entry.config,
+                            synthesizer_kwargs,
+                            fallback=start.entry.config is not multilingual[label],
+                        )
+                        for label, start in starts.items()
+                    }
+                )
                 multilingual = {label: start.entry.config for label, start in starts.items()}
                 self.fixed_line_voices.update(
                     {label: self.__leg_voice_identity(cfg) for label, cfg in multilingual.items()}
@@ -2266,6 +2283,7 @@ class TaskManager(BaseManager):
                 provider_config,
                 synth_config.get("pronunciation_rules"),
                 on_platform_key=not self.kwargs.get("synthesizer_key"),
+                audio_identity=synth_config.pop("audio_identity", None),
             )
             self.fixed_line_voices[None] = tts_voice_identity(
                 self.synthesizer_provider, provider_config, synth_config.get("pronunciation_rules")
@@ -2302,15 +2320,28 @@ class TaskManager(BaseManager):
             if self.task_config["tools_config"]["llm_agent"] is not None and llm_config is not None:
                 llm_config["buffer_size"] = synth_config.get("buffer_size")
 
-    def __set_synthesizer_identity(self, provider, provider_config, pronunciation_rules, on_platform_key):
-        """What the call reads about the voice serving it: logs, health reports and the static clip cache key."""
+    def __set_synthesizer_identity(
+        self, provider, provider_config, pronunciation_rules, on_platform_key, label=None, audio_identity=None
+    ):
+        """What the call reads about the voice serving `label`: logs, health reports and its static clip cache key."""
         self.synthesizer_provider = provider
         self.synthesizer_voice = provider_config["voice"]
-        self.synthesizer_voice_id = provider_config.get("voice_id")
-        self.synthesizer_model = provider_config.get("model")
-        self.synthesizer_render_settings = tts_render_settings(provider, provider_config)
-        self.synthesizer_pronunciation_key = pronunciation_dictionary_key(
-            provider, provider_config, pronunciation_rules, on_platform_key=on_platform_key
+        self.static_audio_identities[label] = _static_clip_identity(
+            provider, provider_config, pronunciation_rules, on_platform_key, audio_identity
+        )
+
+    def __leg_static_identity(self, cfg, synthesizer_kwargs, fallback=False):
+        """The static clip key of a voice built by __build_synthesizer_leg, on the key it runs with."""
+        provider_config = cfg["provider_config"]
+        if self.__plays_at_web_rate():
+            provider_config = {**provider_config, "sampling_rate": WEBCALL_TTS_SAMPLE_RATE}
+        leg_kwargs = self.__pool_leg_kwargs(synthesizer_kwargs, "synthesizer_key", cfg["provider"], fallback=fallback)
+        return _static_clip_identity(
+            cfg["provider"],
+            provider_config,
+            cfg.get("pronunciation_rules"),
+            not leg_kwargs.get("synthesizer_key"),
+            cfg.get("audio_identity"),
         )
 
     def __add_synthesizer_fallbacks(self, primary_config, fallbacks, synthesizer_kwargs):
@@ -2327,12 +2358,14 @@ class TaskManager(BaseManager):
         self.fixed_line_voices[label] = (
             primary_voice if serving is primary_config else self.__leg_voice_identity(serving)
         )
+        self.static_audio_identities[label] = self.static_audio_identities.pop(None)
         if serving is not primary_config:
             self.__set_synthesizer_identity(
                 serving["provider"],
                 serving["provider_config"],
                 serving.get("pronunciation_rules"),
                 on_platform_key=not self.provider_api_keys.get(serving["provider"]),
+                label=label,
             )
         self.tools["synthesizer"] = SynthesizerPool(
             synthesizers={label: start.instance},
@@ -2362,7 +2395,7 @@ class TaskManager(BaseManager):
 
     def __build_synthesizer_leg(self, cfg, synthesizer_kwargs, fallback=False):
         """A synthesizer as a pool leg or fallback entry runs."""
-        cfg = {key: value for key, value in cfg.items() if key != "fallbacks"}
+        cfg = {key: value for key, value in cfg.items() if key not in ("fallbacks", "audio_identity")}
         caching = cfg.pop("caching", True)
         provider_name = cfg.pop("provider")
         provider_config = cfg.pop("provider_config")
@@ -2408,6 +2441,7 @@ class TaskManager(BaseManager):
             entry.config["provider_config"],
             entry.config.get("pronunciation_rules"),
             on_platform_key=not self.provider_api_keys.get(entry.provider),
+            label=label,
         )
         # Clips the fallback renders are its own, never stored under the voice that failed.
         self.fixed_line_voices[label] = self.__leg_voice_identity(entry.config)
@@ -8716,6 +8750,24 @@ class TaskManager(BaseManager):
             return
         meta_info["text_synthesized"] = meta_info.get("text", "")
 
+    @staticmethod
+    def _static_clip_to_wire(mp3_audio, mulaw_wire):
+        """Decode a pre-rendered static clip into the call's wire format. Blocking."""
+        if mulaw_wire:
+            # Telephony wire format is 8k mu-law. Providers key off meta_info["format"]:
+            # plivo/vobiz send non-wav bytes as audio/x-mulaw without converting, so raw
+            # linear16 would play as noise. mu-law is correct across plivo/twilio/exotel.
+            return audioop.lin2ulaw(mp3_bytes_to_pcm(mp3_audio, target_sample_rate=8000), 2)
+        return mp3_bytes_to_pcm(mp3_audio, target_sample_rate=WEBCALL_TTS_SAMPLE_RATE)
+
+    def __static_audio_identity(self, label):
+        """(audio identity, pronunciation key) of the synth that speaks `label` text, else of the active synth."""
+        if label in self.static_audio_identities:
+            return self.static_audio_identities[label]
+        pool = self.tools.get("synthesizer")
+        active_label = pool.active_label if isinstance(pool, SynthesizerPool) else None
+        return self.static_audio_identities.get(active_label, ("", ""))
+
     async def __send_preprocessed_audio(self, meta_info, text):
         meta_info = copy.deepcopy(meta_info)
         yield_in_chunks = self.yield_chunks
@@ -8724,21 +8776,14 @@ class TaskManager(BaseManager):
             # This will help with interruption in IVR
             audio_chunk = None
             static_node_audio = meta_info.get("message_category") in ("static_node", "event_proactive")
-            if meta_info.get("message_category") == "static_node" and meta_info.get("text"):
-                # Fetch the clip keyed to the active voice/language, not text alone, so a voice
-                # change regenerates it instead of replaying the stale pre-generated clip.
+            if static_node_audio and meta_info.get("text"):
+                # Keyed to the voice of the language the text was chosen for, so a changed voice
+                # misses and speaks live instead of replaying a stale clip.
                 text = static_node_audio_key(
-                    meta_info["text"],
-                    provider=self.synthesizer_provider,
-                    voice=self.synthesizer_voice,
-                    voice_id=self.synthesizer_voice_id,
-                    model=self.synthesizer_model,
-                    render_settings=self.synthesizer_render_settings,
-                    pronunciation=self.synthesizer_pronunciation_key,
+                    meta_info["text"], *self.__static_audio_identity(meta_info.get("detected_language"))
                 )
             if self.turn_based_conversation or self.task_config["tools_config"]["output"]["provider"] == "default":
-                # Static-node clips are pre-generated as mp3 keyed by md5(text); fetch that
-                # format explicitly rather than the output format, which may differ (e.g. wav).
+                # Static-node clips are pre-generated as mp3; fetch that format, not the output format (e.g. wav).
                 audio_format = "mp3" if static_node_audio else self.task_config["tools_config"]["output"]["format"]
                 try:
                     audio_chunk = await get_raw_audio_bytes(
@@ -8786,11 +8831,10 @@ class TaskManager(BaseManager):
                             text, self.assistant_name, "mp3", assistant_id=self.assistant_id, local=self.is_local
                         )
                         if audio is not None:
-                            # Telephony wire format is 8k mu-law. Providers key off meta_info["format"]:
-                            # plivo/vobiz send non-wav bytes as audio/x-mulaw without converting, so raw
-                            # linear16 would play as noise. mu-law is correct across plivo/twilio/exotel.
-                            audio_chunk = audioop.lin2ulaw(mp3_bytes_to_pcm(audio, target_sample_rate=8000), 2)
-                            meta_info["format"] = "mulaw"
+                            mulaw_wire = self.__mulaw_wire()
+                            # The decode shells out to ffmpeg, so it runs off the event loop.
+                            audio_chunk = await asyncio.to_thread(self._static_clip_to_wire, audio, mulaw_wire)
+                            meta_info["format"] = "mulaw" if mulaw_wire else "pcm"
                     except Exception as static_audio_err:
                         logger.error(f"Failed to prepare static node audio {text}: {static_audio_err}")
                     if audio_chunk is None:
