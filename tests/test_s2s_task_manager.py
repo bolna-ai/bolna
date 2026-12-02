@@ -843,14 +843,7 @@ class TestToolDispatch:
         assert tm.has_transfer is True
         assert "Transfer initiated; wait silently." in tm.tools["s2s"].send_function_result.await_args.args[2]
 
-    @pytest.mark.parametrize(
-        "pre_call_message, hold_line",
-        [("Connecting you to our team now.", "Connecting you to our team now."), (None, TRANSFERING_CALL_FILLER["en"])],
-    )
-    async def test_gemini_transfer_speaks_its_hold_line_from_a_result_sent_before_the_webhook(
-        self, pre_call_message, hold_line
-    ):
-        # A client turn would cancel the transfer, and once the webhook lands the media stream is gone.
+    def _gemini_transfer(self, pre_call_message):
         tm = make_tm(
             tools_params={
                 "transfer_call": {"url": "https://hook.example/transfer", "pre_call_message": pre_call_message}
@@ -865,13 +858,66 @@ class TestToolDispatch:
         tm._execute_transfer_call_webhook = AsyncMock(
             side_effect=lambda *_: sent_before_webhook.extend(gemini._ws.sent)
         )
-        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
-            await tm._s2s_execute_tool(s2s_events.FunctionCall(name="transfer_call", call_id="c1", arguments="{}"))
+
+        async def execute():
+            with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+                await tm._s2s_execute_tool(s2s_events.FunctionCall(name="transfer_call", call_id="c1", arguments="{}"))
+
+        return tm, gemini, asyncio.create_task(execute()), sent_before_webhook
+
+    @staticmethod
+    async def _until(condition, timeout=2.0):
+        deadline = time.time() + timeout
+        while not condition() and time.time() < deadline:
+            await asyncio.sleep(0.02)
+        return condition()
+
+    @pytest.mark.parametrize(
+        "pre_call_message, hold_line",
+        [("Connecting you to our team now.", "Connecting you to our team now."), (None, TRANSFERING_CALL_FILLER["en"])],
+    )
+    async def test_gemini_transfer_speaks_its_hold_line_from_a_result_sent_before_the_webhook(
+        self, pre_call_message, hold_line
+    ):
+        # A client turn would cancel the transfer, and once the webhook lands the media stream is gone.
+        tm, gemini, task, sent_before_webhook = self._gemini_transfer(pre_call_message)
+        assert await self._until(lambda: gemini._ws.sent)
+        await asyncio.sleep(0.3)
+        tm._execute_transfer_call_webhook.assert_not_awaited()
+
+        tm._s2s_turn_seq += 1
+        await asyncio.wait_for(task, timeout=2)
 
         tm._execute_transfer_call_webhook.assert_awaited_once()
         assert [next(iter(frame)) for frame in sent_before_webhook] == ["toolResponse"]
         response = sent_before_webhook[0]["toolResponse"]["functionResponses"][0]["response"]
         assert response["message"].endswith(f"then wait silently: {hold_line}")
+
+    async def test_a_hold_line_still_playing_delays_the_transfer(self):
+        tm, gemini, task, _ = self._gemini_transfer("Connecting you to our team now.")
+        assert await self._until(lambda: gemini._ws.sent)
+        tm._s2s_playout_until = time.time() + 0.6
+        tm._s2s_turn_seq += 1
+        await asyncio.sleep(0.3)
+        tm._execute_transfer_call_webhook.assert_not_awaited()
+
+        await asyncio.wait_for(task, timeout=2)
+        tm._execute_transfer_call_webhook.assert_awaited_once()
+
+    async def test_the_timeout_releases_a_transfer_whose_line_never_plays(self):
+        with patch("bolna.agent_manager.task_manager.S2S_HOLD_LINE_TIMEOUT_S", 0.3):
+            tm, _, task, _ = self._gemini_transfer("Connecting you to our team now.")
+            await asyncio.wait_for(task, timeout=2)
+
+        tm._execute_transfer_call_webhook.assert_awaited_once()
+
+    async def test_a_transfer_without_a_hold_line_follows_its_result_at_once(self):
+        tm, gemini, task, sent_before_webhook = self._gemini_transfer({"en": ""})
+        await asyncio.wait_for(task, timeout=0.5)
+
+        tm._execute_transfer_call_webhook.assert_awaited_once()
+        response = sent_before_webhook[0]["toolResponse"]["functionResponses"][0]["response"]
+        assert response["message"] == "Transfer initiated; wait silently."
 
     async def test_transfer_sends_the_configured_param_not_the_model_arguments(self):
         # call_transfer_number is config, so the webhook cannot resolve a destination from

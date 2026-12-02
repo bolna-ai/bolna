@@ -58,6 +58,7 @@ from bolna.constants import (
     RESPONSES_API_MODEL_PREFIXES,
     LLM_GENERATION_TIMEOUT_S,
     S2S_GOODBYE_TIMEOUT_S,
+    S2S_HOLD_LINE_TIMEOUT_S,
     S2S_STREAM_SID_TIMEOUT_S,
     STALL_HANGUP_HARD_CAP_S,
     STUCK_AUDIO_GATE_RELEASE_S,
@@ -10105,10 +10106,9 @@ class TaskManager(BaseManager):
                 if s2s.can_prompt_during_tool_call:
                     await transfer()
                 else:
-                    # The hold line can only ride on the result, and the webhook ends the media stream, so the
-                    # result goes first: caller speech can no longer cancel the call, and the webhook's lead-in
-                    # lets the line play.
-                    transfer_after_result = transfer
+                    # The hold line can only ride on the result, and the transfer ends the media stream, so the
+                    # result goes first, where caller speech can no longer cancel the call, and the transfer
+                    # waits for the line to play out.
                     hold_line = compute_function_pre_call_message(
                         self.language, tool_name, params.get("pre_call_message")
                     )
@@ -10116,6 +10116,8 @@ class TaskManager(BaseManager):
                         message = (
                             f"Transfer initiated. Say exactly this, and nothing else, then wait silently: {hold_line}"
                         )
+                        transfer = partial(self._s2s_transfer_after_hold_line, self._s2s_turn_seq, transfer)
+                    transfer_after_result = transfer
                 result = json.dumps({"status": "success", "message": message})
         elif tool_name == WEB_SEARCH_FUNCTION_NAME and self.web_search_config is not None:
             search_task = asyncio.create_task(self._run_web_search(args.get("query", ""), meta_info, event.call_id))
@@ -10153,6 +10155,15 @@ class TaskManager(BaseManager):
             # between the two would hang up before the goodbye is spoken.
             self._s2s_hangup_after_response = True
             self._s2s_track_task(asyncio.create_task(self._s2s_hangup_if_goodbye_never_comes()))
+
+    async def _s2s_transfer_after_hold_line(self, turn_seq, transfer) -> None:
+        """Run the transfer once the turn after turn_seq has ended and played out, or after the timeout."""
+        deadline = time.time() + S2S_HOLD_LINE_TIMEOUT_S
+        while not self.conversation_ended and time.time() < deadline:
+            if self._s2s_turn_seq > turn_seq and not self._s2s_agent_has_floor():
+                break
+            await asyncio.sleep(0.1)
+        await transfer()
 
     async def _s2s_before_tool_request(self, tool_name, args, params, meta_info):
         """Pre-call webhook and filler, the same two things the llm path does before a tool."""
