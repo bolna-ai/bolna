@@ -221,3 +221,19 @@ def test_after_playback_only_the_replys_last_words_count():
 def test_tail_window_closes():
     tm = _tm(playing=False, played_ago_s=3.0, reply=WELCOME)
     assert TaskManager._is_agent_echo(tm, "ready to get started") is False
+
+
+def test_short_tail_echo_final_within_a_second_is_echo():
+    # staging: welcome ended 10:54:55.158, echo 'to get started' finalised 0.86s later
+    tm = _tm(playing=False, played_ago_s=0.6, reply=WELCOME)
+    assert TaskManager._is_agent_echo(tm, "to get started", is_final=True) is True
+
+
+def test_short_tail_interim_is_not_judged():
+    tm = _tm(playing=False, played_ago_s=0.6, reply=WELCOME)
+    assert TaskManager._is_agent_echo(tm, "to get started") is False
+
+
+def test_short_real_answer_finalised_later_is_the_user():
+    tm = _tm(playing=False, played_ago_s=1.4, reply=OPTIONS)
+    assert TaskManager._is_agent_echo(tm, "cash on delivery", is_final=True) is False

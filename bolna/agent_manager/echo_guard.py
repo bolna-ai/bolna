@@ -12,6 +12,9 @@ ECHO_MATCH_THRESHOLD = 0.6
 # compared with the reply's tail only, and must be long enough not to be a short real answer.
 ECHO_TAIL_S = 1.5
 ECHO_TAIL_MIN_WORDS = 4
+# A short echo tail ("to get started") is finalised within a second of playback end; a real
+# answer of the same words cannot be heard, spoken and finalised that fast.
+ECHO_SHORT_TAIL_S = 1.0
 _TAIL_WORDS = 12
 _MAX_SPOKEN_CHARS = 1500
 
