@@ -10069,6 +10069,7 @@ class TaskManager(BaseManager):
         )
 
         ends_call = tool_name.startswith(END_CALL_FUNCTION_PREFIX)
+        transfer_after_result = None
         if ends_call:
             # A configured hangup message is the goodbye for an s2s call: there is no
             # synthesizer to play it separately, so the model has to speak it.
@@ -10092,10 +10093,30 @@ class TaskManager(BaseManager):
                 # param is the configured tool body, which is where call_transfer_number
                 # lives; the model's own arguments go in as the response, same as the llm
                 # path. Passing the arguments as both leaves the webhook no destination.
-                await self._execute_transfer_call_webhook(
-                    tool_name, params.get("url"), params.get("param"), args, meta_info
+                transfer = partial(
+                    self._execute_transfer_call_webhook,
+                    tool_name,
+                    params.get("url"),
+                    params.get("param"),
+                    args,
+                    meta_info,
                 )
-                result = json.dumps({"status": "success", "message": "Transfer initiated; wait silently."})
+                message = "Transfer initiated; wait silently."
+                if s2s.can_prompt_during_tool_call:
+                    await transfer()
+                else:
+                    # The hold line can only ride on the result, and the webhook ends the media stream, so the
+                    # result goes first: caller speech can no longer cancel the call, and the webhook's lead-in
+                    # lets the line play.
+                    transfer_after_result = transfer
+                    hold_line = compute_function_pre_call_message(
+                        self.language, tool_name, params.get("pre_call_message")
+                    )
+                    if hold_line:
+                        message = (
+                            f"Transfer initiated. Say exactly this, and nothing else, then wait silently: {hold_line}"
+                        )
+                result = json.dumps({"status": "success", "message": message})
         elif tool_name == WEB_SEARCH_FUNCTION_NAME and self.web_search_config is not None:
             search_task = asyncio.create_task(self._run_web_search(args.get("query", ""), meta_info, event.call_id))
             try:
@@ -10123,6 +10144,8 @@ class TaskManager(BaseManager):
         if not s2s.can_prompt_during_tool_call:
             # The silence was the tool's, so inactivity counts from its result, not from before the call.
             self.last_transmitted_timestamp = time.time()
+        if transfer_after_result:
+            await transfer_after_result()
         if ends_call:
             # Armed only once the commit returns, so the next turn to complete is the goodbye.
             # OpenAI guarantees that by awaiting the tool-call turn's response.done inside
