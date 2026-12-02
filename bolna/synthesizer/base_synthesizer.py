@@ -4,10 +4,35 @@ import asyncio
 import re
 
 from pydub import AudioSegment
+from bolna.exceptions import SynthesizerError
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
 logger = configure_logger(__name__)
+
+# Statuses that fail every request for the rest of the call: key, credits, access or voice.
+REJECTED_STATUSES = (401, 402, 403, 404)
+
+
+def rejection(provider, status, detail):
+    """The provider's reason when it rejects a request for good, or None when a retry may pass."""
+    if status in REJECTED_STATUSES:
+        return f"{provider} rejected the request ({status}): {detail}"
+    return None
+
+
+def raise_if_rejected(provider, status, detail):
+    """End the call with the provider's reason when it rejects a request for good."""
+    reason = rejection(provider, status, detail)
+    if reason:
+        raise SynthesizerError(reason, provider=provider)
+
+
+def handshake_rejection(provider, error):
+    """The provider's reason when it refused the socket handshake for good, or None when a redial may pass."""
+    response = getattr(error, "response", None)
+    body = (getattr(response, "body", None) or b"").decode(errors="replace").strip()
+    return rejection(provider, getattr(response, "status_code", None), body[:300] or error)
 
 
 class BaseSynthesizer:
