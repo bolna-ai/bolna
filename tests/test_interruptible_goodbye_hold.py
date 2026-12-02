@@ -81,7 +81,7 @@ def _task_manager():
     tm._hangup_interruptible_window = False
     tm._hangup_cancelled = False
     tm._goodbye_caller_input_at = None
-    tm._goodbye_caller_speaking = False
+    tm._goodbye_caller_speech = None
     tm._goodbye_held = False
     tm.hangup_triggered = False
     tm._end_call_in_progress = False
@@ -240,10 +240,19 @@ async def goodbye_finished(tm, goodbye):
 
 
 async def _goodbye_call(
-    path, script=(), acked=True, generation_s=0.0, chunks=CHUNKS, eager_transcriber=False, synthesizing=False
+    path,
+    script=(),
+    acked=True,
+    generation_s=0.0,
+    chunks=CHUNKS,
+    eager_transcriber=False,
+    synthesizing=False,
+    reports_speech_end=False,
 ):
     """Play a goodbye while the caller follows script, a list of (seconds from goodbye start, event)."""
     tm = _task_manager()
+    # Sarvam and OpenAI close every speech start with an end, and can deliver the words after it.
+    tm.tools["transcriber"].reports_speech_end = reports_speech_end
     if synthesizing:
         # The goodbye's next sentence is still being synthesized after the queued audio has played.
         tm._turn_audio_flushed.clear()
@@ -488,6 +497,73 @@ async def test_speech_while_the_goodbye_is_generated_still_holds_it():
 
     assert call.resumed
     assert call.armed_s is None
+
+
+# ------------------------------------------------------------------ speech whose words trail its end
+
+
+@pytest.mark.parametrize("speech_ended", [BARE_SPEECH_ENDED, SPEECH_ENDED], ids=["sarvam", "openai"])
+async def test_speech_whose_words_arrive_after_its_end_can_still_barge_in(speech_ended):
+    # The caller starts in the goodbye's last moments and talks well past staleness with nothing but the speech
+    # start to show for it; the sentence arrives once their speech has ended.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.8, speech_ended),
+            (PLAYOUT_S + 1.0, _interim("wait I have one more question")),
+        ],
+        reports_speech_end=True,
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
+
+
+async def test_a_closing_reply_that_arrives_after_its_speech_ended_ends_the_hold():
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.2, BARE_SPEECH_ENDED),
+            (PLAYOUT_S + 0.4, _interim("okay bye")),
+            (PLAYOUT_S + 0.45, _final("okay bye")),
+        ],
+        reports_speech_end=True,
+    )
+
+    assert not call.resumed
+    assert call.tm.turns == []
+    assert PLAYOUT_S + 0.45 <= call.armed_s < PLAYOUT_S + 0.45 + PROMPT_S
+
+
+async def test_open_speech_never_outlasts_the_playout_deadline():
+    call = await _goodbye_call("end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED)], reports_speech_end=True)
+
+    assert not call.resumed
+    assert PLAYOUT_S + GRACE_S - PROMPT_S <= call.armed_s < PLAYOUT_S + GRACE_S + PROMPT_S
+
+
+async def test_voice_activity_during_the_hold_neither_extends_nor_ends_it():
+    # The caller's speech ended just after playout and its words are on the way; noise then starts and stops
+    # again and again through the hold.
+    blips = [(PLAYOUT_S + 0.2 + i * 0.2, (SPEECH_STARTED, BARE_SPEECH_ENDED)[i % 2]) for i in range(8)]
+    call = await _goodbye_call(
+        "end_call",
+        [(PLAYOUT_S - 0.15, SPEECH_STARTED), (PLAYOUT_S + 0.1, BARE_SPEECH_ENDED), *blips],
+        reports_speech_end=True,
+    )
+
+    assert not call.resumed
+    assert PLAYOUT_S + 0.1 + STALE_S <= call.armed_s < PLAYOUT_S + 0.1 + STALE_S + PROMPT_S
+
+
+async def test_open_speech_on_a_transcriber_that_never_reports_its_end_goes_stale():
+    # Deepgram's VAD can report speech on noise and send nothing after it; that must not hold up to the deadline.
+    call = await _goodbye_call("end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED)])
+
+    assert not call.resumed
+    assert PLAYOUT_S - 0.15 + STALE_S <= call.armed_s < PLAYOUT_S - 0.15 + STALE_S + PROMPT_S
 
 
 # ------------------------------------------------------------------ the goodbye plays out in its own task
