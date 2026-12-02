@@ -9762,6 +9762,9 @@ class TaskManager(BaseManager):
 
     def _s2s_on_task_done(self, task) -> None:
         self._s2s_tool_tasks.discard(task)
+        call_id = getattr(task, "s2s_call_id", None)
+        if call_id is not None:
+            self.tools["s2s"].tool_call_finished(call_id)
         if task.cancelled():
             return
         exception = task.exception()

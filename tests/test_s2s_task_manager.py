@@ -75,6 +75,7 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
         commit_function_results=AsyncMock(),
         trigger_response=AsyncMock(),
         can_prompt_during_tool_call=True,
+        tool_call_finished=MagicMock(),
     )
     output = SimpleNamespace(
         handle=AsyncMock(), handle_interruption=AsyncMock(), get_provider=MagicMock(return_value=io_provider)
@@ -539,6 +540,48 @@ class TestBackgroundTaskLifecycle:
 
         assert "socket gone" in caplog.text
         assert "c9" in caplog.text
+
+    async def test_a_tool_that_raises_still_lets_the_caller_be_heard(self):
+        # Its result never reaches Gemini, so only the task ending releases the held caller audio.
+        tm = make_tm(tools_params={"web_search": {}})
+        tm.language = "en"
+        tm.web_search_config = SimpleNamespace(provider="openai")
+        tm._run_web_search = AsyncMock(side_effect=RuntimeError("search backend down"))
+        gemini = GeminiLiveS2S(system_prompt="p", voice="Kore", model="gemini-3.1-flash-live-preview", api_key="k")
+        gemini._ws = SimpleNamespace(sent=[])
+        gemini._ws.send = AsyncMock(side_effect=lambda payload: gemini._ws.sent.append(json.loads(payload)))
+        gemini._pending_tool_calls.add("c1")
+        tm.tools["s2s"] = gemini
+        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+            tm._s2s_track_task(
+                asyncio.create_task(
+                    tm._s2s_execute_tool(
+                        s2s_events.FunctionCall(name=WEB_SEARCH_FUNCTION_NAME, call_id="c1", arguments="{}")
+                    )
+                ),
+                call_id="c1",
+            )
+            await asyncio.sleep(0.05)
+
+        assert not gemini._pending_tool_calls
+
+    async def test_a_cancelled_tool_task_releases_its_call(self):
+        tm = make_tm()
+        task = asyncio.create_task(asyncio.sleep(30))
+        tm._s2s_track_task(task, call_id="c1")
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        tm.tools["s2s"].tool_call_finished.assert_called_once_with("c1")
+
+    async def test_a_background_task_without_a_call_id_releases_nothing(self):
+        tm = make_tm()
+        task = asyncio.create_task(asyncio.sleep(0))
+        tm._s2s_track_task(task)
+        await task
+        await asyncio.sleep(0)
+
+        tm.tools["s2s"].tool_call_finished.assert_not_called()
 
 
 class TestHangupAndFillerParity:
