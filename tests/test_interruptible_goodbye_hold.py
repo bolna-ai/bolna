@@ -27,6 +27,8 @@ PROMPT_S = 0.12
 
 SPEECH_STARTED = "speech_started"
 SPEECH_ENDED = {"type": "speech_ended"}
+# Sarvam ends speech with the bare event.
+BARE_SPEECH_ENDED = "speech_ended"
 
 
 def _interim(text):
@@ -79,6 +81,7 @@ def _task_manager():
     tm._hangup_interruptible_window = False
     tm._hangup_cancelled = False
     tm._goodbye_caller_input_at = None
+    tm._goodbye_caller_speaking = False
     tm._goodbye_held = False
     tm.hangup_triggered = False
     tm._end_call_in_progress = False
@@ -342,11 +345,55 @@ async def test_a_closing_reply_too_short_to_barge_in_lets_the_hangup_proceed():
     assert PLAYOUT_S + 0.45 <= call.armed_s < PLAYOUT_S + 0.45 + PROMPT_S
 
 
-async def test_a_pause_inside_the_callers_sentence_does_not_end_the_hold():
-    # The ASR finalizes "wait" at the pause; the rest of the sentence is the barge-in.
+async def test_a_closing_reply_ends_the_hold_on_a_bare_speech_ended():
     call = await _goodbye_call(
         "end_call",
         [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.1, _interim("okay bye")),
+            (PLAYOUT_S + 0.15, _final("okay bye")),
+            (PLAYOUT_S + 0.35, BARE_SPEECH_ENDED),
+        ],
+    )
+
+    assert not call.resumed
+    assert call.tm.turns == []
+    assert PLAYOUT_S + 0.35 <= call.armed_s < PLAYOUT_S + 0.35 + PROMPT_S
+
+
+async def test_a_closing_reply_ends_the_hold_at_once_when_no_speech_was_reported_open():
+    # A transcriber that reports neither a speech start nor an end: the final is the whole reply.
+    call = await _goodbye_call(
+        "end_call", [(PLAYOUT_S - 0.1, _interim("okay")), (PLAYOUT_S + 0.25, _final("okay bye"))]
+    )
+
+    assert not call.resumed
+    assert call.tm.turns == []
+    assert PLAYOUT_S + 0.25 <= call.armed_s < PLAYOUT_S + 0.25 + PROMPT_S
+
+
+async def test_a_closing_reply_over_speech_never_reported_ended_holds_until_stale():
+    # Deepgram's UtteranceEnd can carry the final and send no speech_ended after it. The final may still be a pause
+    # inside a longer sentence, so the hold lasts until the input goes stale.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.1, _interim("okay")),
+            (PLAYOUT_S + 0.25, _final("okay bye")),
+        ],
+    )
+
+    assert not call.resumed
+    assert PLAYOUT_S + 0.25 + STALE_S <= call.armed_s < PLAYOUT_S + 0.25 + STALE_S + PROMPT_S
+
+
+async def test_a_pause_inside_the_callers_sentence_does_not_end_the_hold():
+    # The ASR finalizes "wait" at the pause, before any end of speech; the rest of the sentence is the barge-in.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.3, SPEECH_STARTED),
             (PLAYOUT_S - 0.15, _interim("wait")),
             (PLAYOUT_S + 0.2, _final("wait")),
             (PLAYOUT_S + 0.5, _interim("I have one more question")),
