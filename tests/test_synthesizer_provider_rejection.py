@@ -70,24 +70,46 @@ class Redialling(StreamSynthesizer):
         return self.sockets.pop(0) if self.sockets else None
 
 
-async def test_a_provider_closing_every_socket_with_an_error_ends_the_call(instant_sleep):
-    synth = Redialling([Socket(INVALID_KEY) for _ in range(5)])
+@pytest.mark.parametrize(
+    "close",
+    [INVALID_KEY, Close(1003, "unsupported data"), Close(4001, "unauthorized"), Close(4999, "suspended")],
+)
+async def test_a_provider_closing_every_socket_with_a_rejection_ends_the_call(instant_sleep, close):
+    synth = Redialling([Socket(close) for _ in range(5)])
 
     await asyncio.wait_for(synth.monitor_connection(), timeout=1)
 
-    assert synth.connection_error == "elevenlabs closed the connection (1008): API key is invalid."
+    assert synth.connection_error == f"elevenlabs closed the connection ({close.code}): {close.reason}"
     assert len(synth.sockets) == 2, "the monitor kept redialling after giving up"
+
+
+@pytest.mark.parametrize("code", [1002, 1011, 1012, 1013, 1014])
+async def test_a_provider_failing_or_restarting_keeps_being_redialled(instant_sleep, code):
+    synth = Redialling([Socket(Close(code, "service restart")) for _ in range(5)] + [Socket(OPEN)])
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(synth.monitor_connection(), timeout=0.05)
+
+    assert synth.connection_error is None
+    assert synth.sockets == [], "the monitor stopped redialling"
 
 
 @pytest.mark.parametrize(
     "sockets",
     [
-        [Socket(Close(1011, "internal error")), Socket(None), Socket(Close(1011, "internal error")), Socket(OPEN)],
+        [Socket(INVALID_KEY), Socket(INVALID_KEY), Socket(None), Socket(INVALID_KEY), Socket(OPEN)],
+        [Socket(INVALID_KEY), Socket(INVALID_KEY), Socket(Close(1012, "")), Socket(INVALID_KEY), Socket(OPEN)],
         [Socket(Close(1008, "idle timeout"), open_ticks=1) for _ in range(4)] + [Socket(OPEN)],
-        [Socket(Close(1011, ""), closed_by_us=True) for _ in range(4)] + [Socket(OPEN)],
+        [Socket(INVALID_KEY, closed_by_us=True) for _ in range(4)] + [Socket(OPEN)],
         [Socket(Close(1005, "")) for _ in range(4)] + [Socket(OPEN)],
     ],
-    ids=["error close between healthy sockets", "idle closes of sockets that served", "our own close", "empty close"],
+    ids=[
+        "rejections broken by a dropped socket",
+        "rejections broken by a restart",
+        "idle closes of sockets that served",
+        "our own close",
+        "empty close",
+    ],
 )
 async def test_closes_that_are_not_a_rejection_keep_the_call(instant_sleep, sockets):
     synth = Redialling(sockets)
