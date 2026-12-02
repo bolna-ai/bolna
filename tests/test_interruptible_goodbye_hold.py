@@ -257,12 +257,17 @@ async def _goodbye_call(
     eager_transcriber=False,
     synthesizing=False,
     reports_speech_end=False,
+    finalizes_at_pauses=True,
     speaking_before_goodbye=False,
 ):
-    """Play a goodbye while the caller follows script, a list of (seconds from goodbye start, event)."""
+    """Play a goodbye while the caller follows script, a list of (seconds from goodbye start, event).
+
+    The transcriber is Deepgram nova unless told otherwise: its finals can land at a pause, with UtteranceEnd after.
+    """
     tm = _task_manager()
     # Sarvam and OpenAI close every speech start with an end, and can deliver the words after it.
     tm.tools["transcriber"].reports_speech_end = reports_speech_end
+    tm.tools["transcriber"].finalizes_at_pauses = finalizes_at_pauses
     if synthesizing:
         # The goodbye's next sentence is still being synthesized after the queued audio has played.
         tm._turn_audio_flushed.clear()
@@ -357,7 +362,7 @@ async def test_a_closing_reply_too_short_to_barge_in_lets_the_hangup_proceed():
         [
             (PLAYOUT_S - 0.15, SPEECH_STARTED),
             (PLAYOUT_S + 0.1, _interim("okay")),
-            (PLAYOUT_S + 0.25, _final("okay bye")),
+            (PLAYOUT_S + 0.25, _final("okay thanks")),
             (PLAYOUT_S + 0.45, SPEECH_ENDED),
         ],
     )
@@ -368,9 +373,10 @@ async def test_a_closing_reply_too_short_to_barge_in_lets_the_hangup_proceed():
     assert PLAYOUT_S + 0.45 <= call.armed_s < PLAYOUT_S + 0.45 + PROMPT_S
 
 
-@pytest.mark.parametrize("reply", ["bye", "Bye.", "okay bye"])
-async def test_a_sign_off_over_the_goodbye_lets_the_hangup_proceed(reply):
-    # Deepgram sends lowercase text without punctuation, so its "bye" is exactly a stop phrase; others punctuate.
+@pytest.mark.parametrize("reply", ["bye", " bye", "Bye.", "okay bye", "Okay, bye."])
+async def test_a_sign_off_over_the_goodbye_hangs_up_at_its_final(reply):
+    # Deepgram sends lowercase text without punctuation, so its "bye" is exactly a stop phrase; Soniox writes "Bye.".
+    # A sign-off is the caller's whole reply, so the hangup does not wait for UtteranceEnd.
     call = await _goodbye_call(
         "end_call",
         [
@@ -383,7 +389,20 @@ async def test_a_sign_off_over_the_goodbye_lets_the_hangup_proceed(reply):
 
     assert not call.resumed
     assert call.tm.turns == []
-    assert PLAYOUT_S + 0.4 <= call.armed_s < PLAYOUT_S + 0.4 + PROMPT_S
+    assert PLAYOUT_S + 0.2 <= call.armed_s < PLAYOUT_S + 0.2 + PROMPT_S
+
+
+async def test_a_short_reply_on_a_transcriber_whose_finals_end_the_speech_hangs_up_at_its_final():
+    # Soniox starts speech with its first token and sends no speech end after a final: there is nothing to wait for.
+    call = await _goodbye_call(
+        "end_call",
+        [(PLAYOUT_S - 0.1, SPEECH_STARTED), (PLAYOUT_S - 0.1, _interim("Okay.")), (PLAYOUT_S + 0.2, _final("Okay."))],
+        finalizes_at_pauses=False,
+    )
+
+    assert not call.resumed
+    assert call.tm.turns == []
+    assert PLAYOUT_S + 0.2 <= call.armed_s < PLAYOUT_S + 0.2 + PROMPT_S
 
 
 @pytest.mark.parametrize("words", ["wait", "hold on", "wait I have one more question"])
@@ -399,8 +418,8 @@ async def test_a_closing_reply_ends_the_hold_on_a_bare_speech_ended():
         "end_call",
         [
             (PLAYOUT_S - 0.15, SPEECH_STARTED),
-            (PLAYOUT_S + 0.1, _interim("okay bye")),
-            (PLAYOUT_S + 0.15, _final("okay bye")),
+            (PLAYOUT_S + 0.1, _interim("okay thanks")),
+            (PLAYOUT_S + 0.15, _final("okay thanks")),
             (PLAYOUT_S + 0.35, BARE_SPEECH_ENDED),
         ],
     )
@@ -422,14 +441,14 @@ async def test_a_closing_reply_ends_the_hold_at_once_when_no_speech_was_reported
 
 
 async def test_a_closing_reply_over_speech_never_reported_ended_holds_until_stale():
-    # Deepgram's UtteranceEnd can carry the final and send no speech_ended after it. The final may still be a pause
-    # inside a longer sentence, so the hold lasts until the input goes stale.
+    # Deepgram's UtteranceEnd can carry the final and send no speech_ended after it. A final that is not a sign-off
+    # may still be a pause inside a longer sentence, so the hold lasts until the input goes stale.
     call = await _goodbye_call(
         "end_call",
         [
             (PLAYOUT_S - 0.15, SPEECH_STARTED),
             (PLAYOUT_S + 0.1, _interim("okay")),
-            (PLAYOUT_S + 0.25, _final("okay bye")),
+            (PLAYOUT_S + 0.25, _final("okay thanks")),
         ],
     )
 
@@ -672,6 +691,22 @@ async def test_a_closing_reply_finalized_before_its_speech_ended_waits_for_trail
         "end_call",
         [
             (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.1, _interim("okay thanks")),
+            (PLAYOUT_S + 0.1, _final("okay thanks")),
+            (PLAYOUT_S + 0.3, BARE_SPEECH_ENDED),
+        ],
+        reports_speech_end=True,
+    )
+
+    assert not call.resumed
+    assert PLAYOUT_S + 0.3 + STALE_S <= call.armed_s < PLAYOUT_S + 0.3 + STALE_S + PROMPT_S
+
+
+async def test_a_sign_off_finalized_before_its_speech_ended_hangs_up_at_its_final():
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
             (PLAYOUT_S + 0.1, _interim("okay bye")),
             (PLAYOUT_S + 0.1, _final("okay bye")),
             (PLAYOUT_S + 0.3, BARE_SPEECH_ENDED),
@@ -680,7 +715,26 @@ async def test_a_closing_reply_finalized_before_its_speech_ended_waits_for_trail
     )
 
     assert not call.resumed
-    assert PLAYOUT_S + 0.3 + STALE_S <= call.armed_s < PLAYOUT_S + 0.3 + STALE_S + PROMPT_S
+    assert PLAYOUT_S + 0.1 <= call.armed_s < PLAYOUT_S + 0.1 + PROMPT_S
+
+
+async def test_an_openai_sign_off_hangs_up_once_transcribed():
+    # OpenAI ends speech at its commit; the interims carry the utterance so far and the final follows.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S + 0.1, SPEECH_ENDED),
+            (PLAYOUT_S + 0.3, _interim("Okay")),
+            (PLAYOUT_S + 0.35, _interim("Okay, bye")),
+            (PLAYOUT_S + 0.6, _final("Okay, bye.")),
+        ],
+        reports_speech_end=True,
+    )
+
+    assert not call.resumed
+    assert call.tm.turns == []
+    assert PLAYOUT_S + 0.6 <= call.armed_s < PLAYOUT_S + 0.6 + PROMPT_S
 
 
 async def test_open_speech_on_a_transcriber_that_never_reports_its_end_goes_stale():
