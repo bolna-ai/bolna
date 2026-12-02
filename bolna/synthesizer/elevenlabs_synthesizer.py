@@ -14,6 +14,7 @@ import websockets
 
 from .stream_synthesizer import StreamSynthesizer
 from bolna.constants import ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES, ELEVENLABS_MAX_PRONUNCIATION_DICTIONARIES
+from bolna.helpers.elevenlabs_host import elevenlabs_api_host
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, resample
@@ -134,7 +135,7 @@ class ElevenlabsBase(StreamSynthesizer):
         if self.caching:
             self.cache = InmemoryScalarCache()
 
-        self.elevenlabs_host = os.getenv("ELEVENLABS_API_HOST", "api.elevenlabs.io")
+        self.elevenlabs_host = elevenlabs_api_host(kwargs.get("elevenlabs_host"), synthesizer_key)
         # Set from the x-trace-id response header on connect; both sockets log against it.
         self.ws_trace_id = None
         if self.use_mulaw:
