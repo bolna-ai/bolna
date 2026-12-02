@@ -9,7 +9,7 @@ logger = configure_logger(__name__)
 
 DEFAULT_ELEVENLABS_API_HOST = "api.elevenlabs.io"
 # The global host or a data-residency one such as api.in.residency.elevenlabs.io, with nothing before or after it.
-_ELEVENLABS_API_HOST = re.compile(r"api(?:\.[a-z]+\.residency)?\.elevenlabs\.io")
+ELEVENLABS_API_HOST_PATTERN = re.compile(r"api(?:\.[a-z]+\.residency)?\.elevenlabs\.io")
 
 
 def elevenlabs_api_host(call_host, call_key):
@@ -18,7 +18,7 @@ def elevenlabs_api_host(call_host, call_key):
     # The deployment's key stays on the configured host.
     if not call_host or call_key is None:
         return configured
-    if not isinstance(call_host, str) or not _ELEVENLABS_API_HOST.fullmatch(call_host):
+    if not isinstance(call_host, str) or not ELEVENLABS_API_HOST_PATTERN.fullmatch(call_host):
         logger.warning(f"Ignoring per-call ElevenLabs host {call_host!r:.120}: not an ElevenLabs API host")
         return configured
     return call_host
