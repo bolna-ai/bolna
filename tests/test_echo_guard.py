@@ -25,6 +25,9 @@ PITCH = "You had bought the Multi Active Roll-On from us. How are you liking it?
         # ASR writes Latin names in Devanagari and normalises हूँ -> हूं
         ("नमस्ते मैं नेहा हूं", "नमस्ते, मैं Neha हूँ, Monamaar से।"),
         ("क्या मैं प्रतिभा जी से बात", "क्या मैं Pratibha जी से बात कर रही हूँ?"),
+        # interim cut mid-word, seen on staging: "suit" for "suitable"
+        ("please suggest a suit", "No problem, please suggest a suitable date and time for the callback."),
+        ("please sugg", "No problem, please suggest a suitable date and time for the callback."),
     ],
 )
 def test_echo_of_agent_speech_scores_high(heard, spoken):
@@ -39,6 +42,7 @@ def test_echo_of_agent_speech_scores_high(heard, spoken):
         ("i haven't used it yet actually", PITCH),
         ("कल शाम को call कीजिए", "कोई बात नहीं, आपसे कब बात हो सकती है?"),
         ("why are you calling me again", PITCH),
+        ("no wait stop", "Please wait while I check that for you."),
         ("हां बोलिए मैं प्रतिभा हूं", "नमस्ते, मैं Neha हूँ, Monamaar से। क्या मैं Pratibha जी से बात कर रही हूँ?"),
     ],
 )

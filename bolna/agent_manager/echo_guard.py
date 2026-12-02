@@ -84,7 +84,16 @@ def echo_score(heard: str, spoken: str) -> float:
     n = 2 if len(heard_tokens) < 4 else 3
     spoken_keys = set().union(*_gram_keys(spoken_tokens, n, as_heard=False) or [set()])
     heard_keys = _gram_keys(heard_tokens, n, as_heard=True)
-    return sum(1 for keys in heard_keys if keys & spoken_keys) / len(heard_keys)
+    hits = sum(1 for keys in heard_keys if keys & spoken_keys)
+    # An interim often stops mid-word ("suit" for "suitable"): its last word may match as a prefix.
+    if not heard_keys[-1] & spoken_keys:
+        *head, tail = heard_tokens[-n:]
+        if len(tail) >= 2 and any(
+            spoken_tokens[i : i + n - 1] == head and spoken_tokens[i + n - 1].startswith(tail)
+            for i in range(len(spoken_tokens) - n + 1)
+        ):
+            hits += 1
+    return hits / len(heard_keys)
 
 
 class EchoGuard:
