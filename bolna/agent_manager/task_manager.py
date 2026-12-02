@@ -8454,6 +8454,7 @@ class TaskManager(BaseManager):
             "llm_start_time": time.time(),
         }
         text = ""
+        text_ended = False
         input_tokens = output_tokens = reasoning_tokens = cached_tokens = None
         overflowed = False
         latency_info = None
@@ -8461,7 +8462,8 @@ class TaskManager(BaseManager):
             if isinstance(llm_message, dict):
                 # pre-call request logs / routing info — irrelevant to speculation
                 continue
-            if getattr(llm_message, "is_function_call", False):
+            # The tool's filler arrives first as an end-of-stream text chunk, before the call itself.
+            if getattr(llm_message, "is_function_call", False) or getattr(llm_message, "function_name", None):
                 logger.info("LanguageSwitcher: speculative follow-up wants a tool call — aborting speculation")
                 return "", None
             if getattr(llm_message, "input_tokens", None) is not None:
@@ -8476,10 +8478,10 @@ class TaskManager(BaseManager):
                 overflowed = True
             if getattr(llm_message, "latency", None):
                 latency_info = llm_message.latency
-            if llm_message.data:
+            if llm_message.data and not text_ended:
                 text += " " + llm_message.data
-            if llm_message.end_of_stream:
-                break
+            # Text spoken before a tool call also ends with end_of_stream, so read on until the stream ends.
+            text_ended = text_ended or llm_message.end_of_stream
         text = text.strip()
         if not text:
             return "", None
