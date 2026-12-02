@@ -3000,8 +3000,10 @@ class TaskManager(BaseManager):
             "audio_playing": input_tool.is_audio_being_played_to_user() if input_tool is not None else False,
             "pending_marks": self._has_interruptible_mark_activity(),
             "pending_sequences": self.interruption_manager.has_pending_responses_excluding(exclude_sequence_id),
+            # A goodbye plays out and commits its disconnect in _end_call_hangup_task, after its generation returned.
             "pending_generation": (self.llm_task is not None and not self.llm_task.done())
-            or (self.execute_function_call_task is not None and not self.execute_function_call_task.done()),
+            or (self.execute_function_call_task is not None and not self.execute_function_call_task.done())
+            or (self._end_call_hangup_task is not None and not self._end_call_hangup_task.done()),
             "held_goodbye": self._goodbye_held is True,
         }
 
@@ -4086,9 +4088,8 @@ class TaskManager(BaseManager):
                 tool_name=called_fun,
             )
 
-            await self.__hang_up_after_goodbye(
-                "end_call", self.__speak_end_call_goodbye(textual_response, meta_info, next_step)
-            )
+            await self.__speak_end_call_goodbye(textual_response, meta_info, next_step)
+            self.__detach_goodbye_hangup("end_call")
             return
 
         if called_fun.startswith("transfer_call"):
@@ -5149,7 +5150,8 @@ class TaskManager(BaseManager):
                 self.rag_latencies["turn_latencies"].append(rag_latency)
 
         if meta_info.pop(HANGUP_AFTER_REPLY, False):
-            await self.__hang_up_after_reply()
+            self.__enter_reply_hangup()
+            self.__detach_goodbye_hangup("end node")
 
     def _append_eager_llm_stub(self, meta_info):
         """Record an LLM turn's start immediately (sequence_id/turn_id/asr_turn_id/llm_start_ms)
@@ -5356,12 +5358,10 @@ class TaskManager(BaseManager):
             raise
         if ends_call:
             self.__enter_reply_hangup()
-            # Detached so a long clip's playout is not held to the generation timeout.
-            self._end_call_hangup_task = asyncio.create_task(self.__hang_up_after_goodbye("end node"))
-            self._end_call_hangup_task.add_done_callback(self.__log_detached_hangup_exception)
+            self.__detach_goodbye_hangup("end node")
 
     async def __hang_up_after_reply(self):
-        """End the call once a graph end node's closing reply has played, as end_call does after its goodbye."""
+        """End the call once a graph opening node's message has played, as end_call does after its goodbye."""
         self.__enter_reply_hangup()
         await self.__hang_up_after_goodbye("end node")
 
@@ -5379,25 +5379,35 @@ class TaskManager(BaseManager):
 
     async def __speak_end_call_goodbye(self, textual_response, meta_info, next_step):
         # A goodbye sent with the tool call has already been streamed to TTS; otherwise the LLM writes one.
-        if not textual_response:
-            messages = self.conversation_history.get_copy()
-            convert_to_request_log(
-                format_messages(messages, True),
-                meta_info,
-                self.llm_config["model"],
-                "llm",
-                direction="request",
-                run_id=self.run_id,
-            )
-            followup_meta_info = self._spawn_followup_meta_info(meta_info)
-            await self.__do_llm_generation(messages, followup_meta_info, next_step, should_trigger_function_call=False)
+        try:
+            if not textual_response:
+                messages = self.conversation_history.get_copy()
+                convert_to_request_log(
+                    format_messages(messages, True),
+                    meta_info,
+                    self.llm_config["model"],
+                    "llm",
+                    direction="request",
+                    run_id=self.run_id,
+                )
+                followup_meta_info = self._spawn_followup_meta_info(meta_info)
+                await self.__do_llm_generation(
+                    messages, followup_meta_info, next_step, should_trigger_function_call=False
+                )
+        except BaseException:
+            # No goodbye is left to barge into.
+            self._hangup_interruptible_window = False
+            raise
         self._enter_hangup_state()
 
-    async def __hang_up_after_goodbye(self, source, speak_goodbye=None):
+    def __detach_goodbye_hangup(self, source):
+        """Run __hang_up_after_goodbye in its own task, so the playout is not held to the generation timeout."""
+        self._end_call_hangup_task = asyncio.create_task(self.__hang_up_after_goodbye(source))
+        self._end_call_hangup_task.add_done_callback(self.__log_detached_hangup_exception)
+
+    async def __hang_up_after_goodbye(self, source):
         """Play the goodbye out, then commit the disconnect; the barge-in window stays open until that commit."""
         try:
-            if speak_goodbye is not None:
-                await speak_goodbye
             waited_from = time.time()
             await self.wait_for_current_message()
             await self.__hold_for_goodbye_caller(waited_from)
@@ -5456,12 +5466,10 @@ class TaskManager(BaseManager):
     def __arm_end_call_teardown(self):
         self.hangup_detail = HangupReason.END_CALL_TOOL
         self.call_hangup_message_config = None
-        # Detached, not awaited: this call site runs inside __do_llm_generation's own
-        # LLM_GENERATION_TIMEOUT_S window (the end_call tool is handled here, mid-generation).
-        # process_call_hangup's teardown (goodbye playout wait, hangup-chunk wait,
-        # stop_handler) can legitimately take longer than that and must not be cancelled
-        # mid-way - same failure mode as BOLNA-2563, reached via the end_call tool instead
-        # of the hangup-decision check. Held on self, not _usage_tasks, so a reference
+        # Detached, not awaited: process_call_hangup's teardown (goodbye playout wait, hangup-chunk
+        # wait, stop_handler) can legitimately take a long time and must not be cancelled mid-way
+        # with the task that armed it - same failure mode as BOLNA-2563, reached via a goodbye
+        # instead of the hangup-decision check. Held on self, not _usage_tasks, so a reference
         # survives (see _usage_tasks' own comment) without an unrelated cleanup sweep
         # ever cancelling this specific task. Done callback so a raised exception doesn't
         # just vanish with the task (mirrors _s2s_on_task_done, same reasoning).
@@ -7799,7 +7807,8 @@ class TaskManager(BaseManager):
         held_gate = self.lid_playback_gate
         if held_gate is not None:
             self.__release_lid_playback_gate(held_gate, "decided", clear=False)
-        if self.function_call_in_flight:
+        # A goodbye that ends the call is meant to play out as well, an end_call one after its tool call returned.
+        if self.function_call_in_flight or self._end_call_in_progress is True:
             # Not truncating: this reply is meant to keep playing, so open the gate now.
             self.lid_playback_gate = None
             logger.info("LanguageSwitcher: in-flight function call — switching in parallel, not truncating the action")
@@ -10697,6 +10706,12 @@ class TaskManager(BaseManager):
 
                 tasks_to_cancel.append(process_task_cancellation(self.output_task, "output_task"))
                 tasks_to_cancel.append(process_task_cancellation(self.hangup_task, "hangup_task"))
+                # A goodbye still playing out ends with the call. Once process_call_hangup runs, this holds
+                # that teardown instead, which outlives run().
+                if not self._hangup_processing:
+                    tasks_to_cancel.append(
+                        process_task_cancellation(self._end_call_hangup_task, "end_call_hangup_task")
+                    )
                 tasks_to_cancel.append(process_task_cancellation(self.backchanneling_task, "backchanneling_task"))
                 # tasks_to_cancel.append(process_task_cancellation(self.initial_silence_task, 'initial_silence_task'))
                 tasks_to_cancel.append(process_task_cancellation(self.first_message_task, "first_message_task"))

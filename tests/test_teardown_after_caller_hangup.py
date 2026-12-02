@@ -168,6 +168,8 @@ async def test_a_caller_hanging_up_during_the_end_call_goodbye_is_not_recorded_a
         await asyncio.sleep(0.05)
         input_handler._end_input_stream("plivo")
         await asyncio.wait_for(end_call, timeout=1)
+        # The goodbye plays out in its own task.
+        await asyncio.wait_for(task_manager._end_call_hangup_task, timeout=1)
     await asyncio.sleep(0)
 
     task_manager.process_call_hangup.assert_not_awaited()

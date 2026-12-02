@@ -14,6 +14,7 @@ import pytest
 
 from bolna.agent_manager.interruption_manager import InterruptionManager
 from bolna.agent_manager.task_manager import TaskManager
+from bolna.constants import HANGUP_AFTER_REPLY
 from bolna.helpers.mark_event_meta_data import MarkEventMetaData
 
 CHUNKS = 6
@@ -227,9 +228,22 @@ async def _caller(tm, t0, script):
             await tm.transcriber_output_queue.put({"data": data, "meta_info": {"io": "plivo", "sequence_id": 1}})
 
 
-async def _goodbye_call(path, script=(), acked=True, generation_s=0.0, chunks=CHUNKS, eager_transcriber=False):
+async def goodbye_finished(tm, goodbye):
+    """The goodbye step returned, and the playout it detached, as end_call does, committed or was cancelled."""
+    await goodbye
+    detached = tm._end_call_hangup_task
+    if detached is not None:
+        await asyncio.gather(detached, return_exceptions=True)
+
+
+async def _goodbye_call(
+    path, script=(), acked=True, generation_s=0.0, chunks=CHUNKS, eager_transcriber=False, synthesizing=False
+):
     """Play a goodbye while the caller follows script, a list of (seconds from goodbye start, event)."""
     tm = _task_manager()
+    if synthesizing:
+        # The goodbye's next sentence is still being synthesized after the queued audio has played.
+        tm._turn_audio_flushed.clear()
     if eager_transcriber:
         tm.tools["transcriber"].eager_end_of_turn = True
         tm._run_llm_task = AsyncMock()
@@ -243,7 +257,7 @@ async def _goodbye_call(path, script=(), acked=True, generation_s=0.0, chunks=CH
     player = asyncio.create_task(_play_out(tm, mark_ids)) if acked else None
     caller = asyncio.create_task(_caller(tm, t0, script))
     try:
-        await asyncio.wait_for(goodbye, timeout=GRACE_S + PLAYOUT_S + 2)
+        await asyncio.wait_for(goodbye_finished(tm, goodbye), timeout=GRACE_S + PLAYOUT_S + 2)
         played_at = await player if player else None
         await caller
         await asyncio.sleep(0.05)  # let the listener drain what the caller said last
@@ -427,3 +441,94 @@ async def test_speech_while_the_goodbye_is_generated_still_holds_it():
 
     assert call.resumed
     assert call.armed_s is None
+
+
+# ------------------------------------------------------------------ the goodbye plays out in its own task
+
+
+def closing_turn(path):
+    """The LLM turn that ends the call: an end_call tool call sent with its goodbye, or a graph end node's reply."""
+
+    async def end_call_tool_call(messages, synthesize=True, meta_info=None, **kwargs):
+        resp = {
+            "url": None,
+            "method": None,
+            "param": None,
+            "api_token": None,
+            "headers": None,
+            "model_args": None,
+            "meta_info": meta_info,
+            "called_fun": "end_call",
+            "textual_response": "Thanks for calling, goodbye!",
+            "model_response": [],
+            "tool_call_id": "tc",
+        }
+        yield SimpleNamespace(
+            data=SimpleNamespace(called_fun="end_call", url=None, method=None, model_extra={}, model_dump=lambda: resp),
+            end_of_stream=True,
+            latency=None,
+            is_function_call=True,
+            function_name="end_call",
+            function_message=None,
+            input_tokens=None,
+            output_tokens=None,
+            reasoning_tokens=None,
+            cached_tokens=None,
+            overflowed=False,
+            reasoning_content=None,
+        )
+
+    async def end_node_reply(messages, synthesize=True, meta_info=None, **kwargs):
+        # The reply's audio is already queued; the graph agent flags the node as one that ends the call.
+        meta_info[HANGUP_AFTER_REPLY] = True
+        for chunk in ():
+            yield chunk
+
+    return end_call_tool_call if path == "end_call" else end_node_reply
+
+
+@pytest.mark.parametrize("path", PATHS)
+async def test_the_goodbye_plays_out_past_the_generation_timeout(path, monkeypatch):
+    # A slow LLM turn leaves little of the generation timeout for the goodbye, whose playout must not count against it.
+    monkeypatch.setattr("bolna.agent_manager.task_manager.LLM_GENERATION_TIMEOUT_S", PLAYOUT_S / 2)
+    tm = _task_manager()
+    tm.turn_based_conversation = False
+    tm.language = "en"
+    tm.llm_config = {"model": "m"}
+    tm.llm_latencies = SimpleNamespace(turn_latencies=[])
+    tm.non_fatal_llm_error_events = []
+    tm.prompt_transcript_due = lambda speculative=False: False
+    tm._inject_language_instruction = lambda messages: messages
+    tm._TaskManager__store_into_history = MagicMock()
+    tm.tools["llm_agent"] = SimpleNamespace(generate=closing_turn(path))
+    mark_ids = _queue_goodbye(tm, CHUNKS)
+    t0 = time.monotonic()
+    player = asyncio.create_task(_play_out(tm, mark_ids))
+
+    await tm._TaskManager__do_llm_generation([], {"turn_id": 1, "response_uid": "u", "sequence_id": 1}, "synthesizer")
+    await asyncio.wait_for(tm._end_call_hangup_task, timeout=PLAYOUT_S + GRACE_S)
+    played_s = await player - t0
+
+    assert tm.armed_at, "the goodbye never committed its disconnect"
+    assert played_s <= tm.armed_at[0] - t0 < played_s + PROMPT_S
+
+
+async def test_a_reply_while_the_goodbye_waits_on_its_next_sentence_still_barges_in():
+    # The queued audio has played and nothing is playing, but the goodbye is not over.
+    call = await _goodbye_call(
+        "end_call", [(PLAYOUT_S + 0.1, _final("hold on I need one more thing"))], synthesizing=True
+    )
+
+    assert call.resumed
+    assert call.armed_s is None
+
+
+async def test_a_language_switch_decided_during_the_goodbye_does_not_cut_it(language_switch_tm):
+    # Decided for the caller's last turn, it lands on the goodbye that turn led to.
+    tm = language_switch_tm()
+    tm._end_call_in_progress = True
+
+    await TaskManager._TaskManager__run_language_switch(tm, "garbled hi", {"sequence_id": 1}, "hi")
+
+    tm._TaskManager__cleanup_downstream_tasks.assert_not_awaited()
+    tm.switch_language.assert_awaited_once()
