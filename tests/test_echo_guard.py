@@ -28,6 +28,8 @@ PITCH = "You had bought the Multi Active Roll-On from us. How are you liking it?
         # interim cut mid-word, seen on staging: "suit" for "suitable"
         ("please suggest a suit", "No problem, please suggest a suitable date and time for the callback."),
         ("please sugg", "No problem, please suggest a suitable date and time for the callback."),
+        # welcome echo seen on staging: ASR misspelt the name and the brand
+        ("hi ria this is a demo call for bola's voice ai", "Hi Riya, this is a Demo call for Bolna's voice AI. Ready to get started?"),
     ],
 )
 def test_echo_of_agent_speech_scores_high(heard, spoken):
@@ -43,6 +45,10 @@ def test_echo_of_agent_speech_scores_high(heard, spoken):
         ("कल शाम को call कीजिए", "कोई बात नहीं, आपसे कब बात हो सकती है?"),
         ("why are you calling me again", PITCH),
         ("no wait stop", "Please wait while I check that for you."),
+        # near-misses are allowed only on names, not on common words ("orders" / "order")
+        ("i would like to place orders", "Would you like to place the order now?"),
+        # a two-letter fragment is too weak to count as a cut word ("so" / "something"), seen in replay
+        ("and so", "I can help with that and something else too."),
         ("हां बोलिए मैं प्रतिभा हूं", "नमस्ते, मैं Neha हूँ, Monamaar से। क्या मैं Pratibha जी से बात कर रही हूँ?"),
     ],
 )
@@ -78,11 +84,18 @@ def test_new_user_turn_forgets_previous_reply():
     assert guard.score("cash on delivery") == 0.0
 
 
-def _tm(playing, echo_utterance=False):
+def _tm(playing, echo_utterance=False, played_ago_s=None, reply=INTRO):
+    import time
+
     guard = EchoGuard(enabled=True)
-    guard.note_agent_text(INTRO)
+    guard.note_agent_text(reply)
     return SimpleNamespace(
-        tools={"input": SimpleNamespace(is_audio_being_played_to_user=lambda: playing)},
+        tools={
+            "input": SimpleNamespace(
+                is_audio_being_played_to_user=lambda: playing,
+                last_final_chunk_played_ts=None if played_ago_s is None else time.time() - played_ago_s,
+            )
+        },
         interruption_manager=SimpleNamespace(echo_guard=guard),
         _echo_utterance=echo_utterance,
     )
@@ -184,3 +197,27 @@ def test_echo_interim_after_welcome_does_not_barge_in():
     asyncio.run(_feed(tm, "hello am i speaking with riya"))
     tm._TaskManager__cleanup_downstream_tasks.assert_not_awaited()
     assert tm._echo_utterance is True
+
+
+WELCOME = "Hi Riya, this is a Demo call for Bolna's voice AI. Ready to get started?"
+OPTIONS = "Your total is four hundred rupees. Would you like prepaid or cash on delivery?"
+
+
+def test_tail_echo_just_after_playback_is_echo():
+    tm = _tm(playing=False, played_ago_s=0.6, reply=WELCOME)
+    assert TaskManager._is_agent_echo(tm, "ready to get started") is True
+
+
+def test_short_answer_repeating_the_options_is_never_echo():
+    tm = _tm(playing=False, played_ago_s=0.6, reply=OPTIONS)
+    assert TaskManager._is_agent_echo(tm, "cash on delivery") is False
+
+
+def test_after_playback_only_the_replys_last_words_count():
+    tm = _tm(playing=False, played_ago_s=0.6, reply=OPTIONS)
+    assert TaskManager._is_agent_echo(tm, "your total is four hundred") is False
+
+
+def test_tail_window_closes():
+    tm = _tm(playing=False, played_ago_s=3.0, reply=WELCOME)
+    assert TaskManager._is_agent_echo(tm, "ready to get started") is False
