@@ -301,6 +301,38 @@ async def test_cartesia_rejecting_a_deleted_dictionary_on_every_message_keeps_th
     tm.record_non_fatal_synthesizer_error.assert_called_once()
 
 
+async def test_cartesia_rejection_mentioning_pronunciation_after_a_dropped_dictionary_ends_the_call():
+    synth = CartesiaSynthesizer(
+        voice_id="v",
+        voice="v",
+        synthesizer_key="test-key",
+        stream=True,
+        task_manager_instance=MagicMock(),
+        pronunciation_dict_id="pdict_1",
+    )
+    dictionary_rejection = {
+        "type": "error",
+        "context_id": "ctx-1",
+        "status_code": 404,
+        "done": True,
+        "error": "Pronunciation dictionary not found",
+    }
+    unrelated = {
+        "type": "error",
+        "context_id": "ctx-2",
+        "status_code": 404,
+        "done": True,
+        "error": "Voice not found for this pronunciation request",
+    }
+
+    chunks = await received(synth, [dictionary_rejection, unrelated])
+
+    assert chunks == [b"\x00"]
+    assert (
+        synth.connection_error == "Cartesia rejected the request (404): Voice not found for this pronunciation request"
+    )
+
+
 def deepgram():
     return DeepgramSynthesizer(voice_id="aura-2-thalia-en", voice="Thalia", synthesizer_key="test-key", stream=True)
 

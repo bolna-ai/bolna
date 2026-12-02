@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import time
 import uuid
 
@@ -18,6 +19,9 @@ from bolna.helpers.utils import cartesia_supports_pronunciation_dict
 
 
 logger = configure_logger(__name__)
+
+# Cartesia's errors about the pronunciation dictionary name it, in prose or by its field.
+DICTIONARY_ERROR = re.compile(r"pronunciation[ _]dict", re.IGNORECASE)
 
 
 class CartesiaSynthesizer(StreamSynthesizer):
@@ -217,7 +221,7 @@ class CartesiaSynthesizer(StreamSynthesizer):
     def _drop_rejected_dictionary(self, error) -> bool:
         """True when Cartesia rejected the pronunciation dictionary, e.g. deleted after the save; later requests go without it."""
         dictionary_id = self.pronunciation_dict_id or self._rejected_pronunciation_dict_id
-        if not (dictionary_id and "pronunciation" in str(error).lower()):
+        if not (dictionary_id and DICTIONARY_ERROR.search(str(error))):
             return False
         if self.pronunciation_dict_id:
             logger.error(f"Cartesia rejected pronunciation dictionary {dictionary_id}: {error}")
