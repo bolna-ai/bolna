@@ -42,6 +42,24 @@ def test_a_single_deliberate_word_still_interrupts():
         assert not im.is_false_interruption(1, phrase, PLAYING, WELCOME_DONE)
 
 
+def test_a_sign_off_over_a_goodbye_is_not_a_stop_phrase():
+    """Over the agent's goodbye, "bye" answers it: it needs the word threshold like any other short reply."""
+    im = _im()
+    assert not im.should_trigger_interruption(1, "bye", PLAYING, WELCOME_DONE, over_goodbye=True)
+    assert im.is_false_interruption(1, "bye", PLAYING, WELCOME_DONE, over_goodbye=True)
+    assert not im.should_trigger_interruption(1, " bye", PLAYING, WELCOME_DONE, over_goodbye=True)
+    for phrase in ("wait", "stop", "hold on"):
+        assert im.should_trigger_interruption(1, phrase, PLAYING, WELCOME_DONE, over_goodbye=True)
+        assert not im.is_false_interruption(1, phrase, PLAYING, WELCOME_DONE, over_goodbye=True)
+
+
+def test_a_sign_off_is_recognised_whatever_its_casing_and_punctuation():
+    for reply in ("bye", " bye", "Bye.", "okay bye", "Okay, bye!", "thanks, goodbye", "bye bye"):
+        assert InterruptionManager.is_sign_off(reply), reply
+    for reply in ("wait", "bye, actually one more thing", "okay thanks", ""):
+        assert not InterruptionManager.is_sign_off(reply), reply
+
+
 def test_deliberate_word_matches_despite_surrounding_whitespace():
     im = _im()
     assert im.should_trigger_interruption(1, "  stop  ", PLAYING, WELCOME_DONE)

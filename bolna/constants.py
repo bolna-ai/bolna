@@ -141,6 +141,9 @@ REGEN_SETTLE_EXCLUDED_TRANSCRIBERS = ("deepgram",)
 # Past this much with no new words from the caller, callee_speaking is stale and held audio ships.
 # Deepgram closes a healthy turn within utterance_end_ms (1s floor), so a real speaker stays inside it.
 STUCK_AUDIO_GATE_RELEASE_S = 2.0
+# Longest a goodbye's disconnect waits past playout on caller speech that has produced no words: line noise
+# opens voice activity too. Covers a sentence begun near the end of the goodbye whose words follow its end.
+GOODBYE_WORDLESS_HOLD_S = 5.0
 
 # Above __await_stream_sid's own 10s timeout, so that path is what ends the call.
 S2S_STREAM_SID_TIMEOUT_S = 12.0
@@ -253,6 +256,9 @@ ACCIDENTAL_INTERRUPTION_PHRASES = [
     "stop there",
     "stop speaking",
 ]
+# Words that answer a goodbye rather than stop it. Said over one they need the word threshold to barge in, and a
+# short reply ending in one is the caller's whole reply.
+GOODBYE_SIGN_OFF_WORDS = {"bye", "goodbye"}
 
 PRE_FUNCTION_CALL_MESSAGE = {
     "en": "Just give me a moment, I'll be back with you.",

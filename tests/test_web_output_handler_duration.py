@@ -81,6 +81,6 @@ def test_end_of_stream_sentinel_reports_no_duration():
 
 
 def test_mark_carries_sent_ts_like_telephony():
-    # wait_for_current_message and the ack/latency paths all filter on sent_ts.
+    # The ack/latency paths filter on sent_ts.
     _, mark, _ = _run()
     assert all(m["sent_ts"] > 0 for m in mark.get_chunk_marks())

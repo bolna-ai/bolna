@@ -123,39 +123,63 @@ async def test_never_cancels_the_current_task():
     assert not current.cancelled()
 
 
-async def test_window_closes_even_when_the_goodbye_raises(monkeypatch):
-    # A latched-open window disables the function_call_in_flight defer for the rest of the call.
+def goodbye_target(monkeypatch):
     monkeypatch.setattr("bolna.agent_manager.task_manager.convert_to_request_log", lambda *a, **k: None)
-
     tm = TaskManager.__new__(TaskManager)
     tm.check_if_user_online = True
     tm.interruptible_hangup_message = True
     tm._hangup_interruptible_window = False
     tm._hangup_cancelled = False
     tm._end_call_in_progress = False
+    tm._end_call_hangup_task = None
+    tm.tools = {}
     tm.run_id = "run"
     tm.conversation_history = MagicMock()
     tm._enter_hangup_state = MagicMock()
+    return tm
+
+
+def end_call(tm, textual_response):
+    return TaskManager._TaskManager__execute_function_call(
+        tm,
+        url=None,
+        method=None,
+        param=None,
+        api_token=None,
+        headers=None,
+        model_args=None,
+        meta_info={"turn_id": 1, "response_uid": "u"},
+        next_step="synthesizer",
+        called_fun="end_call",
+        textual_response=textual_response,
+        model_response=None,
+        tool_call_id="tc",
+    )
+
+
+async def test_window_closes_even_when_the_goodbye_raises(monkeypatch):
+    # A latched-open window disables the function_call_in_flight defer for the rest of the call.
+    tm = goodbye_target(monkeypatch)
     tm.wait_for_current_message = AsyncMock(side_effect=RuntimeError("tts died mid-goodbye"))
 
-    with pytest.raises(RuntimeError):
-        await TaskManager._TaskManager__execute_function_call(
-            tm,
-            url=None,
-            method=None,
-            param=None,
-            api_token=None,
-            headers=None,
-            model_args=None,
-            meta_info={"turn_id": 1, "response_uid": "u"},
-            next_step="synthesizer",
-            called_fun="end_call",
-            textual_response="Goodbye!",
-            model_response=None,
-            tool_call_id="tc",
-        )
+    await end_call(tm, "Goodbye!")
+    # The goodbye plays out in its own task, where the failure lands.
+    await asyncio.gather(tm._end_call_hangup_task, return_exceptions=True)
 
     assert tm._hangup_interruptible_window is False
+
+
+async def test_window_closes_when_the_goodbye_cannot_be_generated(monkeypatch):
+    tm = goodbye_target(monkeypatch)
+    tm.llm_config = {"model": "m"}
+    tm._spawn_followup_meta_info = MagicMock(return_value={})
+    tm._TaskManager__do_llm_generation = AsyncMock(side_effect=asyncio.TimeoutError())
+
+    with pytest.raises(asyncio.TimeoutError):
+        await end_call(tm, None)
+
+    assert tm._hangup_interruptible_window is False
+    assert tm._end_call_hangup_task is None, "no goodbye was spoken, so none may play out and hang up"
 
 
 def _cleanup_target():

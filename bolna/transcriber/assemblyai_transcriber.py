@@ -41,6 +41,9 @@ UNIVERSAL_3_ONLY_SESSION_PARAMS = frozenset({"mode", "interruption_delay", "voic
 
 
 class AssemblyAITranscriber(BaseTranscriber):
+    # No voice activity event: onset shows up as the first partial transcript.
+    speech_onset_lag_s = 1.0
+
     def __init__(
         self,
         telephony_provider,

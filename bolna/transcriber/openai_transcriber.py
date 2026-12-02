@@ -27,6 +27,11 @@ logger = configure_logger(__name__)
 
 
 class OpenAITranscriber(BaseTranscriber):
+    # Server voice activity speech_started, measured about 0.2s after onset.
+    speech_onset_lag_s = 0.3
+    # Read by task_manager: every speech_started is closed by a speech_ended, and the words can arrive after it.
+    reports_speech_end = True
+
     def __init__(
         self,
         telephony_provider,
@@ -95,6 +100,8 @@ class OpenAITranscriber(BaseTranscriber):
         self._speech_active = False
         self._silence_start_time: Optional[float] = None
         self._first_result_received = False
+        # Each item's transcript so far: deltas are word fragments, and interims carry the whole utterance.
+        self._interim_text_by_item: dict = {}
         # True from the moment audio is appended, False after a commit or before any audio
         self._audio_appended_since_commit = False
         # Signals sender_stream that the final transcript has arrived after EOS
@@ -381,6 +388,9 @@ class OpenAITranscriber(BaseTranscriber):
                     if event_type == "conversation.item.input_audio_transcription.delta":
                         delta = data.get("delta", "")
                         if delta:
+                            item_id = data.get("item_id")
+                            interim_text = self._interim_text_by_item.get(item_id, "") + delta
+                            self._interim_text_by_item[item_id] = interim_text
                             received_at = time.time()
                             if not self._first_result_received and self.audio_submission_time:
                                 latency = received_at - self.audio_submission_time
@@ -395,13 +405,14 @@ class OpenAITranscriber(BaseTranscriber):
                                 }
                             )
                             yield create_ws_data_packet(
-                                {"type": "interim_transcript_received", "content": delta},
+                                {"type": "interim_transcript_received", "content": interim_text.strip()},
                                 self.meta_info,
                             )
 
                     elif event_type == "conversation.item.input_audio_transcription.completed":
                         transcript = data.get("transcript", "").strip()
                         item_id = data.get("item_id")
+                        self._interim_text_by_item.pop(item_id, None)
                         if item_id:
                             self.previous_request_id = self.current_request_id
                             self.current_request_id = item_id
@@ -459,6 +470,7 @@ class OpenAITranscriber(BaseTranscriber):
 
                     elif event_type == "conversation.item.input_audio_transcription.failed":
                         err = data.get("error", {})
+                        self._interim_text_by_item.pop(data.get("item_id"), None)
                         logger.error(f"Transcription failed for item {data.get('item_id')}: {err.get('message', err)}")
                         self._final_transcript_event.set()
                         self._reset_turn_state()

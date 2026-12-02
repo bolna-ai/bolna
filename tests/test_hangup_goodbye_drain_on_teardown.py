@@ -58,6 +58,10 @@ class _MarkMetaStub:
     def __init__(self, marks=None):
         self.mark_event_meta_data = dict(marks or {})
         self.mark_changed = asyncio.Event()
+        self.audio_playing_until = time.time() + sum(m["duration"] for m in self.mark_event_meta_data.values())
+
+    def get_audio_playing_until(self):
+        return self.audio_playing_until
 
     def get_heard_text_for_response(self, _uid):
         return ""

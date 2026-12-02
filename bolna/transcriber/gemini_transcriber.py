@@ -36,6 +36,9 @@ class GeminiTranscriber(BaseTranscriber):
     the s2s provider, has no conversation context to resume.
     """
 
+    # No voice activity event: speech starts with the first partial transcription, which lags like Soniox's tokens.
+    speech_onset_lag_s = 1.2
+
     def __init__(
         self,
         telephony_provider,

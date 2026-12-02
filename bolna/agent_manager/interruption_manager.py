@@ -1,5 +1,7 @@
+import re
 import time
 from typing import Dict, List, Optional, Set, Tuple
+from bolna.constants import GOODBYE_SIGN_OFF_WORDS
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -114,6 +116,7 @@ class InterruptionManager:
         transcript: str,
         is_audio_playing: bool,
         welcome_played: bool,
+        over_goodbye: bool = False,
     ) -> bool:
         """Returns True if user speech should trigger an interruption."""
         if not is_audio_playing or not welcome_played:
@@ -122,11 +125,7 @@ class InterruptionManager:
         if self.number_of_words_for_interruption == 0:
             return False
 
-        transcript_stripped = transcript.strip()
-        return (
-            word_count > self.number_of_words_for_interruption
-            or transcript_stripped in self.accidental_interruption_phrases
-        )
+        return word_count > self.number_of_words_for_interruption or self._is_stop_phrase(transcript, over_goodbye)
 
     def is_false_interruption(
         self,
@@ -134,16 +133,27 @@ class InterruptionManager:
         transcript: str,
         is_audio_playing: bool,
         welcome_played: bool,
+        over_goodbye: bool = False,
     ) -> bool:
         """Returns True if final transcript should be ignored (too short, not a phrase match)."""
         if not is_audio_playing or not welcome_played:
             return False
 
-        transcript_stripped = transcript.strip()
-        return (
-            word_count <= self.number_of_words_for_interruption
-            and transcript_stripped not in self.accidental_interruption_phrases
+        return word_count <= self.number_of_words_for_interruption and not self._is_stop_phrase(
+            transcript, over_goodbye
         )
+
+    def _is_stop_phrase(self, transcript: str, over_goodbye: bool) -> bool:
+        """A phrase that cuts the agent off on its own; said over a goodbye, a sign-off answers it instead."""
+        if transcript.strip() not in self.accidental_interruption_phrases:
+            return False
+        return not (over_goodbye and self.is_sign_off(transcript))
+
+    @staticmethod
+    def is_sign_off(transcript: str) -> bool:
+        """The reply ends with a sign-off word, whatever its casing and punctuation ("bye", " bye", "Okay, bye.")."""
+        words = re.findall(r"[a-z']+", transcript.lower())
+        return bool(words) and words[-1] in GOODBYE_SIGN_OFF_WORDS
 
     # ── Speech lifecycle callbacks ────────────────────────────────────────────
 

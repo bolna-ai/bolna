@@ -66,6 +66,7 @@ async def test_teardown_finishing_after_run_released_the_tools_does_not_raise():
     task_manager.hangup_message_queued = False
     task_manager.turn_based_conversation = False
     task_manager.llm_task = None
+    task_manager._end_call_hangup_task = None
     task_manager.tools = {}
     task_manager.voicemail_handler = SimpleNamespace(cancel_task=lambda: None)
 
@@ -168,6 +169,8 @@ async def test_a_caller_hanging_up_during_the_end_call_goodbye_is_not_recorded_a
         await asyncio.sleep(0.05)
         input_handler._end_input_stream("plivo")
         await asyncio.wait_for(end_call, timeout=1)
+        # The goodbye plays out in its own task.
+        await asyncio.wait_for(task_manager._end_call_hangup_task, timeout=1)
     await asyncio.sleep(0)
 
     task_manager.process_call_hangup.assert_not_awaited()
@@ -246,6 +249,7 @@ def _task_manager_ending_the_call(reason, caller_on_line):
     task_manager.hangup_message_queued = False
     task_manager.turn_based_conversation = False
     task_manager.llm_task = None
+    task_manager._end_call_hangup_task = None
     task_manager.wait_for_current_message = AsyncMock()
     task_manager.voicemail_handler = SimpleNamespace(cancel_task=lambda: None)
     return task_manager

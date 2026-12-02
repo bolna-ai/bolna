@@ -30,6 +30,8 @@ class RealtimeTranscriber(BaseTranscriber):
     EOS_DRAIN_S = 5.0
     # Read by task_manager: this transcriber starts speculative replies.
     eager_end_of_turn = True
+    # Server voice activity speech_started, as for OpenAI, from a self-hosted server.
+    speech_onset_lag_s = 0.6
 
     def __init__(
         self,

@@ -14,6 +14,9 @@ class BaseTranscriber:
     # A multilingual pool with lazy legs closes and reopens a leg mid-call (toggle_connection, then run());
     # a provider whose connect or close blocks the event loop sets this False to keep its legs connected.
     reopens_mid_call = True
+    # Read by task_manager: seconds from the caller starting to speak to this transcriber's first event about it.
+    # Without voice activity events that event is the first words, about a second in.
+    speech_onset_lag_s = 1.0
 
     def __init__(self, input_queue=None):
         self.input_queue = input_queue

@@ -37,6 +37,11 @@ SARVAM_KEYTERM_MODELS = {"saaras:v4"}
 
 
 class SarvamTranscriber(BaseTranscriber):
+    # Server voice activity START_SPEECH event, which reports onset like Deepgram's SpeechStarted.
+    speech_onset_lag_s = 0.6
+    # Read by task_manager: every speech_started is closed by a speech_ended, and the words can arrive after it.
+    reports_speech_end = True
+
     def __init__(
         self,
         telephony_provider,
