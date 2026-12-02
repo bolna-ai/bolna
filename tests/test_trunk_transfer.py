@@ -182,7 +182,7 @@ class _FakeSession:
     """Stands in for aiohttp.ClientSession: one canned /process_transfer answer, payload captured."""
 
     def __init__(self, status=200, body='{"success": true}'):
-        self.status, self.body, self.posted = status, body, None
+        self.status, self.body, self.posted, self.headers = status, body, None, None
 
     def __call__(self, *args, **kwargs):
         return self
@@ -193,8 +193,8 @@ class _FakeSession:
     async def __aexit__(self, *exc):
         return False
 
-    def post(self, url, json=None, **kwargs):
-        self.posted = json
+    def post(self, url, json=None, headers=None, **kwargs):
+        self.posted, self.headers = json, headers
         return _FakeResponse(self.status, self.body)
 
 
@@ -243,6 +243,31 @@ async def test_a_trunk_transfer_post_carries_the_trunk_label_and_a_call_sid(tran
     assert (session.posted["provider"], session.posted["call_sid"]) == ("trunk", call_sid)
     assert tm.tools["input"].io_provider == "freeswitch"
     assert tm._trunk_transfer_ringing()
+
+
+async def test_the_operator_transfer_post_carries_the_callback_token(transfer_webhook, monkeypatch):
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    session = transfer_webhook()
+
+    await _call_transfer_tool(tm)
+
+    assert session.headers == {"Authorization": "Bearer callback-secret"}
+
+
+async def test_a_customer_transfer_url_never_gets_the_callback_token(transfer_webhook, monkeypatch):
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    monkeypatch.setattr(task_manager_module, "validate_outbound_url", AsyncMock())
+    monkeypatch.setattr(task_manager_module, "outbound_connector", MagicMock(return_value=None))
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    session = transfer_webhook()
+
+    await tm._execute_transfer_call_webhook(
+        "transfer_call", "https://customer.example/transfer", None, {"tool_call_id": "call-1"}, {}
+    )
+
+    assert session.posted is not None
+    assert session.headers is None
 
 
 @pytest.mark.parametrize(
