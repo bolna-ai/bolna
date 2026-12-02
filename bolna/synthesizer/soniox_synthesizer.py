@@ -342,6 +342,7 @@ class SonioxSynthesizer(StreamSynthesizer):
 
             stream_id = event.get("stream_id")
             stale = stream_id in self._cancelled_streams
+            live = not stale and self.stream_id is not None and stream_id == self.stream_id
 
             if event.get("error_type") or event.get("error_code"):
                 logger.error(
@@ -349,13 +350,15 @@ class SonioxSynthesizer(StreamSynthesizer):
                     f"{event.get('error_type')} {event.get('error_message')} "
                     f"(code={event.get('error_code')} request_id={event.get('request_id')})"
                 )
-                if event.get("error_code") in REJECTED_STATUSES:
+                # A cancelled or finished stream can answer a cancel with an error; only the live stream
+                # or the connection itself speaks for the call.
+                if event.get("error_code") in REJECTED_STATUSES and (live or stream_id is None):
                     self.connection_error = (
                         f"Soniox rejected the request ({event.get('error_code')}): {event.get('error_message')}"
                     )
                     return
 
-                if not stale and self.stream_id is not None and stream_id == self.stream_id:
+                if live:
                     self._stream_open = False
                     self.stream_id = None
                     yield b"\x00"
