@@ -12,7 +12,7 @@ import base64
 import aiohttp
 import websockets
 
-from .base_synthesizer import handshake_rejection, raise_if_rejected
+from .base_synthesizer import CloseRejections, handshake_rejection, raise_if_rejected
 from .stream_synthesizer import StreamSynthesizer
 from bolna.constants import ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES, ELEVENLABS_MAX_PRONUNCIATION_DICTIONARIES
 from bolna.helpers.logger_config import configure_logger
@@ -786,8 +786,13 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
 
     async def monitor_connection(self):
         consecutive_failures = 0
+        rejections = CloseRejections(self.provider_name, 3)
         while consecutive_failures < 3 and not self.conversation_ended:
             if not self._is_ws_connected():
+                rejection = rejections.closed(self.websocket)
+                if rejection:
+                    self.connection_error = self.connection_error or rejection
+                    break
                 logger.info("Re-establishing ElevenLabs v3 connection...")
                 if await self._ensure_connection():
                     consecutive_failures = 0
@@ -798,6 +803,8 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                         logger.error("Max connection failures reached for ElevenLabs v3")
                         self.connection_error = self.connection_error or "Max connection failures reached"
                         break
+            else:
+                rejections.seen_open()
             if self._keep_alive_task is None or self._keep_alive_task.done():
                 self._keep_alive_task = asyncio.create_task(self._keep_alive_loop())
             await asyncio.sleep(1)

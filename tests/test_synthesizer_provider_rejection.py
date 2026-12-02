@@ -364,6 +364,22 @@ async def test_a_rejected_handshake_ends_the_call_with_the_providers_reason(monk
     assert synth.connection_error == expected
 
 
+@pytest.mark.parametrize("make, provider", [(pixa, "Pixa"), (elevenlabs_v3, "elevenlabs")])
+async def test_own_reconnect_loops_end_the_call_on_repeated_rejections(instant_sleep, make, provider):
+    synth = make()
+    sockets = [Socket(INVALID_KEY) for _ in range(5)]
+
+    async def dial():
+        return sockets.pop(0) if sockets else None
+
+    synth.establish_connection = dial
+
+    await asyncio.wait_for(synth.monitor_connection(), timeout=1)
+
+    assert synth.connection_error == f"{provider} closed the connection (1008): API key is invalid."
+    assert len(sockets) == 2, "the monitor kept redialling after giving up"
+
+
 def elevenlabs():
     return ElevenlabsSynthesizer(
         voice="v", voice_id="vid", synthesizer_key="test-key", caching=False, task_manager_instance=MagicMock()
