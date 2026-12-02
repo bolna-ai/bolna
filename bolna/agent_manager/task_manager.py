@@ -7501,8 +7501,9 @@ class TaskManager(BaseManager):
     ) -> tuple | None:
         if not self.language_switcher:
             return
-        # Abandon if the call is ending/transferring: a switch here truncates the goodbye
-        if self.conversation_ended or self._should_ignore_transcriber_input():
+        # Abandon if the call is ending/transferring: a switch here truncates the goodbye, even one the caller
+        # can still barge into, since switching the voice drops the goodbye audio not yet rendered.
+        if self.conversation_ended or self._should_ignore_transcriber_input() or self._end_call_in_progress is True:
             logger.info("LanguageSwitcher: hangup/transfer/teardown in progress — abandoning switch (pre-decide)")
             return None
         pool = self.tools.get("transcriber")
@@ -7545,6 +7546,7 @@ class TaskManager(BaseManager):
                     self.conversation_ended
                     or self.conversation_history is None
                     or self._should_ignore_transcriber_input()
+                    or self._end_call_in_progress is True
                 ):
                     logger.info(
                         "LanguageSwitcher: hangup/transfer/teardown in progress — abandoning switch (post-settle)"
@@ -7729,7 +7731,12 @@ class TaskManager(BaseManager):
             emit_lid_decision("no_decision")
             return
         # decide() can take seconds; a hangup/transfer may have started meanwhile — re-check
-        if self.conversation_ended or self.conversation_history is None or self._should_ignore_transcriber_input():
+        if (
+            self.conversation_ended
+            or self.conversation_history is None
+            or self._should_ignore_transcriber_input()
+            or self._end_call_in_progress is True
+        ):
             logger.info("LanguageSwitcher: hangup/transfer/teardown in progress — abandoning switch (post-decide)")
             emit_lid_decision("gated:hangup")
             return None
@@ -7865,8 +7872,7 @@ class TaskManager(BaseManager):
         held_gate = self.lid_playback_gate
         if held_gate is not None:
             self.__release_lid_playback_gate(held_gate, "decided", clear=False)
-        # A goodbye that ends the call is meant to play out as well, an end_call one after its tool call returned.
-        if self.function_call_in_flight or self._end_call_in_progress is True:
+        if self.function_call_in_flight:
             # Not truncating: this reply is meant to keep playing, so open the gate now.
             self.lid_playback_gate = None
             logger.info("LanguageSwitcher: in-flight function call — switching in parallel, not truncating the action")
@@ -7910,6 +7916,7 @@ class TaskManager(BaseManager):
                         self.conversation_ended
                         or self.conversation_history is None
                         or self._should_ignore_transcriber_input()
+                        or self._end_call_in_progress is True
                     ):
                         logger.info("LanguageSwitcher: hangup/transfer during audio gap — abandoning switch")
                         emit_lid_decision("gated:hangup", inflight_activity=activity)
