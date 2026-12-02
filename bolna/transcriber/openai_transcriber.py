@@ -27,6 +27,9 @@ logger = configure_logger(__name__)
 
 
 class OpenAITranscriber(BaseTranscriber):
+    # Read by task_manager: every speech_started is closed by a speech_ended, and the words can arrive after it.
+    reports_speech_end = True
+
     def __init__(
         self,
         telephony_provider,

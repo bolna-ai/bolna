@@ -562,10 +562,11 @@ class TaskManager(BaseManager):
         self.interruptible_hangup_message = False
         self._hangup_interruptible_window = False
         self._hangup_cancelled = False
-        # Last sign of caller speech or keypad input during an interruptible goodbye, None once that speech ends.
+        # Last sign of caller speech or keypad input during an interruptible goodbye, None once none awaits a decision.
         self._goodbye_caller_input_at = None
-        # The transcriber reported the caller starting to speak over the goodbye, and neither its end nor a final yet.
-        self._goodbye_caller_speaking = False
+        # The caller's speech over the goodbye as the transcriber reported it: None, "open" (started, neither ended
+        # nor finalized), "finalized" (a final arrived while open, before its end) or "ignored" (started in the hold).
+        self._goodbye_caller_speech = None
         # The goodbye has played and its disconnect waits on the caller's speech; barge-in treats it as still playing.
         self._goodbye_held = False
         self._end_call_tool_call_id = None
@@ -5377,7 +5378,7 @@ class TaskManager(BaseManager):
         self._end_call_in_progress = True
         self._hangup_cancelled = False
         self._goodbye_caller_input_at = None
-        self._goodbye_caller_speaking = False
+        self._goodbye_caller_speech = None
         self._hangup_interruptible_window = bool(self.interruptible_hangup_message)
 
     async def __speak_end_call_goodbye(self, textual_response, meta_info, next_step):
@@ -5434,32 +5435,54 @@ class TaskManager(BaseManager):
             self._goodbye_caller_input_at = time.time()
 
     def _note_goodbye_caller_speech_started(self):
-        # Only words extend a hold already running, so voice activity alone cannot chain it.
-        if self._hangup_interruptible_window is True and self._goodbye_held is not True:
-            self._goodbye_caller_input_at = time.time()
-            self._goodbye_caller_speaking = True
+        if self._hangup_interruptible_window is not True:
+            return
+        if self._goodbye_held is True:
+            # Only words extend a hold already running, so voice activity alone cannot chain it.
+            if self._goodbye_caller_speech != "open":
+                self._goodbye_caller_speech = "ignored"
+            return
+        self._goodbye_caller_input_at = time.time()
+        self._goodbye_caller_speech = "open"
 
     def _note_goodbye_caller_speech_ended(self):
-        self._goodbye_caller_speaking = False
-        self._goodbye_caller_input_at = None
+        speech, self._goodbye_caller_speech = self._goodbye_caller_speech, None
+        reports_end = self._transcriber_reports_speech_end()
+        if speech == "ignored" and reports_end:
+            # The end of speech whose start the hold ignored, so it leaves earlier input pending.
+            return
+        if speech == "open" and reports_end and self._hangup_interruptible_window is True:
+            # Its words can still arrive after the end, and they get their barge-in decision.
+            self._goodbye_caller_input_at = time.time()
+        else:
+            self._goodbye_caller_input_at = None
+
+    def _transcriber_reports_speech_end(self) -> bool:
+        return getattr(self._active_tool("transcriber"), "reports_speech_end", False) is True
 
     def _note_goodbye_caller_short_reply(self):
         """A final too short to barge in is the caller's whole reply once their speech has ended. Over speech still
-        open it may mark a pause inside a longer sentence, so the input stays pending until that speech ends."""
-        if self._goodbye_caller_speaking is not True:
+        open it may mark a pause inside a longer sentence, so the input stays pending until that speech ends or goes
+        stale."""
+        if self._goodbye_caller_speech == "open":
+            self._goodbye_caller_speech = "finalized"
+        else:
+            self._goodbye_caller_speech = None
             self._goodbye_caller_input_at = None
-        self._goodbye_caller_speaking = False
 
     def _goodbye_caller_input_pending(self) -> bool:
-        """The caller spoke or keyed over the goodbye, that input has not ended, and it is still fresh."""
+        """The caller spoke or keyed over the goodbye and that input still awaits its barge-in decision."""
         heard_at = self._goodbye_caller_input_at
-        return heard_at is not None and time.time() - heard_at < STUCK_AUDIO_GATE_RELEASE_S
+        if heard_at is not None and time.time() - heard_at < STUCK_AUDIO_GATE_RELEASE_S:
+            return True
+        # Speech still open never goes stale on a transcriber that reports where it ends, whose words can trail it.
+        return self._goodbye_caller_speech == "open" and self._transcriber_reports_speech_end()
 
     async def __hold_for_goodbye_caller(self, waited_from):
         """Hold the disconnect while caller input begun over the goodbye awaits its barge-in decision.
 
-        Input goes stale after STUCK_AUDIO_GATE_RELEASE_S, as for the audio gate, and the hold never outlasts the
-        playout wait's deadline.
+        Input goes stale after STUCK_AUDIO_GATE_RELEASE_S, as for the audio gate, except speech still open on a
+        transcriber that reports where speech ends. The hold never outlasts the playout wait's deadline.
         """
         if self._hangup_interruptible_window is not True or not self._goodbye_caller_input_pending():
             return
