@@ -78,6 +78,7 @@ from bolna.helpers.prompt_transcript import with_prompt_transcript
 from bolna.helpers.conversation_history import ConversationHistory
 from .base_manager import BaseManager
 from .interruption_manager import InterruptionManager
+from .echo_guard import ECHO_TAIL_MIN_WORDS, ECHO_TAIL_S
 from bolna.agent_types import *
 from bolna.providers import *
 from bolna.s2s import events as s2s_events
@@ -5331,12 +5332,23 @@ class TaskManager(BaseManager):
 
     def _is_agent_echo(self, transcript) -> bool:
         """True when a transcript is the agent's own audio leaking back through the caller's line.
-        Only speech that began while the agent was audible can be echo, so an answer given after
-        the agent stops is never checked, however closely it repeats the agent's words."""
-        if not (self.tools["input"].is_audio_being_played_to_user() or self._echo_utterance):
-            return False
-        score = self.interruption_manager.echo_guard.score(transcript)
-        if score < self.interruption_manager.echo_guard.threshold:
+        Speech heard while the agent is audible is checked against its reply; speech heard just
+        after is checked only against the reply's last words, and only when it is long enough
+        not to be a short answer that repeats the agent (e.g. "cash on delivery")."""
+        guard = self.interruption_manager.echo_guard
+        input_handler = self.tools["input"]
+        if input_handler.is_audio_being_played_to_user() or self._echo_utterance:
+            score = guard.score(transcript)
+        else:
+            played_ts = getattr(input_handler, "last_final_chunk_played_ts", None)
+            if (
+                not played_ts
+                or time.time() - played_ts > ECHO_TAIL_S
+                or len((transcript or "").split()) < ECHO_TAIL_MIN_WORDS
+            ):
+                return False
+            score = guard.score(transcript, tail_only=True)
+        if score < guard.threshold:
             return False
         self._echo_utterance = True
         logger.info(f"Echo guard: ignoring {transcript!r}, it matches the agent's own speech (score={score:.2f})")

@@ -4,9 +4,15 @@ import os
 import re
 import unicodedata
 from collections import deque
+from difflib import SequenceMatcher
 from itertools import product
 
 ECHO_MATCH_THRESHOLD = 0.6
+# Echo of the reply's last words can be transcribed just after playback ends: such speech is
+# compared with the reply's tail only, and must be long enough not to be a short real answer.
+ECHO_TAIL_S = 1.5
+ECHO_TAIL_MIN_WORDS = 4
+_TAIL_WORDS = 12
 _MAX_SPOKEN_CHARS = 1500
 
 _DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
@@ -76,6 +82,22 @@ def _gram_keys(tokens: list, n: int, as_heard: bool) -> list:
     return [set(product(*forms[i : i + n])) for i in range(len(tokens) - n + 1)]
 
 
+def _names(text: str) -> set:
+    """Capitalised words of the agent's text: the names and brands ASR tends to misspell."""
+    return {w.lower() for w in re.findall(r"[A-Z][a-zA-Z]+", text or "")}
+
+
+def _same_word(heard: str, spoken: str, names: set) -> bool:
+    if heard == spoken:
+        return True
+    return (
+        spoken in names
+        and len(heard) >= 3
+        and heard[0] == spoken[0]
+        and SequenceMatcher(None, heard, spoken).ratio() >= 0.75
+    )
+
+
 def echo_score(heard: str, spoken: str) -> float:
     """Share of the heard transcript's word n-grams that also occur, in order, in what the agent spoke."""
     heard_tokens, spoken_tokens = _tokens(heard), _tokens(spoken)
@@ -84,13 +106,20 @@ def echo_score(heard: str, spoken: str) -> float:
     n = 2 if len(heard_tokens) < 4 else 3
     spoken_keys = set().union(*_gram_keys(spoken_tokens, n, as_heard=False) or [set()])
     heard_keys = _gram_keys(heard_tokens, n, as_heard=True)
-    hits = sum(1 for keys in heard_keys if keys & spoken_keys)
-    # An interim often stops mid-word ("suit" for "suitable"): its last word may match as a prefix.
-    if not heard_keys[-1] & spoken_keys:
-        *head, tail = heard_tokens[-n:]
-        if len(tail) >= 2 and any(
-            spoken_tokens[i : i + n - 1] == head and spoken_tokens[i + n - 1].startswith(tail)
-            for i in range(len(spoken_tokens) - n + 1)
+    spoken_grams = [spoken_tokens[i : i + n] for i in range(len(spoken_tokens) - n + 1)]
+    names = _names(spoken)
+    hits = 0
+    for i, keys in enumerate(heard_keys):
+        if keys & spoken_keys:
+            hits += 1
+            continue
+        *head, tail = heard_tokens[i : i + n]
+        # An interim often stops mid-word ("suit" for "suitable"): its last word may be a prefix.
+        cut_word = i == len(heard_keys) - 1 and len(tail) >= 3
+        if any(
+            all(_same_word(h, w, names) for h, w in zip(head, gram))
+            and (_same_word(tail, gram[-1], names) or (cut_word and gram[-1].startswith(tail)))
+            for gram in spoken_grams
         ):
             hits += 1
     return hits / len(heard_keys)
@@ -118,7 +147,10 @@ class EchoGuard:
         self._spoken.clear()
         self._spoken_chars = 0
 
-    def score(self, heard: str) -> float:
+    def score(self, heard: str, tail_only: bool = False) -> float:
         if not self.enabled or not self._spoken:
             return 0.0
-        return echo_score(heard, " ".join(self._spoken))
+        spoken = " ".join(self._spoken)
+        if tail_only:
+            spoken = " ".join(spoken.split()[-_TAIL_WORDS:])
+        return echo_score(heard, spoken)
