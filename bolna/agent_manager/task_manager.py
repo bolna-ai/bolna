@@ -53,6 +53,7 @@ from bolna.constants import (
     END_CALL_FUNCTION_PREFIX,
     END_CALL_TOOL_DEFINITION,
     HANGUP_AFTER_REPLY,
+    GOODBYE_WORDLESS_HOLD_S,
     WEB_SEARCH_FUNCTION_NAME,
     WEB_SEARCH_TOOL_DEFINITION,
     RESPONSES_API_MODEL_PREFIXES,
@@ -567,6 +568,8 @@ class TaskManager(BaseManager):
         # The caller's speech over the goodbye as the transcriber reported it: None, "open" (started, neither ended
         # nor finalized), "finalized" (a final arrived while open, before its end) or "ignored" (started in the hold).
         self._goodbye_caller_speech = None
+        # The caller's speech over the goodbye has produced words (or a key press) since it last started.
+        self._goodbye_caller_words_heard = False
         # The goodbye has played and its disconnect waits on the caller's speech; barge-in treats it as still playing.
         self._goodbye_held = False
         self._end_call_tool_call_id = None
@@ -5385,6 +5388,7 @@ class TaskManager(BaseManager):
         self._hangup_cancelled = False
         self._goodbye_caller_input_at = None
         self._goodbye_caller_speech = None
+        self._goodbye_caller_words_heard = False
         self._hangup_interruptible_window = bool(self.interruptible_hangup_message)
 
     async def __speak_end_call_goodbye(self, textual_response, meta_info, next_step):
@@ -5441,8 +5445,10 @@ class TaskManager(BaseManager):
         self.__arm_end_call_teardown()
 
     def _note_goodbye_caller_input(self):
+        """Words or a key press from the caller over the goodbye."""
         if self._hangup_interruptible_window is True:
             self._goodbye_caller_input_at = time.time()
+            self._goodbye_caller_words_heard = True
 
     def _note_goodbye_caller_speech_started(self):
         if self._hangup_interruptible_window is not True:
@@ -5454,6 +5460,7 @@ class TaskManager(BaseManager):
             return
         self._goodbye_caller_input_at = time.time()
         self._goodbye_caller_speech = "open"
+        self._goodbye_caller_words_heard = False
 
     def _note_goodbye_caller_speech_ended(self):
         speech, self._goodbye_caller_speech = self._goodbye_caller_speech, None
@@ -5492,29 +5499,45 @@ class TaskManager(BaseManager):
         """Hold the disconnect while caller input begun over the goodbye awaits its barge-in decision.
 
         Input goes stale after STUCK_AUDIO_GATE_RELEASE_S, as for the audio gate, except speech still open on a
-        transcriber that reports where speech ends. The hold never outlasts the playout wait's deadline.
+        transcriber that reports where speech ends. Speech that has produced no words holds for at most
+        GOODBYE_WORDLESS_HOLD_S past playout, and no hold outlasts the playout wait's deadline.
         """
         if self._hangup_interruptible_window is not True or not self._goodbye_caller_input_pending():
             return
-        deadline = self._expected_playout_end(waited_from) + self.hangup_mark_event_timeout
+        playout_end = self._expected_playout_end(waited_from)
+        deadline = playout_end + self.hangup_mark_event_timeout
+        wordless_deadline = playout_end + GOODBYE_WORDLESS_HOLD_S
         held_at = time.time()
-        logger.info("Goodbye played while the caller is speaking, holding the disconnect for a barge-in decision")
+        logger.info(
+            "Goodbye played while the caller is speaking, holding the disconnect for a barge-in decision "
+            f"(speech={self._goodbye_caller_speech}, words_heard={self._goodbye_caller_words_heard})"
+        )
         self._goodbye_held = True
+        reason = "goodbye task cancelled"
         try:
-            while (
-                self._hangup_interruptible_window is True
-                and self._goodbye_caller_input_pending()
-                and time.time() < deadline
-                and not self.conversation_ended
-                and not self._caller_disconnected()
-            ):
+            while (end := self.__goodbye_hold_end(deadline, wordless_deadline)) is None:
                 await asyncio.sleep(0.05)
+            reason = end
         finally:
             self._goodbye_held = False
-        logger.info(
-            f"Goodbye hold ended after {time.time() - held_at:.2f}s, barge-in={self._hangup_cancelled}, "
-            f"caller_input_pending={self._goodbye_caller_input_pending()}"
-        )
+            logger.info(f"Goodbye hold ended after {time.time() - held_at:.2f}s: {reason}")
+
+    def __goodbye_hold_end(self, deadline, wordless_deadline):
+        """Why the hold for the caller ends now, or None while it goes on."""
+        if self._hangup_interruptible_window is not True:
+            return "barge-in" if self._hangup_cancelled else "window closed"
+        if self.conversation_ended:
+            return "call ended"
+        if self._caller_disconnected():
+            return "caller hung up"
+        if not self._goodbye_caller_input_pending():
+            return "caller input ended" if self._goodbye_caller_input_at is None else "caller input went stale"
+        now = time.time()
+        if now >= deadline:
+            return "playout deadline"
+        if self._goodbye_caller_words_heard is not True and now >= wordless_deadline:
+            return "no words within the wordless cap"
+        return None
 
     def __arm_end_call_teardown(self):
         self.hangup_detail = HangupReason.END_CALL_TOOL

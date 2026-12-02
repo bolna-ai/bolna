@@ -141,6 +141,9 @@ REGEN_SETTLE_EXCLUDED_TRANSCRIBERS = ("deepgram",)
 # Past this much with no new words from the caller, callee_speaking is stale and held audio ships.
 # Deepgram closes a healthy turn within utterance_end_ms (1s floor), so a real speaker stays inside it.
 STUCK_AUDIO_GATE_RELEASE_S = 2.0
+# Longest a goodbye's disconnect waits past playout on caller speech that has produced no words: line noise
+# opens voice activity too. Covers a sentence begun near the end of the goodbye whose words follow its end.
+GOODBYE_WORDLESS_HOLD_S = 5.0
 
 # Above __await_stream_sid's own 10s timeout, so that path is what ends the call.
 S2S_STREAM_SID_TIMEOUT_S = 12.0
