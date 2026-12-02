@@ -14,6 +14,7 @@ from .base_transcriber import BaseTranscriber
 from bolna.constants import ELEVENLABS_REALTIME_MAX_KEYTERMS
 from bolna.enums import TelephonyProvider
 from bolna.helpers.asr_keywords import keyword_terms
+from bolna.helpers.elevenlabs_host import elevenlabs_api_host
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
@@ -55,7 +56,7 @@ class ElevenLabsTranscriber(BaseTranscriber):
         self.sampling_rate = 16000
         self.encoding = encoding
         self.api_key = kwargs.get("transcriber_key", os.getenv("ELEVENLABS_API_KEY"))
-        self.elevenlabs_host = os.getenv("ELEVENLABS_API_HOST", "api.elevenlabs.io")
+        self.elevenlabs_host = elevenlabs_api_host(kwargs.get("elevenlabs_host"), kwargs.get("transcriber_key"))
         self.transcriber_output_queue = output_queue
         self.transcription_task = None
         self.transcription_cursor = 0.0
@@ -614,6 +615,7 @@ class ElevenLabsTranscriber(BaseTranscriber):
                 elevenlabs_ws = await self.elevenlabs_connect()
             except (ValueError, ConnectionError) as e:
                 logger.error(f"Failed to establish ElevenLabs connection: {e}")
+                self.connection_error = str(e)
                 await self.toggle_connection()
                 return
 
@@ -640,9 +642,11 @@ class ElevenLabsTranscriber(BaseTranscriber):
 
         except (ValueError, ConnectionError) as e:
             logger.error(f"Connection error in transcribe: {e}")
+            self.connection_error = str(e)
             await self.toggle_connection()
         except Exception as e:
             logger.error(f"Unexpected error in transcribe: {e}")
+            self.connection_error = str(e)
             await self.toggle_connection()
         finally:
             if elevenlabs_ws is not None:
