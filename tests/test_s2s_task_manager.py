@@ -735,20 +735,27 @@ class TestSilenceHangupDuringTool:
         tm._hangup_after_goodbye = AsyncMock()
         return tm
 
-    async def _run_one_pass(self, tm):
-        tool = asyncio.create_task(asyncio.sleep(30))
-        tm._s2s_tool_tasks = {tool}
+    async def _run_one_pass(self, tm, call_id="c1"):
+        background = asyncio.create_task(asyncio.sleep(30))
+        tm._s2s_track_task(background, call_id=call_id)
         runner = asyncio.create_task(tm._TaskManager__check_for_completion())
         await asyncio.wait([runner], timeout=2.5)
-        for task in (runner, tool):
+        for task in (runner, background):
             task.cancel()
-        await asyncio.gather(runner, tool, return_exceptions=True)
+        await asyncio.gather(runner, background, return_exceptions=True)
 
     async def test_a_running_tool_holds_the_hangup_when_no_filler_can_cover_it(self):
         tm = self._silent_tm(can_prompt_during_tool_call=False)
         await self._run_one_pass(tm)
 
         tm._hangup_after_goodbye.assert_not_awaited()
+
+    async def test_a_background_task_that_is_not_a_tool_keeps_the_hangup(self):
+        # The goodbye watchdog and usage reporting are tracked without a call id.
+        tm = self._silent_tm(can_prompt_during_tool_call=False)
+        await self._run_one_pass(tm, call_id=None)
+
+        tm._hangup_after_goodbye.assert_awaited_once_with(HangupReason.INACTIVITY_TIMEOUT)
 
     async def test_a_model_that_speaks_a_filler_keeps_the_hangup(self):
         tm = self._silent_tm(can_prompt_during_tool_call=True)

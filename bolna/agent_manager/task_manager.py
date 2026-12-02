@@ -9204,7 +9204,11 @@ class TaskManager(BaseManager):
 
     def _s2s_tool_waits_in_silence(self) -> bool:
         """A tool is running on an s2s model that cannot speak a filler over it; the stall backstop still bounds it."""
-        tool_running = any(not task.done() for task in getattr(self, "_s2s_tool_tasks", ()))
+        # Only tool tasks carry a call id; the goodbye watchdog and usage reporting share the set.
+        tool_running = any(
+            not task.done() and getattr(task, "s2s_call_id", None) is not None
+            for task in getattr(self, "_s2s_tool_tasks", ())
+        )
         return tool_running and not self.tools["s2s"].can_prompt_during_tool_call
 
     def _pipeline_busy(self, audio_playing):
