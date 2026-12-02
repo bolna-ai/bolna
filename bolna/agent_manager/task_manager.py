@@ -3697,6 +3697,15 @@ class TaskManager(BaseManager):
                     logger.info(f"DTMF ignored while the call is hanging up: {dtmf_digits}")
                     continue
 
+                # Starting a new turn here cancels the in-flight tool call before its
+                # result is recorded, so the LLM re-emits the same tool and the side
+                # effect runs twice. The interruptible goodbye is exempt: its result
+                # is already recorded. (Mirrors the speech-path guard.)
+                if self.function_call_in_flight and self._hangup_interruptible_window is not True:
+                    logger.info(f"Tool call in flight; deferring DTMF input {dtmf_digits!r}")
+                    self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
+                    continue
+
                 dtmf_message = DTMF_MESSAGE_PREFIX + dtmf_digits
                 base_meta_info = {
                     "io": self.tools["input"].io_provider,
