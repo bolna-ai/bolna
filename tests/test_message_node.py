@@ -208,6 +208,7 @@ async def test_the_hangup_line_names_the_node_the_call_ended_on():
     tm.language = "en"
     tm.turn_based_conversation = False
     tm.llm_task = None
+    tm._end_call_hangup_task = None
     tm.tools["output"] = SimpleNamespace(close=lambda: None, hangup_sent=lambda: True)
     tm.tools["input"] = SimpleNamespace(stop_handler=AsyncMock())
     tm.voicemail_handler = SimpleNamespace(cancel_task=lambda: None)
