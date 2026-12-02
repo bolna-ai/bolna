@@ -15,8 +15,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from bolna.agent_manager.task_manager import TaskManager
+from bolna.constants import WEB_SEARCH_FUNCTION_NAME
 from bolna.enums import AudioPlaybackReason, HangupReason, TelephonyProvider
 from bolna.helpers.utils import pcm_to_ulaw
+from bolna.s2s import GeminiLiveS2S
 from bolna.s2s import events as s2s_events
 from bolna.s2s.events import AudioEncoding, AudioFormat
 
@@ -72,6 +74,7 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
         send_function_result=AsyncMock(),
         commit_function_results=AsyncMock(),
         trigger_response=AsyncMock(),
+        can_prompt_during_tool_call=True,
     )
     output = SimpleNamespace(
         handle=AsyncMock(), handle_interruption=AsyncMock(), get_provider=MagicMock(return_value=io_provider)
@@ -579,6 +582,31 @@ class TestHangupAndFillerParity:
         tm.tools["s2s"].trigger_response.assert_awaited_once()
         assert "One moment." in tm.tools["s2s"].trigger_response.await_args.kwargs["instructions"]
 
+    @pytest.mark.parametrize("tool_name", ["book", WEB_SEARCH_FUNCTION_NAME])
+    async def test_gemini_tool_call_is_answered_without_a_client_turn(self, tool_name):
+        # Any client turn would interrupt Gemini and cancel the call before its result lands.
+        tm = make_tm(tools_params={"book": {"url": "https://api.example/book", "pre_call_message": "One moment."}})
+        tm.language = "en"
+        tm.web_search_config = SimpleNamespace(provider="openai")
+        tm._run_web_search = AsyncMock(return_value="Search results")
+        tm._start_api_call_detail = MagicMock(return_value={})
+        tm._finalize_api_call_detail = MagicMock()
+        gemini = GeminiLiveS2S(system_prompt="p", voice="Kore", model="gemini-3.1-flash-live-preview", api_key="k")
+        gemini._ws = SimpleNamespace(sent=[])
+        gemini._ws.send = AsyncMock(side_effect=lambda payload: gemini._ws.sent.append(json.loads(payload)))
+        tm.tools["s2s"] = gemini
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch(
+                "bolna.agent_manager.task_manager.trigger_api",
+                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
+            ),
+        ):
+            await tm._s2s_execute_tool(s2s_events.FunctionCall(name=tool_name, call_id="c1", arguments="{}"))
+
+        assert [next(iter(frame)) for frame in gemini._ws.sent] == ["toolResponse"]
+        assert gemini._ws.sent[0]["toolResponse"]["functionResponses"][0]["id"] == "c1"
+
     async def test_end_call_gets_no_filler(self):
         tm = make_tm()
         tm.call_hangup_message_config = None
@@ -685,6 +713,66 @@ class TestUserOnlinePrompt:
         # The shared path pushes a packet the caller never hears and then clears carrier audio.
         tm._synthesize.assert_not_awaited()
         tm.tools["output"].handle_interruption.assert_not_awaited()
+
+    async def test_a_running_tool_holds_the_prompt(self):
+        # The prompt is a client turn, which cancels a pending Gemini tool call.
+        tm = self._make_tm()
+        tool = asyncio.create_task(asyncio.sleep(30))
+        tm._s2s_tool_tasks = {tool}
+        await self._run_one_pass(tm)
+        tool.cancel()
+
+        tm.tools["s2s"].trigger_response.assert_not_awaited()
+
+
+class TestSilenceHangupDuringTool:
+    """A model that cannot speak a filler is silent for as long as its tool runs."""
+
+    def _silent_tm(self, *, can_prompt_during_tool_call):
+        tm = TestUserOnlinePrompt()._make_tm()
+        tm.hang_conversation_after = 10
+        tm.tools["s2s"].can_prompt_during_tool_call = can_prompt_during_tool_call
+        tm._hangup_after_goodbye = AsyncMock()
+        return tm
+
+    async def _run_one_pass(self, tm):
+        tool = asyncio.create_task(asyncio.sleep(30))
+        tm._s2s_tool_tasks = {tool}
+        runner = asyncio.create_task(tm._TaskManager__check_for_completion())
+        await asyncio.wait([runner], timeout=2.5)
+        for task in (runner, tool):
+            task.cancel()
+        await asyncio.gather(runner, tool, return_exceptions=True)
+
+    async def test_a_running_tool_holds_the_hangup_when_no_filler_can_cover_it(self):
+        tm = self._silent_tm(can_prompt_during_tool_call=False)
+        await self._run_one_pass(tm)
+
+        tm._hangup_after_goodbye.assert_not_awaited()
+
+    async def test_a_model_that_speaks_a_filler_keeps_the_hangup(self):
+        tm = self._silent_tm(can_prompt_during_tool_call=True)
+        await self._run_one_pass(tm)
+
+        tm._hangup_after_goodbye.assert_awaited_once_with(HangupReason.INACTIVITY_TIMEOUT)
+
+    async def test_inactivity_counts_from_the_tool_result(self):
+        tm = make_tm(tools_params={"book": {"url": "https://api.example/book"}})
+        tm.language = "en"
+        tm.tools["s2s"].can_prompt_during_tool_call = False
+        tm.last_transmitted_timestamp = time.time() - 30
+        tm._start_api_call_detail = MagicMock(return_value={})
+        tm._finalize_api_call_detail = MagicMock()
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch(
+                "bolna.agent_manager.task_manager.trigger_api",
+                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
+            ),
+        ):
+            await tm._s2s_execute_tool(s2s_events.FunctionCall(name="book", call_id="c1", arguments="{}"))
+
+        assert time.time() - tm.last_transmitted_timestamp < 1
 
 
 class TestToolDispatch:

@@ -19,6 +19,8 @@ class BaseS2SProvider(ABC):
 
     input_sample_rate: int
     output_sample_rate: int = 24000
+    # Whether trigger_response can run while a tool call awaits its result without cancelling it.
+    can_prompt_during_tool_call: bool = True
 
     def __init__(
         self,

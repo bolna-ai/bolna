@@ -9202,6 +9202,11 @@ class TaskManager(BaseManager):
             return True  # no silence hangup to hand over to: a cap would leave the caller in dead air
         return self._silence_repeats_sent < self.max_silence_repeats or self.tools["llm_agent"].silence_exit_pending()
 
+    def _s2s_tool_waits_in_silence(self) -> bool:
+        """A tool is running on an s2s model that cannot speak a filler over it; the stall backstop still bounds it."""
+        tool_running = any(not task.done() for task in getattr(self, "_s2s_tool_tasks", ()))
+        return tool_running and not self.tools["s2s"].can_prompt_during_tool_call
+
     def _pipeline_busy(self, audio_playing):
         """True while the agent is speaking or about to: response_in_pipeline can read False in the gap between a response's synth push and its first audio chunk, so _synthesis_awaiting_first_audio covers it."""
         return audio_playing or self.response_in_pipeline or self._synthesis_awaiting_first_audio
@@ -9339,6 +9344,7 @@ class TaskManager(BaseManager):
                 self.hang_conversation_after > 0
                 and time_since_last_spoken_ai_word > self.hang_conversation_after
                 and time_since_user_last_spoke > self.hang_conversation_after
+                and not self._s2s_tool_waits_in_silence()
             ):
                 logger.info(
                     f"{time_since_last_spoken_ai_word} seconds since AI last spoke and {time_since_user_last_spoke} seconds since user last spoke, both exceed {self.hang_conversation_after}s timeout - hanging up"
@@ -10110,6 +10116,9 @@ class TaskManager(BaseManager):
         )
         await s2s.send_function_result(event.call_id, event.name, result)
         await s2s.commit_function_results()
+        if not s2s.can_prompt_during_tool_call:
+            # The silence was the tool's, so inactivity counts from its result, not from before the call.
+            self.last_transmitted_timestamp = time.time()
         if ends_call:
             # Armed only once the commit returns, so the next turn to complete is the goodbye.
             # OpenAI guarantees that by awaiting the tool-call turn's response.done inside
@@ -10126,7 +10135,7 @@ class TaskManager(BaseManager):
         # Without this the caller hears dead air for as long as the tool takes, and the
         # are-you-still-there watchdog fires into the gap.
         filler = compute_function_pre_call_message(self.language, tool_name, params.get("pre_call_message"))
-        if filler:
+        if filler and self.tools["s2s"].can_prompt_during_tool_call:
             await self.tools["s2s"].trigger_response(instructions=f"Say exactly this, and nothing else: {filler}")
 
     async def _s2s_call_api_tool(self, tool_name, args, params, meta_info):

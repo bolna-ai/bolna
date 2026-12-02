@@ -41,6 +41,8 @@ class GeminiLiveS2S(BaseS2SProvider):
 
     input_sample_rate = 16000
     output_sample_rate = 24000
+    # A client turn interrupts generation, and the server cancels the paused tool call with it.
+    can_prompt_during_tool_call = False
 
     def __init__(
         self,
