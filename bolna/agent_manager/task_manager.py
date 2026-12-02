@@ -6569,6 +6569,7 @@ class TaskManager(BaseManager):
                             transcript=transcript_content,
                             is_audio_playing=audio_playing or self.response_in_pipeline,
                             welcome_played=self.tools["input"].welcome_message_played(),
+                            over_goodbye=self._hangup_interruptible_window is True,
                         ):
                             logger.info(f"Condition for interruption hit")
                             caller_onset = self.interruption_manager.get_barge_in_onset(
@@ -6731,6 +6732,7 @@ class TaskManager(BaseManager):
                             is_audio_playing=self.tools["input"].is_audio_being_played_to_user()
                             or self._goodbye_held is True,
                             welcome_played=self.tools["input"].welcome_message_played(),
+                            over_goodbye=self._hangup_interruptible_window is True,
                         ):
                             logger.info(
                                 f"Continuing the loop and ignoring the transcript received ({transcript_content}) in speech final as it is false interruption"

@@ -14,7 +14,7 @@ import pytest
 
 from bolna.agent_manager.interruption_manager import InterruptionManager
 from bolna.agent_manager.task_manager import TaskManager
-from bolna.constants import HANGUP_AFTER_REPLY
+from bolna.constants import ACCIDENTAL_INTERRUPTION_PHRASES, HANGUP_AFTER_REPLY
 from bolna.helpers.mark_event_meta_data import MarkEventMetaData
 
 CHUNKS = 6
@@ -72,7 +72,9 @@ def _task_manager():
     tm = TaskManager.__new__(TaskManager)
     marks = MarkEventMetaData()
     tm.mark_event_meta_data = marks
-    tm.interruption_manager = InterruptionManager(number_of_words_for_interruption=2)
+    tm.interruption_manager = InterruptionManager(
+        number_of_words_for_interruption=2, accidental_interruption_phrases=ACCIDENTAL_INTERRUPTION_PHRASES
+    )
     tm.number_of_words_for_interruption = 2
     tm.incremental_delay = 900
     tm.interruptible_hangup_message = True
@@ -354,6 +356,32 @@ async def test_a_closing_reply_too_short_to_barge_in_lets_the_hangup_proceed():
     assert PLAYOUT_S + 0.45 <= call.armed_s < PLAYOUT_S + 0.45 + PROMPT_S
 
 
+@pytest.mark.parametrize("reply", ["bye", "Bye.", "okay bye"])
+async def test_a_sign_off_over_the_goodbye_lets_the_hangup_proceed(reply):
+    # Deepgram sends lowercase text without punctuation, so its "bye" is exactly a stop phrase; others punctuate.
+    call = await _goodbye_call(
+        "end_call",
+        [
+            (PLAYOUT_S - 0.15, SPEECH_STARTED),
+            (PLAYOUT_S - 0.05, _interim(reply)),
+            (PLAYOUT_S + 0.2, _final(reply)),
+            (PLAYOUT_S + 0.4, SPEECH_ENDED),
+        ],
+    )
+
+    assert not call.resumed
+    assert call.tm.turns == []
+    assert PLAYOUT_S + 0.4 <= call.armed_s < PLAYOUT_S + 0.4 + PROMPT_S
+
+
+@pytest.mark.parametrize("words", ["wait", "hold on", "wait I have one more question"])
+async def test_a_stop_phrase_or_a_sentence_over_the_goodbye_resumes_the_call(words):
+    call = await _goodbye_call("end_call", [(PLAYOUT_S - 0.15, SPEECH_STARTED), (PLAYOUT_S + 0.1, _interim(words))])
+
+    assert call.resumed
+    assert call.armed_s is None
+
+
 async def test_a_closing_reply_ends_the_hold_on_a_bare_speech_ended():
     call = await _goodbye_call(
         "end_call",
@@ -398,13 +426,13 @@ async def test_a_closing_reply_over_speech_never_reported_ended_holds_until_stal
 
 
 async def test_a_pause_inside_the_callers_sentence_does_not_end_the_hold():
-    # The ASR finalizes "wait" at the pause, before any end of speech; the rest of the sentence is the barge-in.
+    # The ASR finalizes "actually" at the pause, before any end of speech; the rest of the sentence is the barge-in.
     call = await _goodbye_call(
         "end_call",
         [
             (PLAYOUT_S - 0.3, SPEECH_STARTED),
-            (PLAYOUT_S - 0.15, _interim("wait")),
-            (PLAYOUT_S + 0.2, _final("wait")),
+            (PLAYOUT_S - 0.15, _interim("actually")),
+            (PLAYOUT_S + 0.2, _final("actually")),
             (PLAYOUT_S + 0.5, _interim("I have one more question")),
         ],
     )
