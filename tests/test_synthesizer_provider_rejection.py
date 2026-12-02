@@ -232,19 +232,35 @@ def soniox():
     return SonioxSynthesizer(voice="Adrian", synthesizer_key="test-key", stream=True, task_manager_instance=MagicMock())
 
 
+def soniox_error(stream_id, code, message):
+    return {"stream_id": stream_id, "error_type": "rejected", "error_code": code, "error_message": message}
+
+
 async def test_soniox_rejecting_the_key_ends_the_call():
     synth = soniox()
-    rejection = {
-        "stream_id": "s1",
-        "error_type": "unauthenticated",
-        "error_code": 401,
-        "error_message": "Invalid API key",
-    }
+    synth.stream_id, synth._stream_open = "s1", True
 
-    chunks = await received(synth, [rejection])
+    chunks = await received(synth, [soniox_error("s1", 401, "Invalid API key")])
 
     assert chunks == []
     assert synth.connection_error == "Soniox rejected the request (401): Invalid API key"
+
+
+@pytest.mark.parametrize(
+    "frames_before",
+    [[], [{"stream_id": "s1", "terminated": True}]],
+    ids=["cancel still pending", "cancel crossed the stream's end"],
+)
+async def test_soniox_failing_a_cancelled_stream_keeps_the_call(frames_before):
+    synth = soniox()
+    synth.stream_id, synth._stream_open = "s1", True
+    await synth.handle_interruption()
+    synth.stream_id, synth._stream_open = "s2", True
+    live_audio = {"stream_id": "s2", "audio": "AAAA"}
+    synth.websocket = Frames(synth, [*frames_before, soniox_error("s1", 404, "Stream not found"), live_audio])
+
+    assert await asyncio.wait_for(anext(synth.receiver()), timeout=1) == b"\x00\x00\x00"
+    assert synth.connection_error is None
 
 
 async def test_cartesia_out_of_credits_ends_the_call():
