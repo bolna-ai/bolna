@@ -570,7 +570,8 @@ class TaskManager(BaseManager):
         self._goodbye_caller_speech = None
         # The caller's speech over the goodbye has produced words (or a key press) since it last started.
         self._goodbye_caller_words_heard = False
-        # The goodbye has played and its disconnect waits on the caller's speech; barge-in treats it as still playing.
+        # The goodbye has played and its disconnect waits on the caller (onset grace or hold); barge-in treats it as
+        # still playing.
         self._goodbye_held = False
         self._end_call_tool_call_id = None
         self._end_call_hangup_task = None
@@ -5426,6 +5427,7 @@ class TaskManager(BaseManager):
         try:
             waited_from = time.time()
             await self.wait_for_current_message()
+            await self.__wait_for_late_caller(waited_from)
             await self.__hold_for_goodbye_caller(waited_from)
         finally:
             self._hangup_interruptible_window = False
@@ -5453,7 +5455,9 @@ class TaskManager(BaseManager):
             self._goodbye_caller_words_heard = True
 
     def _note_goodbye_caller_speech_started(self):
-        held = self._goodbye_held is True
+        # A hold runs on input the caller has given. In the onset grace before it nothing is pending yet, and a speech
+        # start is what the grace waits for.
+        held = self._goodbye_held is True and self._goodbye_caller_input_pending()
         if not self._transcriber_reports_speech_end():
             if held or self._hangup_interruptible_window is not True:
                 # Only words extend a hold already running, so voice activity alone cannot chain it.
@@ -5528,14 +5532,54 @@ class TaskManager(BaseManager):
             self._goodbye_held = False
             logger.info(f"Goodbye hold ended after {time.time() - held_at:.2f}s: {reason}")
 
-    def __goodbye_hold_end(self, deadline, wordless_deadline):
-        """Why the hold for the caller ends now, or None while it goes on."""
+    async def __wait_for_late_caller(self, waited_from):
+        """Wait up to the transcriber's speech onset lag for a first caller event before the disconnect commits.
+
+        A caller who started speaking in the goodbye's last moments shows up only that long after playout. An event
+        inside the grace starts the hold; none commits the disconnect as before. The grace stays within the playout
+        wait's deadline.
+        """
+        if self._hangup_interruptible_window is not True or self._goodbye_caller_input_pending():
+            return
+        if self.__goodbye_wait_cut_short() is not None:
+            return
+        lag = getattr(self._active_tool("transcriber"), "speech_onset_lag_s", 0)
+        if not lag:
+            return
+        started = time.time()
+        grace_end = min(started + lag, self._expected_playout_end(waited_from) + self.hangup_mark_event_timeout)
+        outcome = "goodbye task cancelled"
+        self._goodbye_held = True
+        try:
+            while True:
+                if (cut_short := self.__goodbye_wait_cut_short()) is not None:
+                    outcome = cut_short
+                    break
+                if self._goodbye_caller_input_pending():
+                    outcome = f"caller spoke at +{time.time() - started:.2f}s"
+                    break
+                if time.time() >= grace_end:
+                    outcome = "no caller input"
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            self._goodbye_held = False
+            logger.info(f"Goodbye onset grace of {lag}s ended: {outcome}")
+
+    def __goodbye_wait_cut_short(self):
+        """Why waiting on the caller after the goodbye stops early, or None."""
         if self._hangup_interruptible_window is not True:
             return "barge-in" if self._hangup_cancelled else "window closed"
         if self.conversation_ended:
             return "call ended"
         if self._caller_disconnected():
             return "caller hung up"
+        return None
+
+    def __goodbye_hold_end(self, deadline, wordless_deadline):
+        """Why the hold for the caller ends now, or None while it goes on."""
+        if (cut_short := self.__goodbye_wait_cut_short()) is not None:
+            return cut_short
         if not self._goodbye_caller_input_pending():
             return "caller input ended" if self._goodbye_caller_input_at is None else "caller input went stale"
         now = time.time()

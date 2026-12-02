@@ -31,6 +31,9 @@ class PixaTranscriber(BaseTranscriber):
     - Models: pixa-1 (default), whisper-1
     """
 
+    # No voice activity event: onset shows up as the first partial transcript.
+    speech_onset_lag_s = 1.0
+
     def __init__(
         self,
         telephony_provider,

@@ -30,6 +30,9 @@ load_dotenv()
 
 
 class DeepgramTranscriber(BaseTranscriber):
+    # Nova's SpeechStarted voice activity event, measured 0.42-0.54s after onset; Flux overrides it.
+    speech_onset_lag_s = 0.6
+
     @property
     def is_english(self):
         return bool(self.language and self.language.startswith("en"))
@@ -136,6 +139,9 @@ class DeepgramTranscriber(BaseTranscriber):
         # Read by task_manager: a nova final can land at a pause inside the caller's sentence (endpointing), and
         # UtteranceEnd reports the end of their speech after it. Flux finalizes whole turns.
         self.finalizes_at_pauses = not self.is_flux_model
+        if self.is_flux_model:
+            # Flux reports a turn start along with its first words.
+            self.speech_onset_lag_s = 1.0
         _eot_threshold = kwargs.get("eot_threshold")
         self.eot_threshold = _eot_threshold if _eot_threshold is not None else DEEPGRAM_FLUX_EOT_THRESHOLD
         self.eager_eot_threshold = kwargs.get("eager_eot_threshold")

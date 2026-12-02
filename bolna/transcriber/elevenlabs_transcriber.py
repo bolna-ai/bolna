@@ -24,6 +24,9 @@ load_dotenv()
 
 
 class ElevenLabsTranscriber(BaseTranscriber):
+    # No voice activity event: speech starts with the first partial transcript.
+    speech_onset_lag_s = 1.0
+
     def __init__(
         self,
         telephony_provider,
