@@ -90,7 +90,10 @@ async def _speculate(llm):
     tm.prompt_transcript_due = TaskManager.prompt_transcript_due.__get__(tm, TaskManager)
     tm.tools = {"llm_agent": StreamingContextualAgent(llm)}
     speculate = TaskManager._TaskManager__speculative_followup_text.__get__(tm, TaskManager)
-    with patch("bolna.llms.gemini_llm.convert_to_request_log"):
+    with (
+        patch("bolna.llms.gemini_llm.convert_to_request_log"),
+        patch("bolna.llms.tool_call_accumulator.convert_to_request_log"),
+    ):
         return await speculate("en", USER, USER)
 
 
