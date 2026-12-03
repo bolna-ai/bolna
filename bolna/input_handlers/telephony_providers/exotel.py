@@ -27,12 +27,18 @@ class ExotelInputHandler(TelephonyInputHandler):
             observable_variables=observable_variables,
         )
         self.io_provider = "exotel"
+        self.media_format = {}
 
     async def call_start(self, packet):
-        start = packet["start"]
-        self.call_sid = start["call_sid"]
-        self.stream_sid = start["stream_sid"]
+        start = packet.get("start") or {}
+        self.call_sid = start.get("call_sid") or start.get("callSid") or packet.get("call_sid")
+        self.stream_sid = start.get("stream_sid") or start.get("streamSid") or packet.get("stream_sid")
+        self.media_format = start.get("media_format") or start.get("mediaFormat") or {}
 
     def get_mark_event_meta_data_obj(self, packet):
-        mark_id = packet["mark"]["name"]
+        if self.mark_event_meta_data is None:
+            return {}
+        mark_id = (packet.get("mark") or {}).get("name") or packet.get("name")
+        if not mark_id:
+            return {}
         return self.mark_event_meta_data.fetch_data(mark_id)
