@@ -2523,7 +2523,7 @@ class TaskManager(BaseManager):
     def __get_agent_object(self, llm, agent_type, assistant_config=None):
         self.agent_type = agent_type
         if agent_type == "simple_llm_agent":
-            llm_agent = StreamingContextualAgent(llm)
+            llm_agent = StreamingContextualAgent(llm, allow_voicemail_degradation=self.turn_based_conversation)
         elif agent_type == "graph_agent":
             logger.info("Setting up graph agent with rag-proxy-server support")
             llm_config = self.task_config["tools_config"]["llm_agent"].get("llm_config", {})
@@ -2700,9 +2700,11 @@ class TaskManager(BaseManager):
         prompt_responses = kwargs.get("prompt_responses", None)
         if not prompt_responses:
             prompt_responses = await get_prompt_responses(assistant_id=self.assistant_id, local=self.is_local)
-        if not isinstance(prompt_responses, dict):
+        if not isinstance(prompt_responses, dict) and self.is_local:
             # A local run has no prompt store (and S3 may not answer): fall back to a
-            # default system prompt instead of crashing on the missing file.
+            # default system prompt instead of crashing on the missing file. Hosted
+            # agents keep failing here so a prompt-store outage never silently swaps
+            # in the generic prompt.
             prompt_responses = {}
             logger.info("No stored prompts found; falling back to the default assistant prompt")
 
@@ -2725,7 +2727,7 @@ class TaskManager(BaseManager):
             self.prompts = self.__prefill_prompts(
                 self.task_config, prompt_responses.get(current_task, None), self.task_config["task_type"]
             )
-            if self.prompts is None:
+            if self.prompts is None and self.is_local:
                 self.prompts = {"system_prompt": DEFAULT_ASSISTANT_PROMPT}
 
         if "system_prompt" in self.prompts:

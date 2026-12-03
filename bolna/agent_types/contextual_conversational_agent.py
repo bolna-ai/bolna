@@ -13,7 +13,7 @@ logger = configure_logger(__name__)
 
 
 class StreamingContextualAgent(BaseAgent):
-    def __init__(self, llm):
+    def __init__(self, llm, allow_voicemail_degradation=False):
         super().__init__()
         self.llm = llm
         self.conversation_completion_llm = OpenAiLLM(model=os.getenv("CHECK_FOR_COMPLETION_LLM", llm.model))
@@ -23,8 +23,11 @@ class StreamingContextualAgent(BaseAgent):
                 base_url=os.getenv("AZURE_OPENAI_BASE_URL") or os.getenv("AZURE_OPENAI_ENDPOINT"),
             )
         except Exception as e:
-            # Voicemail detection needs Azure credentials that a chat-only or text-only
-            # agent never does; degrade to a no-op instead of blocking agent setup.
+            # Voicemail detection needs Azure credentials that a turn-based (text-only)
+            # agent never does; only there may setup degrade to a no-op. Hosted agents
+            # keep failing fast so a broken Azure config never silently drops detection.
+            if not allow_voicemail_degradation:
+                raise
             logger.warning(f"Voicemail detection disabled, Azure LLM not configured: {e}")
             self.voicemail_llm = None
         self.history = [{"content": ""}]
