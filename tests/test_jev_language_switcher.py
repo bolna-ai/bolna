@@ -6,7 +6,10 @@ import aiohttp
 import pytest
 
 from bolna.helpers.jev_language_switcher import (
+    INDIAN_PROFILE,
     LANGS,
+    MANDARIN_LANGS,
+    MANDARIN_PROFILE,
     JevLanguageSwitcher,
     build_jev_explicit_request,
     build_jev_request,
@@ -15,6 +18,7 @@ from bolna.helpers.jev_language_switcher import (
     decide_explicit_from_answers,
     decide_from_answers,
     flatten_answers,
+    profile_for,
 )
 
 MOD = "bolna.helpers.jev_language_switcher"
@@ -722,3 +726,201 @@ def test_jev_judge_is_chosen_only_when_it_can_judge_the_call(monkeypatch):
         monkeypatch.delenv("TYPESAFE_API_KEY")
         assert not isinstance(build_language_switcher(["hi", "en"], model=JEV_MODEL), JevLanguageSwitcher)
         assert not isinstance(build_language_switcher(["hi", "en"]), JevLanguageSwitcher)
+
+
+# ── English + Mandarin agents ────────────────────────────────────────────────────
+
+
+def mandarin_answers(lang, conf=0.95, clause=0.95, filler=0.05, data=0.02, english=0.05, wants=None, refuses=None):
+    a = {
+        "language": {"choice": lang, "confidence": conf, "probabilities": {lang: conf}},
+        "has_clause": clause,
+        "filler_only": filler,
+        "data_readout": data,
+        "english_frame": english,
+    }
+    for code in MANDARIN_LANGS:
+        a[f"wants_{code}"] = 0.9 if code == wants else 0.02
+        a[f"refuses_{code}"] = 0.9 if code == refuses else 0.02
+    return a
+
+
+def test_the_family_follows_the_agents_languages():
+    assert profile_for(["en", "zh"]) is MANDARIN_PROFILE
+    assert profile_for(["zh-CN", "en"]) is MANDARIN_PROFILE
+    assert profile_for(["hi", "en"]) is INDIAN_PROFILE
+    assert profile_for(["en"]) is INDIAN_PROFILE
+    assert profile_for(["en", "zh", "hi"]) is None
+    assert profile_for([]) is None
+
+
+def test_jev_judges_english_and_mandarin_agents_but_not_mixed_families(monkeypatch):
+    with patch("bolna.helpers.language_switcher.LiteLLM"):
+        monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test")
+        assert isinstance(build_language_switcher(["en", "zh"], model=JEV_MODEL), JevLanguageSwitcher)
+        assert not isinstance(build_language_switcher(["zh", "hi"], model=JEV_MODEL), JevLanguageSwitcher)
+
+
+def test_a_mandarin_agent_is_asked_the_mandarin_questions():
+    questions = build_jev_request("jev-1.13.0", "我要check一下booking", ["en", "zh"])["questions"]
+    assert set(questions["language"]["criteria"]) == {"en", "zh", "other"}
+    assert any(
+        "我要check一下booking is Chinese" in rule for rule in questions["language"]["instructions"]["how_to_decide"]
+    )
+    assert any(
+        "I work at 阿里巴巴 is English" in rule for rule in questions["language"]["instructions"]["how_to_decide"]
+    )
+    assert "I work at 阿里巴巴" in questions["english_frame"]["criteria"]["true"]["examples"]
+    assert "中文" in questions["wants_zh"]["instructions"]["language_name_can_be_written_as"]
+    assert "英文" in questions["refuses_en"]["instructions"]["language_name_can_be_written_as"]
+    assert "好的" in questions["filler_only"]["criteria"]["true"]["what"]
+    assert "我要check一下我的booking" in questions["english_frame"]["criteria"]["false"]["examples"]
+    assert "hindi_or_marathi" not in questions
+    assert not {"wants_hi", "refuses_hi"} & set(questions)
+
+
+def test_an_explicit_mandarin_request_uses_the_mandarin_yes_words():
+    body = build_jev_explicit_request("jev-1.13.0", "好的", "okay", "要不要用中文？", ["en", "zh"])
+    assert "好的" in body["questions"]["says_yes"]["criteria"]["true"]["what"]
+    assert (
+        body["questions"]["agent_offer"]["criteria"]["zh"]["what"]
+        == "Offers, or asks to confirm, only Mandarin Chinese"
+    )
+
+
+def test_data_tokens_weigh_chinese_character_by_character():
+    assert data_tokens("我要订3张票，明天下午的") == (1, 11)
+    assert data_tokens("一二三四五") == (5, 5)
+    assert data_tokens("我的号码是一三八") == (3, 8)
+
+
+MANDARIN_CASES = [
+    (
+        "chinese-sentence-with-a-digit-switches",
+        "我要订3张票，明天下午的",
+        "en",
+        mandarin_answers("zh"),
+        "zh",
+        "speaking Mandarin Chinese",
+    ),
+    (
+        "named-request-switches",
+        "可以说中文吗",
+        "en",
+        mandarin_answers("zh", wants="zh"),
+        "zh",
+        "asked for Mandarin Chinese",
+    ),
+    (
+        "english-words-in-chinese-stay",
+        "我要check一下booking",
+        "zh",
+        mandarin_answers("zh"),
+        None,
+        "speaking the active language",
+    ),
+    (
+        "chinese-acknowledgement-stays",
+        "好的",
+        "en",
+        mandarin_answers("zh", clause=0.05, filler=0.9),
+        None,
+        "filler",
+    ),
+    (
+        "english-after-a-chinese-filler-switches",
+        "嗯, I want to pay the bill",
+        "zh",
+        mandarin_answers("zh", english=0.9),
+        "en",
+        "speaking English",
+    ),
+    (
+        "another-language-stays",
+        "मुझे हिंदी में बात करनी है",
+        "en",
+        mandarin_answers("other", conf=0.9),
+        None,
+        "language unclear",
+    ),
+    (
+        "chinese-number-readout-stays",
+        "一三八一二三四五六七八",
+        "en",
+        mandarin_answers("zh", clause=0.05, data=0.9),
+        None,
+        "readout",
+    ),
+    (
+        "a-language-name-alone-asks-for-it",
+        "中文",
+        "en",
+        mandarin_answers("zh", clause=0.05, filler=0.6),
+        "zh",
+        "named Mandarin Chinese",
+    ),
+    (
+        "english-named-alone-asks-for-it",
+        "English.",
+        "zh",
+        mandarin_answers("en", clause=0.05, filler=0.6),
+        "en",
+        "named English",
+    ),
+    (
+        "naming-the-active-language-stays",
+        "中文。",
+        "zh",
+        mandarin_answers("zh", clause=0.05, filler=0.6),
+        None,
+        "already active",
+    ),
+    (
+        "saying-their-chinese-is-poor-in-chinese-switches",
+        "我中文不好",
+        "zh",
+        mandarin_answers("zh", refuses="zh"),
+        "en",
+        "can't follow Mandarin Chinese",
+    ),
+    (
+        "saying-their-chinese-is-poor-while-in-english-stays",
+        "我中文不好",
+        "en",
+        mandarin_answers("zh", refuses="zh"),
+        None,
+        "refused Mandarin Chinese",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "transcript, active, answers, target, reason",
+    [case[1:] for case in MANDARIN_CASES],
+    ids=[case[0] for case in MANDARIN_CASES],
+)
+def test_mandarin_rules_follow_the_switch_prompt(transcript, active, answers, target, reason):
+    result = decide_from_answers(answers, transcript, "", active, ["en", "zh"])
+    assert result["target_language"] == target
+    assert reason in result["reasoning"]
+
+
+def test_a_bare_language_name_switches_with_an_explicit_confident_request():
+    result = decide_from_answers(mandarin_answers("zh", clause=0.05, filler=0.6), "中文", "", "en", ["en", "zh"])
+    assert result["explicit_request"] is True
+    assert result["target_confidence"] >= 0.7
+
+
+def test_refusing_the_active_language_clears_the_switch_bar_even_when_soft():
+    answers = mandarin_answers("zh")
+    answers["refuses_zh"] = 0.6
+    result = decide_from_answers(answers, "我中文不好", "", "zh", ["en", "zh"])
+    assert result["target_language"] == "en"
+    assert result["target_confidence"] == 0.7
+
+
+def test_the_two_language_rules_stay_off_for_indian_agents():
+    named = decide_from_answers(_answers("hi", clause=0.05, filler=0.6), "Hindi", "", "en", ["hi", "en"])
+    refused = decide_from_answers(_answers("hi", refuses="hi"), "मुझे हिंदी नहीं आती", "", "hi", ["hi", "en"])
+    assert named["target_language"] is None
+    assert refused["target_language"] is None

@@ -846,6 +846,8 @@ class GraphNode(BaseModel):
 class GraphAgentConfig(Llm):
     agent_information: str
     nodes: List[GraphNode]
+    # Tried in order when a turn fails before any output, on the agent's model or a node's own.
+    fallbacks: Optional[List[LlmFallback]] = None
     current_node_id: str
     context_data: Optional[dict] = None
     # Variable path -> declared type, used to coerce expression-routing comparisons into
@@ -925,6 +927,8 @@ class GraphAgentConfig(Llm):
 
 class KnowledgeAgentConfig(Llm):
     agent_information: Optional[str] = "Knowledge-based AI assistant"
+    # Tried in order when a turn fails before any output.
+    fallbacks: Optional[List[LlmFallback]] = None
     prompt: Optional[str] = None
     rag_config: Optional[Dict] = None
     llm_provider: Optional[str] = "openai"

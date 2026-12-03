@@ -28,6 +28,7 @@ from bolna.constants import (
 )
 from bolna.enums import Verbosity
 from bolna.helpers.utils import convert_to_request_log, compute_function_pre_call_message, now_ms
+from .first_chunk_deadline import chat_chunk_has_output
 from .openai_base import OpenAICompatibleLLM
 from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
@@ -173,6 +174,7 @@ class AzureLLM(OpenAICompatibleLLM):
                 http_client=get_shared_http_client(base_url=overflow["base_url"], http2=False),
             )
             logger.info(f"Azure LLM overflow target ready: {self._overflow_model} @ {overflow['base_url']}")
+        self._init_first_chunk_deadline()
 
         # Responses API: uses v1 endpoint with regular AsyncOpenAI client
         self._init_responses_api(
@@ -207,15 +209,52 @@ class AzureLLM(OpenAICompatibleLLM):
     async def _route_completion(self, model_args):
         return await self._create_completion(model_args)
 
-    async def _create_completion(self, model_args):
-        """Start a completion, overflowing when the pool cannot serve it. Returns (completion, overflowed)."""
+    async def _create_completion(self, model_args, on_overflow=None):
+        """Start a completion, overflowing when the pool cannot serve it. Returns (completion, overflowed).
+
+        on_overflow() runs as the turn moves to the overflow, before the overflow answers.
+        """
         try:
             return await self.async_client.chat.completions.create(**model_args), False
         except (APIStatusError, APIConnectionError) as e:
             if self._overflow_client is None or not should_overflow(e):
                 raise
             logger.warning(f"Azure OpenAI saturated, overflowing turn to {self._overflow_model} run_id={self.run_id}")
+            if on_overflow is not None:
+                on_overflow()
             return await self._overflow_completion(model_args), True
+
+    async def _open_turn_stream(self, model_args, meta_info):
+        """(stream, overflowed); a turn that sends nothing in time is re-issued, on the overflow target if there is one.
+
+        In a fallback chain a silent turn still spills to the overflow, as a saturated one does, before the chain
+        moves the call; one already on the overflow goes to the chain.
+        """
+        overflowed = False
+
+        def overflowing():
+            nonlocal overflowed
+            overflowed = True
+
+        async def first_attempt():
+            nonlocal overflowed
+            stream, overflowed = await self._create_completion(model_args, on_overflow=overflowing)
+            return stream
+
+        async def reissue():
+            if self._overflow_client is not None and not overflowed:
+                overflowing()
+                return await self._overflow_completion(model_args)
+            return await first_attempt()
+
+        stream = await self._open_stream_with_deadline(
+            first_attempt,
+            reissue,
+            meta_info,
+            chat_chunk_has_output,
+            has_spare=lambda: self._overflow_client is not None and not overflowed,
+        )
+        return stream, overflowed
 
     async def _overflow_completion(self, model_args):
         overflow_args = {
@@ -291,7 +330,7 @@ class AzureLLM(OpenAICompatibleLLM):
         finish_reason = None
 
         try:
-            completion_stream, turn_overflowed = await self._create_completion(model_args)
+            completion_stream, turn_overflowed = await self._open_turn_stream(model_args, meta_info)
         except BadRequestError as e:
             logger.error(f"Azure OpenAI bad request: {e}")
             raise

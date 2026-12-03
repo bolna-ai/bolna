@@ -81,7 +81,13 @@ from .interruption_manager import InterruptionManager
 from bolna.agent_types import *
 from bolna.providers import *
 from bolna.s2s import events as s2s_events
-from bolna.helpers.fallbacks import FallbackEntry, FallbackRecorder, ProviderUnhealthy, start_on_healthy
+from bolna.helpers.fallbacks import (
+    FallbackEntry,
+    FallbackRecorder,
+    ProviderUnhealthy,
+    configured_model,
+    start_on_healthy,
+)
 from bolna.llms.fallback_llm import (
     REASONING_SETTINGS,
     FallbackLLM,
@@ -110,6 +116,8 @@ from bolna.helpers.jev_language_switcher import build_language_switcher
 from bolna.transcriber.transcriber_pool import TranscriberPool
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 from bolna.helpers.utils import (
+    spoken_word_count,
+    word_tokens,
     structure_system_prompt,
     compute_function_pre_call_message,
     select_message_by_language,
@@ -250,7 +258,7 @@ def _inject_web_search_tool(api_tools, cfg: WebSearchConfig):
 
 def is_alphanumeric_readout(text: str) -> bool:
     """Code readout, not language evidence (rule 3a): ≥1 digit-bearing token, ≤2 others."""
-    tokens = re.findall(r"\w+", text or "", flags=re.UNICODE)
+    tokens = word_tokens(text)
     if not tokens:
         return False
     code_tokens = [t for t in tokens if any(ch.isdigit() for ch in t)]
@@ -1534,7 +1542,11 @@ class TaskManager(BaseManager):
 
         if self.task_config["tools_config"]["output"] is None:
             logger.info("Not setting up any output handler as it is none")
-        elif self.task_config["tools_config"]["output"]["provider"] in SUPPORTED_OUTPUT_HANDLERS.keys():
+        # A chat always takes the default handler, whatever channel the agent is stored with.
+        elif (
+            turn_based_conversation
+            or self.task_config["tools_config"]["output"]["provider"] in SUPPORTED_OUTPUT_HANDLERS
+        ):
             # Explicitly use default for turn based conversation as we expect to use HTTP endpoints
             if turn_based_conversation:
                 logger.info("Connected through dashboard and hence using default output handler")
@@ -1612,7 +1624,8 @@ class TaskManager(BaseManager):
             await asyncio.gather(*tasks)
 
     def __setup_input_handlers(self, turn_based_conversation, input_queue, should_record):
-        if self.task_config["tools_config"]["input"]["provider"] in SUPPORTED_INPUT_HANDLERS.keys():
+        # A chat always takes the default handler, whatever channel the agent is stored with.
+        if turn_based_conversation or self.task_config["tools_config"]["input"]["provider"] in SUPPORTED_INPUT_HANDLERS:
             input_kwargs = {
                 "queues": self.queues,
                 "websocket": self.websocket,
@@ -1979,7 +1992,7 @@ class TaskManager(BaseManager):
                     LID_PROVIDER = self.task_config.get("tools_config", {}).get(
                         "language_switch_lid_provider"
                     ) or os.getenv("LID_PROVIDER", "sarvam")
-                    lid_config = {"telephony_provider": provider}
+                    lid_config = {"telephony_provider": provider, "labels": list(transcribers.keys())}
                     switch_enabled = self.__language_switch_enabled()
                     if switch_enabled:
                         # language_switch_llm (azure or jev flag) overrides the model; absent → default.
@@ -2118,7 +2131,7 @@ class TaskManager(BaseManager):
     def __start_on_healthy(self, component, config, primary, entries):
         """Where one language of a transcriber or voice starts; a provider passed over is recorded as a fallback."""
         provider = config.get("provider") or config.get("model")
-        model = (config.get("provider_config") or config).get("model")
+        model = configured_model(config)
         own = FallbackEntry(provider, model, lambda: primary, config=config)
         start = start_on_healthy(own, entries, self.unhealthy_providers.get(component) or ())
         if start.entry is not own:
@@ -2126,7 +2139,7 @@ class TaskManager(BaseManager):
                 # Engines, as request logs name each voice.
                 failed_model, served_model = primary.get_engine(), start.instance.get_engine()
             else:
-                failed_model, served_model = getattr(primary, "model", None), start.entry.model
+                failed_model, served_model = model, start.entry.model
             self.fallback_recorder.record(
                 component,
                 {"provider": provider, "model": failed_model},
@@ -2149,8 +2162,8 @@ class TaskManager(BaseManager):
             entries.append(FallbackEntry(provider, entry.get("model"), build, config=entry))
         return entries
 
-    def __on_transcriber_fallback(self, label, failed, replacement, entry, error):
-        failed_info = {"provider": self.transcriber_provider, "model": getattr(failed, "model", None)}
+    def __on_transcriber_fallback(self, label, failed, replacement, entry, error, failed_config=None):
+        failed_info = {"provider": self.transcriber_provider, "model": configured_model(failed_config)}
         self.fallback_recorder.record(
             FallbackComponent.TRANSCRIBER,
             failed_info,
@@ -2375,7 +2388,7 @@ class TaskManager(BaseManager):
             entries.append(FallbackEntry(entry["provider"], model, build, config=entry))
         return entries
 
-    def __on_synthesizer_fallback(self, label, failed, replacement, entry, error):
+    def __on_synthesizer_fallback(self, label, failed, replacement, entry, error, failed_config=None):
         # The engine is what request logs name each voice by, so usage on either side of the switch matches them.
         failed_info = {"provider": self.synthesizer_provider, "model": failed.get_engine()}
         self.fallback_recorder.record(
@@ -2386,9 +2399,9 @@ class TaskManager(BaseManager):
             error=str(error) if error else None,
             replacement=replacement,
         )
-        # Health is kept under the model the voice's own turns report, which is not always its engine.
+        # Health is kept under the voice's configured model, as its own turns report it; usage under its engine.
         self.__spawn_health_report(
-            FallbackComponent.SYNTHESIZER, failed_info["provider"], getattr(failed, "model", None)
+            FallbackComponent.SYNTHESIZER, failed_info["provider"], configured_model(failed_config)
         )
         self.__set_synthesizer_identity(
             entry.provider,
@@ -2422,7 +2435,8 @@ class TaskManager(BaseManager):
 
     def __with_llm_fallbacks(self, llm):
         """The conversation LLM followed by the agent's fallback models, each built only when a turn needs it."""
-        fallbacks = self.llm_agent_config.get("fallbacks") or []
+        # Graph and knowledge-base agents keep their LLM settings one level down, under llm_config.
+        fallbacks = (self.llm_agent_config.get("llm_config") or self.llm_agent_config).get("fallbacks") or []
         if not fallbacks:
             return llm
         # Per-call backend for each entry, in the same order; a missing one leaves the provider's env defaults.
@@ -2459,12 +2473,14 @@ class TaskManager(BaseManager):
             passed_over=passed_over,
         )
 
-    def __on_llm_retry(self, error):
+    def __on_llm_retry(self, error, failed=None):
         """A failed attempt counts against the model even when its second try answers the turn."""
-        self.__spawn_health_report(FallbackComponent.LLM, self.llm_config.get("provider"), self.llm_config.get("model"))
+        failed = failed or {"provider": self.llm_config.get("provider"), "model": self.llm_config.get("model")}
+        self.__spawn_health_report(FallbackComponent.LLM, failed["provider"], failed["model"])
 
-    def __on_llm_fallback(self, error, entry, meta_info):
-        failed = {"provider": self.llm_config.get("provider"), "model": self.llm_config.get("model")}
+    def __on_llm_fallback(self, error, entry, meta_info, failed=None):
+        # A graph node on its own model names it; otherwise the agent's own LLM is the one that failed.
+        failed = failed or {"provider": self.llm_config.get("provider"), "model": self.llm_config.get("model")}
         skipped = isinstance(error, ProviderUnhealthy)
         if skipped:
             reason = FallbackReason.PROVIDER_UNHEALTHY
@@ -2576,7 +2592,7 @@ class TaskManager(BaseManager):
                 injected_cfg["opening_language"] = graph_opening_language(self.task_config)
             injected_cfg["execution_id"] = self.run_id
 
-            llm_agent = GraphAgent(injected_cfg)
+            llm_agent = GraphAgent(injected_cfg, wrap_llm=self.__with_llm_fallbacks)
             logger.info("Graph agent created with rag-proxy-server support")
         elif agent_type == "knowledgebase_agent":
             logger.info("Setting up knowledge agent with rag-proxy-server support")
@@ -2617,7 +2633,7 @@ class TaskManager(BaseManager):
             injected_cfg["language"] = self.language
             injected_cfg["execution_id"] = self.run_id
 
-            llm_agent = KnowledgeBaseAgent(injected_cfg)
+            llm_agent = KnowledgeBaseAgent(injected_cfg, wrap_llm=self.__with_llm_fallbacks)
             logger.info("Knowledge agent created with rag-proxy-server support")
         else:
             raise f"{agent_type} Agent type is not created yet"
@@ -5101,9 +5117,10 @@ class TaskManager(BaseManager):
         empty_turn_detail = None
         if not llm_response.strip():
             # Newest first: a turn that recovered from a stale response id and then came back empty
-            # records both, and the later error is the one that silenced it.
+            # records both, and the later error is the one that silenced it. An error the turn was
+            # re-issued after did not silence it.
             errors = meta_info.get("_non_fatal_errors", [])
-            reason = next((e.get("error") for e in reversed(errors) if e.get("error")), None)
+            reason = next((e.get("error") for e in reversed(errors) if e.get("error") and not e.get("reissued")), None)
             if reason is None:
                 # Chat-completions has no incomplete event, so record the empty turn here to keep it observable.
                 reason = meta_info.get("llm_finish_reason")
@@ -6260,8 +6277,11 @@ class TaskManager(BaseManager):
         return tool
 
     def _component_model(self, kind):
-        """Model of the live transcriber/synthesizer. None where the provider has no model (azure ASR)."""
-        return getattr(self._active_tool(kind), "model", None)
+        """The configured model of the transcriber/synthesizer serving the call, the name the breaker knows it by."""
+        tool = self.tools.get(kind)
+        if isinstance(tool, (TranscriberPool, SynthesizerPool)):
+            return configured_model(tool.serving_config)
+        return configured_model(self.task_config["tools_config"].get(kind))
 
     async def _report_component_health(self, service, provider, process_latency_ms, connect_flag):
         """Per-turn ASR/TTS success for the shadow breaker, plus the connection latency once."""
@@ -6430,7 +6450,7 @@ class TaskManager(BaseManager):
                         # Post-welcome interim → clear stale flag set by pre-welcome SpeechStarted (welcome-audio bleed).
                         self._speech_started_before_welcome = False
 
-                        interim_transcript_len += len(message["data"].get("content").strip().split(" "))
+                        interim_transcript_len += spoken_word_count(message["data"].get("content").strip())
                         transcript_content = message["data"].get("content", "")
 
                         # Re-delivery of an already-processed transcript isn't new speech, even while its reply plays.
@@ -6606,7 +6626,7 @@ class TaskManager(BaseManager):
                     elif isinstance(message.get("data"), dict) and message["data"].get("type", "") == "transcript":
                         logger.info(f"Received transcript, sending for further processing")
                         transcript_content = message["data"].get("content", "")
-                        word_count = len(transcript_content.strip().split(" "))
+                        word_count = spoken_word_count(transcript_content.strip())
                         logger.info(
                             "BOLNA_TRACE_TM final_transcript next=%s req=%s word_count=%s audio_playing=%s response_in_pipeline=%s text=%r",
                             next_task,
@@ -7081,6 +7101,14 @@ class TaskManager(BaseManager):
         """Detector-tail settle before draining its buffer. Shared with the hold budget."""
         return int(os.getenv("LANGUAGE_SWITCH_SETTLE_MS", str(LANGUAGE_SWITCH_SETTLE_MS)))
 
+    @staticmethod
+    def __detector_still_settling(pool, settle_s: float) -> bool:
+        """Whether the detector may still add this turn's speech: nothing buffered yet, a segment inside the
+        settle window, or an utterance it has not closed. Without the last, an old segment made the decision
+        skip the wait and judge the previous turn's words (Soniox closes an utterance after the main final)."""
+        detector_idle_s = pool.lid_buffer_age()
+        return detector_idle_s is None or detector_idle_s < settle_s or pool.lid_utterance_pending()
+
     def __switch_audio_gap_s(self) -> float:
         """Silence after cutting audible old-language audio. tools_config first (the gap
         depends on the carrier's clear semantics, so it is per-agent tunable), env fallback —
@@ -7404,13 +7432,12 @@ class TaskManager(BaseManager):
         # so the delay never blocks the caller-facing pipeline. Skipped on the idle-flush
         # path (no active_transcript): the buffer is already ≥ the idle threshold old, so
         # settling would only extend the lock hold for nothing.
-        # Also skipped when the detector has ALREADY been quiet longer than the settle window:
-        # nothing is in flight, so waiting cannot add a segment — it only holds the lock and
-        # delays the flip. Same reasoning as the idle-flush skip, applied to the turn path.
+        # Also skipped when the detector has ALREADY been quiet longer than the settle window
+        # and holds no unfinished utterance: nothing is in flight, so waiting cannot add a segment —
+        # it only holds the lock and delays the flip.
         settle_ms = self.__switch_settle_ms()
         if settle_ms > 0 and active_transcript:
-            detector_idle_s = pool.lid_buffer_age()
-            if detector_idle_s is None or detector_idle_s < settle_ms / 1000:
+            if self.__detector_still_settling(pool, settle_ms / 1000):
                 await asyncio.sleep(settle_ms / 1000)
                 # Call cleanup can run during the settle and clear conversation_history, which is read below.
                 if (

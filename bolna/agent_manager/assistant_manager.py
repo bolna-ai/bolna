@@ -6,7 +6,7 @@ from .base_manager import BaseManager
 from .task_manager import TaskManager
 from bolna.helpers.logger_config import configure_logger
 from bolna.models import AGENT_WELCOME_MESSAGE
-from bolna.helpers.utils import graph_opening_message, update_prompt_with_context
+from bolna.helpers.utils import collect_usage_rows, graph_opening_message, update_prompt_with_context
 
 logger = configure_logger(__name__)
 
@@ -55,36 +55,40 @@ class AssistantManager(BaseManager):
             self.run_id = run_id
 
         input_parameters = None
-        for task_id, task in enumerate(self.tasks):
-            logger.info(f"Running task {task_id}")
-            task_manager = TaskManager(
-                self.agent_config.get("agent_name", self.agent_config.get("assistant_name")),
-                task_id,
-                task,
-                self.websocket,
-                context_data=self.context_data,
-                input_parameters=input_parameters,
-                assistant_id=self.assistant_id,
-                run_id=self.run_id,
-                turn_based_conversation=self.turn_based_conversation,
-                cache=self.cache,
-                input_queue=self.input_queue,
-                output_queue=self.output_queue,
-                conversation_history=self.conversation_history,
-                **self.kwargs,
-            )
-            await task_manager.load_prompt(
-                self.agent_config.get("agent_name", self.agent_config.get("assistant_name")),
-                task_id,
-                local=local,
-                **self.kwargs,
-            )
-            task_output = await task_manager.run()
-            task_output["run_id"] = self.run_id
-            yield task_id, copy.deepcopy(task_output)
-            self.task_states[task_id] = True
-            if task_id == 0:
-                input_parameters = task_output
-            if task["task_type"] == "extraction":
-                input_parameters["extraction_details"] = task_output["extracted_data"]
+        with collect_usage_rows(self.run_id) as usage_rows:
+            for task_id, task in enumerate(self.tasks):
+                logger.info(f"Running task {task_id}")
+                task_manager = TaskManager(
+                    self.agent_config.get("agent_name", self.agent_config.get("assistant_name")),
+                    task_id,
+                    task,
+                    self.websocket,
+                    context_data=self.context_data,
+                    input_parameters=input_parameters,
+                    assistant_id=self.assistant_id,
+                    run_id=self.run_id,
+                    turn_based_conversation=self.turn_based_conversation,
+                    cache=self.cache,
+                    input_queue=self.input_queue,
+                    output_queue=self.output_queue,
+                    conversation_history=self.conversation_history,
+                    **self.kwargs,
+                )
+                await task_manager.load_prompt(
+                    self.agent_config.get("agent_name", self.agent_config.get("assistant_name")),
+                    task_id,
+                    local=local,
+                    **self.kwargs,
+                )
+                task_output = await task_manager.run()
+                task_output["run_id"] = self.run_id
+                output = copy.deepcopy(task_output)
+                # The live list, so a row a winding-down task logs after this yield still reaches the consumer.
+                output["usage_rows"] = usage_rows
+                yield task_id, output
+                self.task_states[task_id] = True
+                if task_id == 0:
+                    input_parameters = task_output
+                if task["task_type"] == "extraction":
+                    input_parameters["extraction_details"] = task_output["extracted_data"]
         logger.info("Done with execution of the agent")
