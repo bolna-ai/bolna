@@ -2700,6 +2700,11 @@ class TaskManager(BaseManager):
         prompt_responses = kwargs.get("prompt_responses", None)
         if not prompt_responses:
             prompt_responses = await get_prompt_responses(assistant_id=self.assistant_id, local=self.is_local)
+        if not isinstance(prompt_responses, dict):
+            # A local run has no prompt store (and S3 may not answer): fall back to a
+            # default system prompt instead of crashing on the missing file.
+            prompt_responses = {}
+            logger.info("No stored prompts found; falling back to the default assistant prompt")
 
         current_task = "task_{}".format(task_id + 1)
         if self.__is_multiagent():
@@ -2720,6 +2725,8 @@ class TaskManager(BaseManager):
             self.prompts = self.__prefill_prompts(
                 self.task_config, prompt_responses.get(current_task, None), self.task_config["task_type"]
             )
+            if self.prompts is None:
+                self.prompts = {"system_prompt": DEFAULT_ASSISTANT_PROMPT}
 
         if "system_prompt" in self.prompts:
             # This isn't a graph based agent

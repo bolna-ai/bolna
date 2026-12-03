@@ -7,6 +7,8 @@ class Assistant:
         self.name = name
         self.tasks = []
         self.turn_based_conversation = False
+        self.input_queue = None
+        self.output_queue = None
 
     def add_task(
         self,
@@ -25,6 +27,8 @@ class Assistant:
         toolchain_args["pipelines"] = pipelines
         tools_config_args["llm_agent"] = llm_agent
         tools_config_args["input"] = {"format": "wav", "provider": "default"}
+        self.input_queue = input_queue
+        self.output_queue = output_queue
 
         tools_config_args["output"] = {"format": "wav", "provider": "default"}
         if transcriber is None:
@@ -38,9 +42,11 @@ class Assistant:
             pipelines.append(pipeline)
 
         if enable_textual_input:
-            pipelines.append(["llm"])
+            if ["llm"] not in pipelines:
+                pipelines.append(["llm"])
             if transcriber is None:
-                # Text-only agent: run the turn-based chat path, which builds no speech legs.
+                # Text-only is a whole-assistant mode, not a per-task flag: run the
+                # turn-based chat path, which builds no speech legs.
                 self.turn_based_conversation = True
 
         toolchain = ToolsChainModel(execution="parallel", pipelines=pipelines)
@@ -52,9 +58,9 @@ class Assistant:
         self.manager = AssistantManager(
             agent_config,
             ws=None,
-            input_queue=None,
-            output_queue=None,
+            input_queue=self.input_queue,
+            output_queue=self.output_queue,
             turn_based_conversation=self.turn_based_conversation or None,
         )
-        async for index, task_output in self.manager.run():
+        async for index, task_output in self.manager.run(local=True):
             yield task_output
