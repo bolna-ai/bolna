@@ -1102,6 +1102,7 @@ class WhatsAppConfig(BaseModel):
     language_code: str = "en_US"
     template_parameters: Optional[List[str]] = None
     recipient_phone_number: Optional[str] = None
+    timeout_seconds: float = Field(default=30.0, gt=0, le=60)
 
 
 class ToolsConfig(BaseModel):

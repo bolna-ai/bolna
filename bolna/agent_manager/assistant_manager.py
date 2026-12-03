@@ -91,4 +91,6 @@ class AssistantManager(BaseManager):
                     input_parameters = task_output
                 if task["task_type"] == "extraction":
                     input_parameters["extraction_details"] = task_output["extracted_data"]
+                if task["task_type"] == "summarization" and "summary" in task_output:
+                    input_parameters["summary"] = task_output["summary"]
         logger.info("Done with execution of the agent")

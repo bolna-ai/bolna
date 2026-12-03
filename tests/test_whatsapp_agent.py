@@ -7,6 +7,7 @@ task status and never raise into the call.
 """
 
 import asyncio
+import copy
 import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,6 +16,7 @@ import pytest
 from aiohttp import web
 
 import bolna.agent_types.whatsapp_agent as whatsapp_module
+from bolna.agent_manager.assistant_manager import AssistantManager
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.agent_types.whatsapp_agent import WhatsAppAgent, mask_phone_number, normalize_phone_number
 from bolna.models import ToolsConfig
@@ -251,3 +253,64 @@ def test_tools_config_accepts_whatsapp_task_config():
     )
     assert config.whatsapp.message_type == "template"
     assert config.whatsapp.language_code == "en_US"
+
+
+def test_normalize_strips_trunk_zero_before_applying_default_country_code():
+    assert normalize_phone_number("09876543210") == "919876543210"
+    assert normalize_phone_number("01123456789", default_country_code="") == "01123456789"
+
+
+async def test_unresolved_placeholders_warn_before_sending(meta, caplog):
+    agent = WhatsAppAgent(message_type="text", message="Hi {name}! Reach us on {agent_phone}.")
+    with caplog.at_level("WARNING", logger="bolna.agent_types.whatsapp_agent"):
+        result = await agent.execute(_payload())
+    assert result["status"] == "success"
+    assert "agent_phone" in caplog.text
+    assert "unresolved placeholders" in caplog.text
+    assert meta.requests[-1]["json"]["text"]["body"] == "Hi Asha! Reach us on {agent_phone}."
+
+
+class _ChainTaskManager:
+    """Stands in for TaskManager and records the input_parameters each task gets."""
+
+    received = {}
+
+    def __init__(self, agent_name, task_id, task, ws, run_id=None, input_parameters=None, **kwargs):
+        self.task_id = task_id
+        self.task = task
+        type(self).received[task_id] = copy.deepcopy(input_parameters)
+
+    async def load_prompt(self, *args, **kwargs):
+        pass
+
+    async def run(self):
+        task_type = self.task["task_type"]
+        if task_type == "conversation":
+            return {"task_type": "conversation", "messages": [{"role": "user", "content": "hi"}]}
+        if task_type == "extraction":
+            return {"task_type": "extraction", "extracted_data": {"name": "Ravi"}}
+        if task_type == "summarization":
+            return {"task_type": "summarization", "summary": "Caller asked about pricing"}
+        return {"task_type": task_type, "status": "success"}
+
+
+async def test_extraction_and_summarization_outputs_reach_followup_tasks(monkeypatch):
+    # Chained extraction and summarization both land in the input_parameters a
+    # whatsapp (or webhook) follow-up task is built from.
+    import bolna.agent_manager.assistant_manager as assistant_manager_module
+
+    _ChainTaskManager.received = {}
+    monkeypatch.setattr(assistant_manager_module, "TaskManager", _ChainTaskManager)
+    tasks = [
+        {"task_type": "conversation"},
+        {"task_type": "extraction"},
+        {"task_type": "summarization"},
+        {"task_type": "whatsapp"},
+    ]
+    manager = AssistantManager({"agent_name": "agent", "tasks": tasks})
+    async for _ in manager.run(run_id="chain-run"):
+        pass
+
+    whatsapp_input = _ChainTaskManager.received[3]
+    assert whatsapp_input["summary"] == "Caller asked about pricing"
+    assert whatsapp_input["extraction_details"] == {"name": "Ravi"}

@@ -1056,7 +1056,7 @@ class TaskManager(BaseManager):
             if self.tools.get("transcriber") is not None:
                 self.tools["transcriber"].set_agent_context_source(self.conversation_history.last_assistant_content)
             self.__setup_synthesizer(self.llm_config)
-            if not self.turn_based_conversation and task_id == 0 and self.tools.get("synthesizer") is not None:
+            if not self.turn_based_conversation and task_id == 0:
                 self.synthesizer_monitor_task = asyncio.create_task(self.tools["synthesizer"].monitor_connection())
 
         # Language switching, gated per call by the LANGUAGE_SWITCH feature flag

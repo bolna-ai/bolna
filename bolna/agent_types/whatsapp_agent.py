@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 
 import aiohttp
 
@@ -25,12 +26,15 @@ def mask_phone_number(number):
 def normalize_phone_number(number, default_country_code="91"):
     """E.164 digits for the Cloud API: '+91 98204 41127', '9820441127' and
     '+919820441127' all send as '919820441127'. A bare 10-digit number gets
-    the default country code (India, overridable via env)."""
+    the default country code (India, overridable via env); an 11-digit number
+    starting with 0 loses its trunk prefix first ('09876543210' -> '919876543210')."""
     if not number:
         return None
     digits = "".join(ch for ch in str(number) if ch.isdigit())
     if not digits:
         return None
+    if len(digits) == 11 and digits.startswith("0") and default_country_code:
+        digits = digits[1:]
     if len(digits) == 10 and default_country_code:
         return f"{default_country_code}{digits}"
     return digits
@@ -110,6 +114,15 @@ class WhatsAppAgent(BaseAgent):
             rendered = rendered.replace("{" + str(key) + "}", str(value))
         return rendered
 
+    @staticmethod
+    def _unresolved_placeholders(*texts):
+        """{placeholders} still standing after interpolation, for the warning log."""
+        unresolved = set()
+        for text in texts:
+            if text:
+                unresolved.update(re.findall(r"\{([^{}]+)\}", str(text)))
+        return sorted(unresolved)
+
     def _build_message_content(self, payload):
         context = self._interpolation_context(payload)
         if self.message_type == "template":
@@ -139,12 +152,23 @@ class WhatsAppAgent(BaseAgent):
             logger.error("WhatsApp follow-up skipped: no recipient from task config, dialled number or env fallback")
             return {"status": "failed", "error": "missing_recipient"}
 
+        content = self._build_message_content(payload)
+        if content["type"] == "text":
+            unresolved = self._unresolved_placeholders(content["text"]["body"])
+        else:
+            parameters = (content["template"].get("components") or [{}])[0].get("parameters", [])
+            unresolved = self._unresolved_placeholders(*(p.get("text") for p in parameters))
+        if unresolved:
+            logger.warning(
+                f"WhatsApp follow-up to {masked_recipient} sends unresolved placeholders verbatim: {unresolved}"
+            )
+
         url = f"{GRAPH_API_BASE}/{self.api_version}/{self.phone_number_id}/messages"
         body = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
             "to": recipient,
-            **self._build_message_content(payload),
+            **content,
         }
         headers = {"Authorization": f"Bearer {self.access_token}", "Content-Type": "application/json"}
 

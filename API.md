@@ -134,3 +134,22 @@ Retrieves all agents from the system.
     }
   ]
 }
+## Follow-up tasks
+
+### WhatsApp follow-up
+Sends a WhatsApp message through the Meta WhatsApp Cloud API after a call ends. Add a task with `task_type` `"whatsapp"` after a `conversation` task; it also picks up the `summary` and `extraction_details` produced by `summarization` and `extraction` tasks in the chain.
+
+**Task configuration:**
+```json
+{
+  "task_type": "whatsapp",
+  "tools_config": {
+    "whatsapp": {
+      "message_type": "text",
+      "message": "Hi {name}, thanks for your time today. {summary}"
+    }
+  }
+}
+```
+
+Use `"message_type": "template"` with `template_name`, `language_code` and `template_parameters` for pre-approved templates. `{placeholders}` interpolate from the call summary and extracted data. The recipient is taken from `recipient_phone_number` in this config, then the number that was dialled, then the `WHATSAPP_RECIPIENT_PHONE_NUMBER` env var. Set `WHATSAPP_ACCESS_TOKEN` and `WHATSAPP_PHONE_NUMBER_ID` for your Meta app; `WHATSAPP_API_VERSION` and `WHATSAPP_DEFAULT_COUNTRY_CODE` are optional.
