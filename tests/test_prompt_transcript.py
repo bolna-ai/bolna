@@ -111,6 +111,7 @@ def holder(flag=True, switcher=True, agent_type="simple_llm_agent"):
     tm.language_switcher = MagicMock() if switcher else None
     tm.conversation_history = ConversationHistory(initial_history=history())
     tm.language_switch_events = []
+    tm.call_memory = None
     return tm
 
 
