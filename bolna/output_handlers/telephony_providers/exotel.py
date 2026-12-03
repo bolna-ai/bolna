@@ -1,6 +1,8 @@
-import base64
-import json
 import audioop
+import base64
+import io
+import json
+import wave
 from dotenv import load_dotenv
 from bolna.output_handlers.telephony import TelephonyOutputHandler
 from bolna.helpers.logger_config import configure_logger
@@ -8,6 +10,30 @@ from bolna.helpers.utils import wav_bytes_to_pcm
 
 logger = configure_logger(__name__)
 load_dotenv()
+
+
+def _wav_bytes_to_pcm16(wav_bytes: bytes) -> bytes:
+    """Convert RIFF WAV bytes to 16-bit linear PCM, handling 8-bit/unsupported dtypes safely."""
+    pcm = wav_bytes_to_pcm(wav_bytes)
+    if pcm is not None:
+        return pcm
+
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            sampwidth = wf.getsampwidth()
+            frames = wf.readframes(wf.getnframes())
+    except Exception as e:
+        logger.warning(f"Failed to decode non-int16 WAV audio for Exotel: {e}")
+        return b""
+
+    if sampwidth == 1:
+        # 8-bit WAV samples are unsigned [0..255]; center to signed before widening to 16-bit PCM.
+        return audioop.lin2lin(audioop.bias(frames, 1, -128), 1, 2)
+    if sampwidth in (2, 3, 4):
+        return audioop.lin2lin(frames, sampwidth, 2)
+
+    logger.warning(f"Unsupported WAV sample width {sampwidth} for Exotel; skipping chunk")
+    return b""
 
 
 class ExotelOutputHandler(TelephonyOutputHandler):
@@ -40,7 +66,7 @@ class ExotelOutputHandler(TelephonyOutputHandler):
             logger.info("Converting mulaw to PCM for Exotel")
             audio_data = audioop.ulaw2lin(audio_data, 2)
         elif audio_data[:4] == b"RIFF":
-            audio_data = wav_bytes_to_pcm(audio_data)
+            audio_data = _wav_bytes_to_pcm16(audio_data)
 
         if len(audio_data) % 2 == 1:
             audio_data = audio_data + b"\x00"

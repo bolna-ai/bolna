@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import wave
+from unittest.mock import patch
 
 from starlette.websockets import WebSocketDisconnect
 
@@ -33,11 +34,11 @@ class _ScriptedWebSocket:
         self.sent.append(json.loads(payload))
 
 
-def _wav_bytes(pcm_bytes: bytes, sample_rate: int = 8000) -> bytes:
+def _wav_bytes(pcm_bytes: bytes, sample_rate: int = 8000, sampwidth: int = 2) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
-        wf.setsampwidth(2)
+        wf.setsampwidth(sampwidth)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm_bytes)
     return buf.getvalue()
@@ -238,3 +239,40 @@ async def test_exotel_output_and_mark_lifecycle_with_clear_interruption():
     # Closing audio playback state remains explicit.
     in_handler.update_is_audio_being_played(False, AudioPlaybackReason.FINAL_CHUNK_ACK)
     assert in_handler.is_audio_being_played_to_user() is False
+
+
+async def test_exotel_output_handles_8bit_wav_without_closing_handler():
+    ws = _ScriptedWebSocket([])
+    marks = MarkEventMetaData()
+    handler = ExotelOutputHandler(websocket=ws, mark_event_meta_data=marks)
+
+    wav_8bit = _wav_bytes(b"\x80\xff\x00", sampwidth=1)
+    packet_8bit = {
+        "data": wav_8bit,
+        "meta_info": {
+            "stream_sid": "stream-8bit",
+            "sequence_id": 1,
+            "format": "wav",
+            "mark_id": "m-8bit",
+        },
+    }
+
+    # wav_bytes_to_pcm returns None for 8-bit uint8 WAV; ExotelOutputHandler must convert it and stay open.
+    with patch("bolna.output_handlers.telephony_providers.exotel.wav_bytes_to_pcm", return_value=None):
+        sent_first = await handler.handle(packet_8bit)
+
+    assert sent_first is True
+    assert handler.is_closed() is False
+    media_msgs = [m for m in ws.sent if m.get("event") == "media"]
+    assert len(media_msgs) == 1
+    assert base64.b64decode(media_msgs[0]["media"]["payload"]) == b"\x00\x00\x00\x7f\x00\x80"
+
+    # Subsequent chunks continue to send normally.
+    sent_next = await handler.handle(
+        {
+            "data": b"\x01\x02" * 40,
+            "meta_info": {"stream_sid": "stream-8bit", "sequence_id": 2, "format": "pcm", "mark_id": "m-pcm"},
+        }
+    )
+    assert sent_next is True
+    assert handler.is_closed() is False
