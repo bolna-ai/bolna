@@ -48,6 +48,7 @@ class SonioxTranscriber(BaseTranscriber):
         process_interim_results="true",
         language_hints=None,
         hinglish_mode=False,
+        language_hints_strict=False,
         **kwargs,
     ):
         super().__init__(input_queue)
@@ -61,6 +62,7 @@ class SonioxTranscriber(BaseTranscriber):
         self.context = (context or "").strip()
         self.language_hints = language_hints
         self.hinglish = bool(hinglish_mode) and not language_hints and (language or "").lower() == "hi"
+        self.language_hints_strict = bool(language_hints_strict)
         self.transcriber_output_queue = output_queue
         self.connected_via_dashboard = kwargs.get("enforce_streaming", True)
         self.run_id = kwargs.get("run_id")
@@ -159,14 +161,16 @@ class SonioxTranscriber(BaseTranscriber):
 
     def _build_config(self):
         """First WebSocket frame: stream config (the api_key rides in the connect-time header)."""
+        hints = self._resolve_language_hints() or None
         return build_soniox_config(
             self.model,
             self.soniox_audio_format,
             self.sampling_rate,
             max_endpoint_delay_ms=self.max_endpoint_delay_ms,
             endpoint_sensitivity=self.endpoint_sensitivity,
-            language_hints=self._resolve_language_hints() or None,
-            language_hints_strict=True if self.hinglish else None,
+            language_hints=hints,
+            # Strict with no hints would leave Soniox nothing to restrict to.
+            language_hints_strict=True if hints and (self.hinglish or self.language_hints_strict) else None,
             context=self._build_soniox_context(),
             client_reference_id=self.run_id,
         )
