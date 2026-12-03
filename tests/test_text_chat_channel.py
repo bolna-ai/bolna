@@ -14,6 +14,7 @@ from bolna.agent_manager.task_manager import TaskManager
 from bolna.enums import HangupReason
 from bolna.helpers.utils import create_ws_data_packet
 from bolna.input_handlers.default import DefaultInputHandler
+from bolna.output_handlers.default import DefaultOutputHandler
 
 MOD = "bolna.agent_manager.task_manager"
 SENTINEL = create_ws_data_packet(None, {"io": "default", "eos": True})
@@ -61,6 +62,24 @@ def test_setup_text_chat_builds_no_transcriber_or_synthesizer():
     assert "transcriber" not in tm.tools and "synthesizer" not in tm.tools
     assert tm.transcriber_provider is None and tm.synthesizer_provider is None and tm.synthesizer_voice is None
     assert llm_config["buffer_size"] == 40
+
+
+def test_a_chat_on_an_agent_stored_with_a_channel_bolna_has_no_handler_for_still_starts():
+    """The FS-SIP `trunk` plane is swapped for a media edge at call time; a chat never gets that swap."""
+    tm = make_chat_tm()
+    tm.tools = {}
+    tm.websocket = MagicMock()
+    tm.mark_event_meta_data = MagicMock()
+    tm.is_web_based_call = False
+    tm.observable_variables = {}
+    tm.task_config = {
+        "toolchain": {"pipelines": [["transcriber", "llm", "synthesizer"]]},
+        "tools_config": {"input": {"provider": "trunk"}, "output": {"provider": "trunk"}},
+    }
+    tm._TaskManager__setup_input_handlers(True, asyncio.Queue(), False)
+    tm._TaskManager__setup_output_handlers(True, asyncio.Queue())
+    assert isinstance(tm.tools["input"], DefaultInputHandler)
+    assert isinstance(tm.tools["output"], DefaultOutputHandler)
 
 
 @pytest.mark.parametrize(

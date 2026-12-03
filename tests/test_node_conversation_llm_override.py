@@ -40,7 +40,7 @@ def _registry(real=None):
 
 
 @contextmanager
-def _agent(real_registry=None, **config_overrides):
+def _agent(real_registry=None, wrap_llm=None, **config_overrides):
     config = {
         "agent_information": "Test agent",
         "model": "gpt-4.1-mini",
@@ -58,7 +58,7 @@ def _agent(real_registry=None, **config_overrides):
         patch("bolna.agent_types.graph_agent.SUPPORTED_LLM_PROVIDERS", _registry(real_registry)),
         patch("bolna.agent_types.graph_agent.OpenAiLLM", side_effect=lambda **kw: MagicMock()),
     ):
-        yield GraphAgent(config)
+        yield GraphAgent(config, wrap_llm=wrap_llm)
 
 
 # ------------------------------------------------------------------ schema
@@ -550,3 +550,16 @@ def test_nodes_with_the_same_override_and_credentials_share_one_client():
         a = agent._conversation_llm_for({"id": "a", "llm_config": AZURE_OVERRIDE})
         b = agent._conversation_llm_for({"id": "b", "llm_config": AZURE_OVERRIDE})
     assert a is b and a is not agent.llm
+
+
+def test_with_fallbacks_configured_each_node_model_joins_the_calls_fallback_chain():
+    with _agent() as agent:
+        assert agent._join_fallback_chain is None
+
+    chain = MagicMock()
+    chain.for_node.side_effect = lambda llm, provider, model: MagicMock(joined=(provider, model))
+    with _agent(wrap_llm=lambda llm: chain) as agent:
+        assert agent.llm is chain
+        node_llm = agent._conversation_llm_for({"id": "n1", "llm_config": {"model": "gpt-5"}})
+        assert node_llm.joined == ("openai", "gpt-5")
+        assert agent._conversation_llm_for({"id": "n2"}) is chain

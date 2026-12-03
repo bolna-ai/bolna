@@ -13,6 +13,7 @@ from bolna.helpers.utils import (
     now_ms,
     SERVER_OWNED_CALL_IDENTIFIERS,
 )
+from .first_chunk_deadline import responses_event_has_output
 from .llm import BaseLLM
 from .message_models import MessageFormatAdapter, strip_internal_keys
 from .routing_stream import read_routing_stream, responses_as_chat_chunks
@@ -304,6 +305,11 @@ class OpenAICompatibleLLM(BaseLLM):
 
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
 
+    def _init_first_chunk_deadline(self):
+        """Reasoning models think before their first chunk, so they never get the deadline."""
+        if not is_reasoning_model(self.model_family):
+            super()._init_first_chunk_deadline()
+
     def _init_responses_api(self, use_responses_api: bool = False, compact_threshold: Optional[int] = None):
         self.use_responses_api = use_responses_api
         self.previous_response_id = None
@@ -311,6 +317,13 @@ class OpenAICompatibleLLM(BaseLLM):
         self._pending_call_ids: set[str] = set()
         self.compact_threshold = compact_threshold
         self._interruption_hint: Optional[str] = None
+
+    def fail_fast(self):
+        super().fail_fast()
+        for name in ("async_client", "_responses_api_client"):
+            client = getattr(self, name, None)
+            if client is not None:
+                setattr(self, name, client.with_options(max_retries=0))
 
     @property
     def _responses_client(self):
@@ -638,8 +651,13 @@ class OpenAICompatibleLLM(BaseLLM):
         incomplete = False
         incomplete_reason = None
 
+        def open_stream():
+            return self._responses_client.responses.create(**create_kwargs)
+
         try:
-            stream = await self._responses_client.responses.create(**create_kwargs)
+            stream = await self._open_stream_with_deadline(
+                open_stream, open_stream, meta_info, responses_event_has_output
+            )
         except Exception as e:
             if self.previous_response_id and self._is_stale_response_error(e):
                 logger.warning(f"Stale previous_response_id, retrying with full history: {e}")

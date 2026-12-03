@@ -13,6 +13,7 @@ import json
 import logging
 from collections import deque
 
+import pytest
 import websockets
 from websockets.exceptions import ConnectionClosedError
 
@@ -351,3 +352,26 @@ async def test_interruption_on_dead_socket_does_not_leave_next_turn_on_ignored_c
     synth._on_push({"sequence_id": 5}, "next reply")
     assert synth.context_id is not None
     assert synth.context_id not in synth.context_ids_to_ignore
+
+
+# --- a voice the account lacks: no reconnect can fix it -----------------------------------
+
+
+async def test_close_for_a_voice_missing_from_the_account_fails_generate():
+    # What ElevenLabs sends, captured from the India-residency socket for a voice only on the US account.
+    reason = "A voice with voice_id vid does not exist."
+    synth = _make_synth()
+    dead = FakeSocket(
+        [json.dumps({"message": reason, "error": "voice_id_does_not_exist", "code": 1008})],
+        close_code=1008,
+        close_reason=reason,
+    )
+    synth.websocket = dead
+    _turn_in_flight(synth, dead)
+
+    async def drain():
+        async for _ in synth.generate():
+            pass
+
+    with pytest.raises(Exception, match="voice_id_does_not_exist"):
+        await asyncio.wait_for(drain(), timeout=1)
