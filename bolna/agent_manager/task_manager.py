@@ -117,6 +117,7 @@ from bolna.enums import (
     NodeType,
     ChatRole,
     S2SProvider,
+    SpeechTimeSource,
     ToolScope,
 )
 from bolna.exceptions import BolnaComponentError, LLMError, SynthesizerError, TranscriberError
@@ -410,6 +411,34 @@ def to_call_relative_ms(row: dict, call_start_ms: float) -> dict:
         epoch_ms = row.pop(key)
         row[key[: -len(EPOCH_MS_SUFFIX)] + "_ms"] = None if epoch_ms is None else round(epoch_ms - call_start_ms, 2)
     return row
+
+
+def unanswered_turn_start_ms(turn: dict):
+    """Call-relative caller start of a transcriber turn no reply answered. A start from audio energy comes first:
+    the ASR's own stamps can land after an energy end, as when the first transcript arrives after a short reply."""
+    if turn.get("speech_start_source") == SpeechTimeSource.ENERGY.value:
+        return turn.get("user_speech_start_ms")
+    start = turn.get("asr_turn_start_ms")
+    return start if start is not None else turn.get("asr_start_ms")
+
+
+def strip_transcriber_latencies_to_master_shape(transcriber_latencies: dict | None) -> None:
+    """Drop from latency_dict's transcriber block what only progression_data carries, so it keeps master's shape."""
+    if not transcriber_latencies:
+        return
+    transcriber_latencies.pop("speech_without_transcript", None)
+    for turn in transcriber_latencies.get("turn_latencies", []):
+        for key in (
+            "asr_start_ms",
+            "asr_finalized_ms",
+            "asr_turn_start_ms",
+            "user_speech_start_ms",
+            "speech_start_source",
+            "user_speech_end_ms",
+            "provider_speech_end_ms",
+            "speech_end_source",
+        ):
+            turn.pop(key, None)
 
 
 def trailing_utterance_text(segments, gap_seconds=4.0):
@@ -6970,6 +6999,7 @@ class TaskManager(BaseManager):
                         self.interruption_manager.on_user_speech_ended(
                             stop_offset_ms=_meta.get("user_stop_offset_ms", 0),
                             user_stop_ts_wall=_meta.get("user_stop_ts_wall"),
+                            utterance_start_ts_wall=_meta.get("user_energy_start_ts_wall"),
                         )
                         temp_transcriber_message = ""
 
@@ -10019,6 +10049,11 @@ class TaskManager(BaseManager):
         self._s2s_turn_seq = 0
         # Whether the open response has sent audio; only one that did moves _s2s_turn_seq on.
         self.s2s_response_spoke = False
+        # The greeting is the call's first response, spoken or not: once that closes, nothing is tagged the welcome.
+        self.s2s_first_response_closed = False
+        # The sequence id of the response whose audio is out: a barge-in after it played can close it, moving
+        # _s2s_turn_seq on, before its own end arrives.
+        self.s2s_speaking_sequence_id = 0
         self._s2s_playout_until = 0.0
         s2s.set_sequence_id_source(lambda: self._s2s_turn_seq)
 
@@ -10224,6 +10259,7 @@ class TaskManager(BaseManager):
                 self.s2s_response_spoke = True
                 if not self._s2s_agent_speaking:
                     self._s2s_agent_speaking = True
+                    self.s2s_speaking_sequence_id = self._s2s_turn_seq
                     self.interruption_manager.on_agent_speech_started(self._s2s_turn_seq)
                 chunk = self._s2s_encode_output(event.data)
                 self._s2s_extend_playout(chunk)
@@ -10325,7 +10361,7 @@ class TaskManager(BaseManager):
         }
         if self._s2s_hangup_after_response:
             meta["message_category"] = "agent_hangup"
-        elif self._s2s_turn_seq == 0 and self._s2s_welcome_sent:
+        elif self._s2s_welcome_sent and not self.s2s_first_response_closed:
             # The model speaks the greeting itself, so nothing else marks it. The output
             # handlers stamp welcome_message_sent_ts off this, which time_to_first_audio reads.
             meta["message_category"] = "agent_welcome_message"
@@ -10347,6 +10383,7 @@ class TaskManager(BaseManager):
     def s2s_close_response(self) -> None:
         """The open response is over. Only one the caller heard takes a sequence id of its own: a tool call's
         silent response shares the id of the reply that follows it, as its latency row and audio do."""
+        self.s2s_first_response_closed = True
         if self.s2s_response_spoke:
             self._s2s_turn_seq += 1
             self.s2s_response_spoke = False
@@ -10356,7 +10393,7 @@ class TaskManager(BaseManager):
             self.interruption_manager.on_agent_speech_ended()
             # A turn that produced audio and ran to completion is the agent recovering
             # from whatever interrupted the previous one.
-            self.interruption_manager.on_successful_response_delivered(self._s2s_turn_seq)
+            self.interruption_manager.on_successful_response_delivered(self.s2s_speaking_sequence_id)
             self._s2s_agent_speaking = False
         self.s2s_close_response()
 
@@ -11035,9 +11072,7 @@ class TaskManager(BaseManager):
                     _tt["turn_id"] = _tid
                     if _tid is None or _tid in _ub_turns or not _tt.get("final_transcript"):
                         continue
-                    _u_start = _tt.get("asr_turn_start_ms")
-                    if _u_start is None:
-                        _u_start = _tt.get("asr_start_ms")
+                    _u_start = unanswered_turn_start_ms(_tt)
                     # No fallback to asr_finalized_ms: that is when ASR returned, not when the
                     # caller stopped. Substituting it made "ASR time" compute to exactly 0 and
                     # could place the end before the start. None means unknown.
@@ -11078,15 +11113,7 @@ class TaskManager(BaseManager):
                     ):
                         _t.pop(_f, None)
 
-                _asr_turns = (output["latency_dict"]["transcriber_latencies"] or {}).get("turn_latencies", [])
-                for _t in _asr_turns:
-                    for _f in (
-                        "asr_start_ms",
-                        "asr_finalized_ms",
-                        "asr_turn_start_ms",
-                        "user_speech_end_ms",
-                    ):
-                        _t.pop(_f, None)
+                strip_transcriber_latencies_to_master_shape(output["latency_dict"]["transcriber_latencies"])
 
                 _tts_turns = (output["latency_dict"]["synthesizer_latencies"] or {}).get("turn_latencies", [])
                 for _t in _tts_turns:

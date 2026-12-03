@@ -1,7 +1,10 @@
 import bisect
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from typing import AsyncGenerator, Callable, List, Optional
+
+from bolna.constants import S2S_AUDIO_FRAMES_KEPT_S
 
 from .events import S2SUsage
 
@@ -59,16 +62,19 @@ class BaseS2SProvider(ABC):
     def reset_audio_frame_state(self) -> None:
         """Restart the audio position -> send-time map; a provider's audio positions restart per session."""
         self.audio_cursor_s = 0.0
-        self.audio_frame_timestamps: list = []
+        self.audio_frame_timestamps: deque = deque()
 
     def record_audio_frame(self, pcm_bytes: bytes) -> None:
-        """Book PCM-16 audio just sent against the stream cursor, keyed to its send time."""
+        """Book PCM-16 audio just sent against the stream cursor, keyed to its send time. Only the last
+        S2S_AUDIO_FRAMES_KEPT_S of audio stay mapped; a position before them reads as unknown."""
         frame_seconds = len(pcm_bytes) / (2 * self.input_sample_rate)
         if frame_seconds <= 0.0:
             return
         frame_start = self.audio_cursor_s
         self.audio_cursor_s += frame_seconds
         self.audio_frame_timestamps.append((frame_start, self.audio_cursor_s, time.time()))
+        while self.audio_frame_timestamps[0][1] < self.audio_cursor_s - S2S_AUDIO_FRAMES_KEPT_S:
+            self.audio_frame_timestamps.popleft()
 
     def audio_position_wall_time(self, audio_position_s: Optional[float]) -> Optional[float]:
         """Wall-clock seconds the caller spoke this position of the audio sent this session, None if unknown.

@@ -301,6 +301,7 @@ class SmallestTranscriber(BaseTranscriber):
             self._reset_turn_state()
             return
 
+        speech_end_stamp = self.stamp_caller_speech_end(self.speech_start_time)
         # Build turn latencies
         try:
             first_interim_to_final_ms, last_interim_to_final_ms = self.calculate_interim_to_final_latencies(
@@ -318,6 +319,7 @@ class SmallestTranscriber(BaseTranscriber):
                     "asr_start_epoch_ms": self.speech_start_time,
                     "asr_finalized_epoch_ms": timestamp_ms(),
                     "final_transcript": transcript_to_send,
+                    **speech_end_stamp,
                 }
             )
         except Exception as e:
@@ -340,9 +342,10 @@ class SmallestTranscriber(BaseTranscriber):
                     and not self.is_transcript_sent_for_processing
                     and (self.final_transcript.strip() or self.current_turn_interim_details)
                 ):
-                    elapsed = time.time() - self.last_interim_time
+                    now = time.time()
+                    elapsed = now - self.last_interim_time
 
-                    if elapsed > self.interim_timeout:
+                    if self.should_force_finalize(elapsed, self.interim_timeout, now):
                         logger.warning(
                             f"Utterance timeout: No finalization for {elapsed:.1f}s. "
                             f"Force-finalizing turn {self.current_turn_id}"
@@ -507,6 +510,7 @@ class SmallestTranscriber(BaseTranscriber):
                         if isinstance(audio_data, bytes):
                             await ws.send(audio_data)
                             self.count_audio_sent(len(audio_data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+                            self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
                         else:
                             # If string (possibly base64), send as-is
                             await ws.send(audio_data)
@@ -614,6 +618,7 @@ class SmallestTranscriber(BaseTranscriber):
                             self.meta_info["transcriber_total_stream_duration"] = total_stream_duration
                             self.meta_info["transcriber_latency"] = total_stream_duration
 
+                        speech_end_stamp = self.stamp_caller_speech_end(self.speech_start_time)
                         # Build turn latencies
                         try:
                             first_interim_to_final_ms, last_interim_to_final_ms = (
@@ -630,6 +635,7 @@ class SmallestTranscriber(BaseTranscriber):
                                     "asr_start_epoch_ms": self.speech_start_time,
                                     "asr_finalized_epoch_ms": timestamp_ms(),
                                     "final_transcript": self.final_transcript,
+                                    **speech_end_stamp,
                                 }
                             )
                         except Exception as e:

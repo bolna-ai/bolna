@@ -31,7 +31,8 @@ load_dotenv()
 
 class DeepgramTranscriber(BaseTranscriber):
     # A SpeechStarted burst closes at the next UtteranceEnd or SpeechStarted, or this long after it began, since
-    # one without words may never get an UtteranceEnd. With no words by then it stays recorded as unheard.
+    # one without words may never get an UtteranceEnd. With no words by then it stays recorded as unheard, unless
+    # words the caller began speaking before it closed arrive ahead of the next SpeechStarted or UtteranceEnd.
     unheard_speech_timeout_ms = 3000
 
     @property
@@ -394,6 +395,17 @@ class DeepgramTranscriber(BaseTranscriber):
             self._reset_turn_state()
             return
 
+        # Sent finals leave out the trailing interim, whose words Deepgram must still deliver.
+        sent_until = self.latest_final_word_end if self.final_transcript.strip() else self.latest_word_end
+        # This turn's own speech end; left unset, the packet carries the previous turn's.
+        # Word times only count once this turn has its own words: they are not reset between turns.
+        speech_end = sent_until if self.current_turn_first_word_start is not None else None
+        self.meta_info["user_stop_offset_ms"] = round(self.interim_timeout * 1000)
+        # The last word received can't tell whether the caller stopped, so it is only the estimate.
+        speech_end_stamp = self.stamp_caller_speech_end(
+            self._turn_first_speech_epoch_ms, estimated_end_wall=self.audio_position_wall_time(speech_end)
+        )
+
         # Build turn latencies (same as UtteranceEnd logic)
         try:
             self._mark_last_interim_final()
@@ -413,6 +425,7 @@ class DeepgramTranscriber(BaseTranscriber):
                     "first_interim_to_final_ms": first_interim_to_final_ms,
                     "last_interim_to_final_ms": last_interim_to_final_ms,
                     "force_finalized": True,
+                    **speech_end_stamp,
                 }
             )
         except Exception as e:
@@ -427,14 +440,6 @@ class DeepgramTranscriber(BaseTranscriber):
 
         logger.info(f"Force-finalized transcript after timeout: {transcript_to_send}")
 
-        # Sent finals leave out the trailing interim, whose words Deepgram must still deliver.
-        sent_until = self.latest_final_word_end if self.final_transcript.strip() else self.latest_word_end
-        # This turn's own speech end; left unset, the packet carries the previous turn's.
-        # Word times only count once this turn has its own words: they are not reset between turns.
-        speech_end = sent_until if self.current_turn_first_word_start is not None else None
-        self.meta_info["user_stop_offset_ms"] = round(self.interim_timeout * 1000)
-        self.meta_info["user_stop_ts_wall"] = self.audio_position_wall_time(speech_end)
-
         # Send to queue (unblocks _listen_transcriber)
         await self.push_to_transcriber_queue(create_ws_data_packet(data, self.meta_info))
         self.force_finalized_until = sent_until
@@ -443,8 +448,8 @@ class DeepgramTranscriber(BaseTranscriber):
         self._reset_turn_state()
 
     def end_unheard_speech_burst(self):
-        """Close the open speech burst. One that got no words must not lend its start to the next turn."""
-        if self.close_speech_burst() and not isinstance(self.current_turn_id, int):
+        """At UtteranceEnd, settle the speech burst. One that got no words must not lend its start to the next turn."""
+        if self.settle_speech_burst() and not isinstance(self.current_turn_id, int):
             self._turn_first_speech_epoch_ms = None
 
     async def monitor_utterance_timeout(self):
@@ -459,9 +464,10 @@ class DeepgramTranscriber(BaseTranscriber):
                     and not self.is_transcript_sent_for_processing
                     and (self.final_transcript.strip() or self.current_turn_interim_details)
                 ):
-                    elapsed = time.time() - self.last_interim_time
+                    now = time.time()
+                    elapsed = now - self.last_interim_time
 
-                    if elapsed > self.interim_timeout:
+                    if self.should_force_finalize(elapsed, self.interim_timeout, now):
                         logger.warning(
                             f"Interim timeout: No finalization for {elapsed:.1f}s. "
                             f"Force-finalizing turn {self.current_turn_id}"
@@ -470,7 +476,7 @@ class DeepgramTranscriber(BaseTranscriber):
 
                 burst = self.open_speech_burst
                 if burst is not None and timestamp_ms() - burst["start_epoch_ms"] > self.unheard_speech_timeout_ms:
-                    self.end_unheard_speech_burst()
+                    self.speech_burst_timed_out()
         except asyncio.CancelledError:
             logger.info("Utterance timeout monitoring task cancelled")
             raise
@@ -694,6 +700,7 @@ class DeepgramTranscriber(BaseTranscriber):
                     frame_seconds = self._audio_frame_seconds(len(data), measured=bool(ws_data_packet.get("keepalive")))
                     self.record_audio_frame(frame_seconds, timestamp_ms())
                     self.count_audio_sent(len(data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+                    self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
 
                 try:
                     await ws.send(data)
@@ -763,7 +770,11 @@ class DeepgramTranscriber(BaseTranscriber):
                             self.latest_final_word_end = words[-1]["end"]
 
                     if transcript.strip():
-                        self.speech_burst_heard()
+                        # A burst a timeout closed before these words began went unheard; its start is not theirs.
+                        if not self.speech_burst_heard(self.first_word_start_wall(msg)) and not isinstance(
+                            self.current_turn_id, int
+                        ):
+                            self._turn_first_speech_epoch_ms = None
                         if self._turn_pending:
                             self.turn_counter += 1
                             self.current_turn_id = self.turn_counter
@@ -862,6 +873,11 @@ class DeepgramTranscriber(BaseTranscriber):
                             )
 
                             data = {"type": "transcript", "content": self.final_transcript}
+                            self.meta_info["user_stop_offset_ms"] = self.endpointing_ms
+                            speech_end_stamp = self.stamp_caller_speech_end(
+                                self._turn_first_speech_epoch_ms,
+                                provider_end_wall=self._compute_last_word_end_wall(msg),
+                            )
 
                             # Build turn_latencies with new metrics before resetting
                             try:
@@ -879,6 +895,7 @@ class DeepgramTranscriber(BaseTranscriber):
                                         "interim_details": self.current_turn_interim_details,
                                         "first_interim_to_final_ms": first_interim_to_final_ms,
                                         "last_interim_to_final_ms": last_interim_to_final_ms,
+                                        **speech_end_stamp,
                                     }
                                 )
 
@@ -898,10 +915,6 @@ class DeepgramTranscriber(BaseTranscriber):
                                     f"Failed to extract transcript from Deepgram response in speech_final: {e}"
                                 )
                                 pass
-                            self.meta_info["user_stop_offset_ms"] = self.endpointing_ms
-                            # Always assign (even None) to clear any stale value from a previous turn.
-                            # None is safe: interruption_manager guards on it before use.
-                            self.meta_info["user_stop_ts_wall"] = self._compute_last_word_end_wall(msg)
                             yield create_ws_data_packet(data, self.meta_info)
 
                 elif msg["type"] == "UtteranceEnd" and self.is_previous_utterance_end(msg):
@@ -931,6 +944,12 @@ class DeepgramTranscriber(BaseTranscriber):
                         )
 
                         data = {"type": "transcript", "content": self.final_transcript}
+                        self.meta_info["user_stop_offset_ms"] = self.utterance_end_ms
+                        last_word_end_audio = msg.get("last_word_end")
+                        speech_end_stamp = self.stamp_caller_speech_end(
+                            self._turn_first_speech_epoch_ms,
+                            provider_end_wall=self.audio_position_wall_time(last_word_end_audio),
+                        )
 
                         # Build turn_latencies with new metrics before resetting
                         try:
@@ -948,6 +967,7 @@ class DeepgramTranscriber(BaseTranscriber):
                                     "interim_details": self.current_turn_interim_details,
                                     "first_interim_to_final_ms": first_interim_to_final_ms,
                                     "last_interim_to_final_ms": last_interim_to_final_ms,
+                                    **speech_end_stamp,
                                 }
                             )
 
@@ -965,10 +985,6 @@ class DeepgramTranscriber(BaseTranscriber):
                         except Exception as e:
                             logger.error(f"Failed to extract transcript from Deepgram response: {e}")
                             pass
-                        self.meta_info["user_stop_offset_ms"] = self.utterance_end_ms
-                        last_word_end_audio = msg.get("last_word_end")
-                        if last_word_end_audio is not None:
-                            self.meta_info["user_stop_ts_wall"] = self.audio_position_wall_time(last_word_end_audio)
                         yield create_ws_data_packet(data, self.meta_info)
                     else:
                         # Transcript already sent but we still need to notify speech ended
@@ -1130,6 +1146,12 @@ class DeepgramTranscriber(BaseTranscriber):
                         logger.info(f"Flux: EndOfTurn (confidence={eot_confidence}) transcript={transcript!r}")
 
                         if transcript and not self.is_transcript_sent_for_processing:
+                            # Flux has no word times: its end is the send time of the audio behind its latest words.
+                            flux_speech_end = self.last_transcript_audio_sent_at
+                            speech_end_stamp = self.stamp_caller_speech_end(
+                                self.speech_start_time,
+                                provider_end_wall=None if flux_speech_end is None else flux_speech_end / 1000,
+                            )
                             try:
                                 if not self.current_turn_interim_details:
                                     logger.warning(
@@ -1142,29 +1164,20 @@ class DeepgramTranscriber(BaseTranscriber):
                                 first_interim_to_final_ms, last_interim_to_final_ms = (
                                     self.calculate_interim_to_final_latencies(self.current_turn_interim_details)
                                 )
-                                asr_finalized_epoch_ms = timestamp_ms()
-                                turn_latency = {
-                                    "turn_id": self.current_turn_id,
-                                    "sequence_id": self.current_turn_id,
-                                    "interim_details": self.current_turn_interim_details,
-                                    "first_interim_to_final_ms": first_interim_to_final_ms,
-                                    "last_interim_to_final_ms": last_interim_to_final_ms,
-                                    "asr_start_epoch_ms": self.speech_start_time,
-                                    "asr_turn_start_epoch_ms": self.speech_start_time,
-                                    "asr_finalized_epoch_ms": asr_finalized_epoch_ms,
-                                    "final_transcript": transcript,
-                                }
-                                # Observability only: asr_finalized minus user_speech_end measures
-                                # flux's end-of-turn detection delay. Omit when missing or out of
-                                # order (frame-mapping anomaly, e.g. post-reconnect) — absent beats
-                                # wrong for a latency metric.
-                                user_speech_end_epoch_ms = self.last_transcript_audio_sent_at
-                                if (
-                                    user_speech_end_epoch_ms is not None
-                                    and user_speech_end_epoch_ms <= asr_finalized_epoch_ms
-                                ):
-                                    turn_latency["user_speech_end_epoch_ms"] = user_speech_end_epoch_ms
-                                self._upsert_turn_latency(turn_latency)
+                                self._upsert_turn_latency(
+                                    {
+                                        "turn_id": self.current_turn_id,
+                                        "sequence_id": self.current_turn_id,
+                                        "interim_details": self.current_turn_interim_details,
+                                        "first_interim_to_final_ms": first_interim_to_final_ms,
+                                        "last_interim_to_final_ms": last_interim_to_final_ms,
+                                        "asr_start_epoch_ms": self.speech_start_time,
+                                        "asr_turn_start_epoch_ms": self.speech_start_time,
+                                        "asr_finalized_epoch_ms": timestamp_ms(),
+                                        "final_transcript": transcript,
+                                        **speech_end_stamp,
+                                    }
+                                )
                             except Exception as e:
                                 logger.error(f"Error building turn latencies: {e}")
 

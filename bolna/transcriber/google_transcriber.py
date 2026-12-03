@@ -245,6 +245,7 @@ class GoogleTranscriber(BaseTranscriber):
                     else:
                         # assume bytes-like
                         self._audio_q.put(data)
+                        self.observe_caller_frame(ws_data_packet, self.encoding == "MULAW", time.time())
         except Exception:
             logger.exception("Error in _send_audio_to_transcriber")
 
@@ -280,6 +281,7 @@ class GoogleTranscriber(BaseTranscriber):
         Called when a final transcript arrives (end-of-turn semantics).
         """
         try:
+            speech_end_stamp = self.stamp_caller_speech_end(self._turn_start_epoch_ms)
             if self.current_turn_id and self.current_turn_start_time:
                 first_ms = int(round((self.meta_info.get("transcriber_first_result_latency", 0)) * 1000))
                 total_s = (time.perf_counter() - self.current_turn_start_time) if self.current_turn_start_time else 0
@@ -290,6 +292,7 @@ class GoogleTranscriber(BaseTranscriber):
                     "total_stream_duration_ms": int(round(total_s * 1000)),
                     "asr_start_epoch_ms": self._turn_start_epoch_ms,
                     "asr_finalized_epoch_ms": timestamp_ms(),
+                    **speech_end_stamp,
                 }
                 if final_transcript:
                     entry["final_transcript"] = final_transcript

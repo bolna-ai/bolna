@@ -1,14 +1,36 @@
+import audioop  # removed in Python 3.13: frame_dbfs needs another RMS before that upgrade
 import bisect
 import json
+import math
 import time
 import uuid
+from collections import deque
 from typing import Callable
 from dotenv import load_dotenv
+from bolna.constants import (
+    CALLER_DIGITAL_SILENCE_DBFS,
+    CALLER_NOISE_FLOOR_PERCENTILE,
+    CALLER_NOISE_FLOOR_WINDOW_S,
+    CALLER_SILENCE_SUPPRESSED_SHARE,
+    CALLER_VOICED_MARGIN_DB,
+    CALLER_VOICED_MIN_DBFS,
+    CALLER_VOICED_RUNS_KEPT,
+    FORCE_FINALIZE_HARD_CAP_S,
+    FORCE_FINALIZE_SILENCE_GAP_S,
+    PCM16_SCALE,
+)
+from bolna.enums import SpeechTimeSource
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import timestamp_ms
 
 load_dotenv()
 logger = configure_logger(__name__)
+
+
+def frame_dbfs(data, mulaw: bool) -> float:
+    """A frame's RMS level in dBFS; digital silence reads as the 16-bit floor, about -90 dBFS."""
+    pcm = audioop.ulaw2lin(data, 2) if mulaw else data
+    return 20 * math.log10(max(audioop.rms(pcm, 2), 1) / PCM16_SCALE)
 
 
 class BaseTranscriber:
@@ -20,10 +42,10 @@ class BaseTranscriber:
         self.input_queue = input_queue
         self.connection_on = True
         self.callee_speaking = False
-        self.caller_speaking = False
+        self.caller_speaking = False  # the latest caller frame sent is voiced, see observe_caller_frame
         self.meta_info = None
         self.transcription_start_time = 0
-        self.last_vocal_frame_time = None
+        self.last_vocal_frame_time = None  # wall time of the last voiced caller frame sent
         self.previous_request_id = None
         self.current_request_id = None
         self.connection_time = None
@@ -38,18 +60,51 @@ class BaseTranscriber:
         # Caller speech the provider heard start but returned no words for: start/end epoch ms and provider.
         self.speech_without_transcript_events = []
         self.open_speech_burst = None
+        # A burst a timeout closed: words the caller was already speaking can still retract it, until the next speech
+        # start or the provider's utterance end settles it.
+        self.timed_out_speech_burst = None
+        # Caller frame levels (dBFS) over the noise-floor window: (wall time, level) oldest first, and sorted.
+        self.caller_frame_levels = deque()
+        self.caller_sorted_levels = []
+        # Recent stretches of voiced caller frames as [start, end] wall seconds, oldest first; the last is still
+        # going while caller_speaking.
+        self.caller_voiced_runs = deque(maxlen=CALLER_VOICED_RUNS_KEPT)
+        # When the previous final arrived (wall seconds); voice before it is that turn's, or the agent's echo.
+        self.previous_final_wall = None
 
     def speech_burst_started(self, provider: str) -> None:
         """The provider heard speech start. It stays recorded as unheard unless words arrive before it closes."""
         self.close_speech_burst()
+        self.timed_out_speech_burst = None
         self.open_speech_burst = {"start_epoch_ms": timestamp_ms(), "end_epoch_ms": None, "provider": provider}
         self.speech_without_transcript_events.append(self.open_speech_burst)
 
-    def speech_burst_heard(self) -> None:
-        """Words arrived for the open burst, so the caller was heard."""
+    def speech_burst_heard(self, first_word_wall: float | None = None) -> bool:
+        """Words arrived, so the open burst was heard, as was one a timeout closed after these words began (wall
+        seconds): the caller was talking through it. False when a timed-out burst ended before them, or when they
+        can't be placed; it stays recorded as unheard."""
+        timed_out, self.timed_out_speech_burst = self.timed_out_speech_burst, None
         if self.open_speech_burst is not None:
             self.speech_without_transcript_events.remove(self.open_speech_burst)
             self.open_speech_burst = None
+        elif timed_out is not None:
+            if first_word_wall is None or first_word_wall * 1000 > timed_out["end_epoch_ms"]:
+                return False
+            self.speech_without_transcript_events.remove(timed_out)
+        return True
+
+    def speech_burst_timed_out(self) -> None:
+        """Stop waiting for the open burst's words on a timeout, without settling it: words for speech the caller
+        was making through it can still arrive."""
+        burst = self.open_speech_burst
+        if self.close_speech_burst():
+            self.timed_out_speech_burst = burst
+
+    def settle_speech_burst(self) -> bool:
+        """The provider's utterance end: stop waiting for words, for the open burst or one a timeout closed. True
+        when such a burst got none."""
+        timed_out, self.timed_out_speech_burst = self.timed_out_speech_burst, None
+        return self.close_speech_burst() or timed_out is not None
 
     def speech_burst_ended(self) -> None:
         """The provider's end of speech. Words can still trail it, so the burst stays open until it closes."""
@@ -132,6 +187,142 @@ class BaseTranscriber:
         if audio_position_s < frame_start:
             return None
         return send_timestamp / 1000 - (frame_end - audio_position_s)
+
+    def observe_caller_frame(self, ws_data_packet: dict, mulaw: bool, now: float) -> None:
+        """Judge a caller frame sent at `now` (wall seconds) voiced or not: its energy at least a margin above the
+        line's noise floor and above an absolute floor. A voiced frame's send time, its last sample, becomes
+        last_vocal_frame_time. Audio is linear16, or mulaw as the sender books it; pool keepalives are not the caller.
+        Digital silence is never voiced and stays out of the floor, which measures the line's noise; on a line mostly
+        in digital silence (silence suppression) there is no noise to measure and only the absolute floor applies."""
+        data = ws_data_packet.get("data")
+        if ws_data_packet.get("keepalive") or not isinstance(data, (bytes, bytearray)) or not data:
+            return
+        if not mulaw and len(data) % 2:
+            return  # audioop rejects a partial sample
+        level = frame_dbfs(data, mulaw)
+        # A frame's audio began where the previous frame's ended.
+        frame_began_at = self.caller_frame_levels[-1][0] if self.caller_frame_levels else now
+        was_speaking = self.caller_speaking
+        self.caller_frame_levels.append((now, level))
+        if level >= CALLER_DIGITAL_SILENCE_DBFS:
+            bisect.insort(self.caller_sorted_levels, level)
+        while self.caller_frame_levels[0][0] < now - CALLER_NOISE_FLOOR_WINDOW_S:
+            dropped_level = self.caller_frame_levels.popleft()[1]
+            if dropped_level >= CALLER_DIGITAL_SILENCE_DBFS:
+                del self.caller_sorted_levels[bisect.bisect_left(self.caller_sorted_levels, dropped_level)]
+        silent_share = 1 - len(self.caller_sorted_levels) / len(self.caller_frame_levels)
+        if level < CALLER_DIGITAL_SILENCE_DBFS:
+            self.caller_speaking = False
+        elif silent_share > CALLER_SILENCE_SUPPRESSED_SHARE:
+            self.caller_speaking = level >= CALLER_VOICED_MIN_DBFS
+        else:
+            floor_index = int(CALLER_NOISE_FLOOR_PERCENTILE * (len(self.caller_sorted_levels) - 1))
+            noise_floor = self.caller_sorted_levels[floor_index]
+            self.caller_speaking = level >= max(noise_floor + CALLER_VOICED_MARGIN_DB, CALLER_VOICED_MIN_DBFS)
+        if self.caller_speaking:
+            self.last_vocal_frame_time = now
+            if was_speaking:
+                self.caller_voiced_runs[-1][1] = now
+            else:
+                self.caller_voiced_runs.append([frame_began_at, now])
+
+    def should_force_finalize(self, idle_s: float, interim_timeout: float, now: float) -> bool:
+        """A turn with no new interim for idle_s is stuck past interim_timeout. A stalled provider can't tell the
+        caller is still talking, so force it once they have been quiet for the silence gap; past the hard cap force
+        it anyway, so steady noise read as voice can't hold the turn open."""
+        if idle_s <= interim_timeout:
+            return False
+        if idle_s > interim_timeout + FORCE_FINALIZE_HARD_CAP_S:
+            return True
+        return self.last_vocal_frame_time is None or now - self.last_vocal_frame_time >= FORCE_FINALIZE_SILENCE_GAP_S
+
+    def caller_utterance_by_energy(
+        self, lower_bound_wall: float | None, bound_wall: float | None = None
+    ) -> tuple[float, float] | None:
+        """The caller's last utterance by frame energy, as (start, end) wall seconds.
+
+        It ends with the last voiced run begun by bound_wall, the latest the turn can have ended: a run begun after it
+        is a later sound or the next utterance. It starts at the first run before that one with no pause of
+        FORCE_FINALIZE_SILENCE_GAP_S or longer between them, not before lower_bound_wall, since voice before that is
+        another turn's. None while the caller is still voiced in the closing run, or when it ended before the bound."""
+        if lower_bound_wall is None:
+            return None
+        # Google's final runs on its gRPC thread while the sender keeps adding runs: list() copies the deque in one
+        # C call under the GIL, where a Python loop over it can see it change and raise.
+        runs = [tuple(run) for run in list(self.caller_voiced_runs)]
+        for index in range(len(runs) - 1, -1, -1):
+            run_start, run_end = runs[index]
+            if bound_wall is not None and run_start > bound_wall:
+                continue
+            if (self.caller_speaking and index == len(runs) - 1) or run_end < lower_bound_wall:
+                return None
+            utterance_start = run_start
+            while index > 0:
+                previous_start, previous_end = runs[index - 1]
+                if previous_end < lower_bound_wall or utterance_start - previous_end >= FORCE_FINALIZE_SILENCE_GAP_S:
+                    break
+                index -= 1
+                utterance_start = previous_start
+            return max(utterance_start, lower_bound_wall), run_end
+        return None
+
+    def stamp_caller_speech_end(
+        self,
+        turn_start_epoch_ms: float | None,
+        provider_end_wall: float | None = None,
+        estimated_end_wall: float | None = None,
+    ) -> dict:
+        """At a final, place the caller's speech end by frame energy, one method for every ASR vendor, and set it as
+        the stop time the interruption manager reads. Returns the turn row's fields: that end, the provider's own end
+        beside it for comparison, the start used, and whether each came from energy, the provider or an estimate.
+
+        The onset a vendor publishes in meta_info is the turn's start. Without one, energy gives the start too, bounded
+        by the previous final (on the first, by turn_start_epoch_ms), and passes it to the latency snapshot alone. The
+        estimate is the vendor's own guess, by default now less the user_stop_offset_ms it set, as the interruption
+        manager takes it. Without a voiced run in the turn: the provider's end, else the estimate, kept between the
+        turn's start and now."""
+        now = time.time()
+        row_start_wall = None if turn_start_epoch_ms is None else turn_start_epoch_ms / 1000
+        onset = self.meta_info.get("user_start_ts_wall")
+        turn_start_wall = onset if onset is not None else row_start_wall
+        earliest = turn_start_wall if turn_start_wall is not None else -math.inf
+        # A start stamped when the first transcript arrived can follow the caller's end, so it bounds only a first turn.
+        lower_bound_wall = onset if onset is not None else self.previous_final_wall
+        if lower_bound_wall is None:
+            lower_bound_wall = row_start_wall
+        if provider_end_wall is not None and provider_end_wall > now:
+            provider_end_wall = None  # past the final's arrival: a frame-mapping slip (e.g. after a reconnect)
+        if estimated_end_wall is None:
+            estimated_end_wall = now - (self.meta_info.get("user_stop_offset_ms") or 0) / 1000
+        bound_wall = provider_end_wall if provider_end_wall is not None else estimated_end_wall
+
+        utterance = self.caller_utterance_by_energy(lower_bound_wall, bound_wall)
+        if utterance is not None and utterance[1] <= now:
+            speech_start, speech_end = utterance
+            start_source = end_source = SpeechTimeSource.ENERGY
+        else:
+            speech_start, start_source = turn_start_wall, SpeechTimeSource.ESTIMATED
+            if provider_end_wall is not None and provider_end_wall >= earliest:
+                speech_end, end_source = provider_end_wall, SpeechTimeSource.PROVIDER
+            else:
+                speech_end, end_source = min(max(estimated_end_wall, earliest), now), SpeechTimeSource.ESTIMATED
+        if onset is not None:
+            speech_start, start_source = onset, SpeechTimeSource.PROVIDER
+
+        self.meta_info["user_stop_ts_wall"] = speech_end
+        # Only the latency snapshot reads this; user_start_ts_wall also times barge-in, so it stays the provider's.
+        if start_source == SpeechTimeSource.ENERGY:
+            self.meta_info["user_energy_start_ts_wall"] = speech_start
+        else:
+            self.meta_info.pop("user_energy_start_ts_wall", None)
+        self.previous_final_wall = now
+        return {
+            "user_speech_start_epoch_ms": None if speech_start is None else speech_start * 1000,
+            "speech_start_source": start_source.value,
+            "user_speech_end_epoch_ms": speech_end * 1000,
+            "provider_speech_end_epoch_ms": None if provider_end_wall is None else provider_end_wall * 1000,
+            "speech_end_source": end_source.value,
+        }
 
     def _upsert_turn_latency(self, entry: dict) -> None:
         """Replace existing turn_latencies entry with matching turn_id, or append if new."""

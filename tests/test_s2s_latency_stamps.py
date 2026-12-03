@@ -17,6 +17,7 @@ import pytest
 
 from bolna.agent_manager.interruption_manager import InterruptionManager
 from bolna.agent_manager.task_manager import TaskManager, to_call_relative_ms
+from bolna.constants import S2S_AUDIO_FRAMES_KEPT_S
 from bolna.s2s import events as s2s_events
 from bolna.s2s.events import Interrupted, SpeechStarted, SpeechStopped
 from tests.test_s2s_providers import FakeWS, _b64, make_gemini, make_openai
@@ -201,6 +202,21 @@ def test_a_new_session_restarts_the_audio_positions():
     assert provider.audio_cursor_s == 0.0
 
 
+def test_audio_older_than_the_kept_window_reads_as_unknown():
+    clock = Clock()
+    provider = make_gemini()
+    frames = int(S2S_AUDIO_FRAMES_KEPT_S * 10) + 100  # ten seconds past the window, in 100 ms frames
+    with patch("time.time", clock):
+        for index in range(frames):
+            clock.now = T0 + (index + 1) * 0.1
+            provider.record_audio_frame(TENTH_OF_A_SECOND_AT_16K)
+
+    assert len(provider.audio_frame_timestamps) <= S2S_AUDIO_FRAMES_KEPT_S * 10 + 1
+    assert provider.audio_position_wall_time(5.0) is None
+    latest = provider.audio_cursor_s - 1.0
+    assert provider.audio_position_wall_time(latest) == pytest.approx(T0 + latest)
+
+
 # ------------------------------------------------------------------ task manager
 
 
@@ -271,6 +287,40 @@ async def test_a_barge_in_without_a_turn_end_still_moves_the_sequence_id_on():
     )
 
     assert tm.interruption_manager.on_agent_speech_started.call_args_list == [call(0), call(1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "greeting_end",
+    [s2s_events.ResponseDone(transcript="", usage=None), s2s_events.Interrupted()],
+    ids=["failed", "cancelled"],
+)
+async def test_a_greeting_that_never_spoke_leaves_the_next_reply_untagged(greeting_end):
+    # Tagged as the welcome, the reply would set welcome played again and take welcome_message_sent_ts.
+    tm = make_tm()
+    await run_events(tm, [greeting_end, s2s_events.AudioDelta(data=_silence_pcm(160))])
+
+    reply = tm.buffered_output_queue.get_nowait()
+    assert "message_category" not in reply["meta_info"]
+    assert tm._s2s_turn_seq == 0  # still numbered as the first response that spoke
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_after_the_reply_played_credits_recovery_to_that_reply():
+    # The caller spoke once the reply had played but before its end arrived, so the barge-in closed it first.
+    tm = make_tm()
+    tm._s2s_agent_has_floor = MagicMock(return_value=False)
+    await run_events(
+        tm,
+        [
+            s2s_events.AudioDelta(data=_silence_pcm(160)),
+            s2s_events.Interrupted(),
+            s2s_events.ResponseDone(transcript="hello", usage=None),
+        ],
+    )
+
+    assert tm._s2s_turn_seq == 1
+    tm.interruption_manager.on_successful_response_delivered.assert_called_once_with(0)
 
 
 @pytest.mark.asyncio
