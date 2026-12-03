@@ -1098,8 +1098,12 @@ def build_stereo_recording(conversation_recording, sampling_rate=24000):
         # agent channel is silence (used to crash with an IndexError here).
         combined_audio = AudioSegment.silent(duration=0, frame_rate=sampling_rate)
 
+    caller_bytes = conversation_recording["input"]["data"]
+    # Name the format when it is plain WAV so pydub decodes it natively; letting pydub
+    # sniff the format shells out to ffprobe, which is not needed for WAV input.
+    caller_format = "wav" if caller_bytes[:4] == b"RIFF" else None
     caller_audio = (
-        AudioSegment.from_file(io.BytesIO(conversation_recording["input"]["data"]))
+        AudioSegment.from_file(io.BytesIO(caller_bytes), format=caller_format)
         .set_frame_rate(sampling_rate)
         .set_channels(1)
         .set_sample_width(2)
