@@ -3699,9 +3699,11 @@ class TaskManager(BaseManager):
 
                 # Starting a new turn here cancels the in-flight tool call before its
                 # result is recorded, so the LLM re-emits the same tool and the side
-                # effect runs twice. The interruptible goodbye is exempt: its result
-                # is already recorded. (Mirrors the speech-path guard.)
-                if self.function_call_in_flight and self._hangup_interruptible_window is not True:
+                # effect runs twice. Exemptions: the interruptible goodbye (its result
+                # is already recorded, mirroring the speech-path guard) and the
+                # transfer flow, where a key press must still reach the LLM.
+                in_flight = getattr(self, "function_call_in_flight", False)
+                if in_flight and self._hangup_interruptible_window is not True and not self.has_transfer:
                     logger.info(f"Tool call in flight; deferring DTMF input {dtmf_digits!r}")
                     self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                     continue
