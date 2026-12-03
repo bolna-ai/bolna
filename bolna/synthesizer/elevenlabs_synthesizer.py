@@ -31,6 +31,8 @@ ABBREVIATIONS = set("mr mrs ms dr prof sr jr st smt shri pvt ltd inc co etc vs".
 INITIALISM = re.compile(r"(?:[a-z]\.)+[a-z]")
 CLAUSE_FLUSH_CHARS = 120
 MAX_UNFLUSHED_CHARS = 250
+# ElevenLabs' 1008 close reason when the account lacks the voice; every reconnect would get it again.
+MISSING_VOICE_REASON = re.compile(r"voice with voice_id \S+ does not exist")
 
 
 def _is_word(token):
@@ -293,6 +295,12 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
             getattr(ws, "close_code", None),
             getattr(ws, "close_reason", None),
             self.ws_trace_id,
+        )
+
+    @staticmethod
+    def _closed_for_missing_voice(ws):
+        return getattr(ws, "close_code", None) == 1008 and bool(
+            MISSING_VOICE_REASON.search(getattr(ws, "close_reason", None) or "")
         )
 
     def _lost_turn_on(self, ws):
@@ -563,6 +571,10 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 if self.conversation_ended or self.connection_error:
                     return
                 self._report_closed_socket(reading_ws)
+                if self._closed_for_missing_voice(reading_ws):
+                    self.connection_error = f"ElevenLabs voice_id_does_not_exist: {reading_ws.close_reason}"
+                    logger.error(self.connection_error)
+                    return
                 drained_ws.add(reading_ws)
                 if sockets_to_read and sockets_to_read[0] is reading_ws:
                     sockets_to_read.popleft()
