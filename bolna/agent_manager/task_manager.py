@@ -1542,7 +1542,11 @@ class TaskManager(BaseManager):
 
         if self.task_config["tools_config"]["output"] is None:
             logger.info("Not setting up any output handler as it is none")
-        elif self.task_config["tools_config"]["output"]["provider"] in SUPPORTED_OUTPUT_HANDLERS.keys():
+        # A chat always takes the default handler, whatever channel the agent is stored with.
+        elif (
+            turn_based_conversation
+            or self.task_config["tools_config"]["output"]["provider"] in SUPPORTED_OUTPUT_HANDLERS
+        ):
             # Explicitly use default for turn based conversation as we expect to use HTTP endpoints
             if turn_based_conversation:
                 logger.info("Connected through dashboard and hence using default output handler")
@@ -1620,7 +1624,8 @@ class TaskManager(BaseManager):
             await asyncio.gather(*tasks)
 
     def __setup_input_handlers(self, turn_based_conversation, input_queue, should_record):
-        if self.task_config["tools_config"]["input"]["provider"] in SUPPORTED_INPUT_HANDLERS.keys():
+        # A chat always takes the default handler, whatever channel the agent is stored with.
+        if turn_based_conversation or self.task_config["tools_config"]["input"]["provider"] in SUPPORTED_INPUT_HANDLERS:
             input_kwargs = {
                 "queues": self.queues,
                 "websocket": self.websocket,
