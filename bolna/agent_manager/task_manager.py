@@ -58,6 +58,7 @@ from bolna.constants import (
     RESPONSES_API_MODEL_PREFIXES,
     LLM_GENERATION_TIMEOUT_S,
     S2S_GOODBYE_TIMEOUT_S,
+    S2S_HOLD_LINE_TIMEOUT_S,
     S2S_STREAM_SID_TIMEOUT_S,
     STALL_HANGUP_HARD_CAP_S,
     STUCK_AUDIO_GATE_RELEASE_S,
@@ -9204,6 +9205,15 @@ class TaskManager(BaseManager):
             return True  # no silence hangup to hand over to: a cap would leave the caller in dead air
         return self._silence_repeats_sent < self.max_silence_repeats or self.tools["llm_agent"].silence_exit_pending()
 
+    def _s2s_tool_waits_in_silence(self) -> bool:
+        """A tool is running on an s2s model that cannot speak a filler over it; the stall backstop still bounds it."""
+        # Only tool tasks carry a call id; the goodbye watchdog and usage reporting share the set.
+        tool_running = any(
+            not task.done() and getattr(task, "s2s_call_id", None) is not None
+            for task in getattr(self, "_s2s_tool_tasks", ())
+        )
+        return tool_running and not self.tools["s2s"].can_prompt_during_tool_call
+
     def _pipeline_busy(self, audio_playing):
         """True while the agent is speaking or about to: response_in_pipeline can read False in the gap between a response's synth push and its first audio chunk, so _synthesis_awaiting_first_audio covers it."""
         return audio_playing or self.response_in_pipeline or self._synthesis_awaiting_first_audio
@@ -9341,6 +9351,7 @@ class TaskManager(BaseManager):
                 self.hang_conversation_after > 0
                 and time_since_last_spoken_ai_word > self.hang_conversation_after
                 and time_since_user_last_spoke > self.hang_conversation_after
+                and not self._s2s_tool_waits_in_silence()
             ):
                 logger.info(
                     f"{time_since_last_spoken_ai_word} seconds since AI last spoke and {time_since_user_last_spoke} seconds since user last spoke, both exceed {self.hang_conversation_after}s timeout - hanging up"
@@ -9753,6 +9764,9 @@ class TaskManager(BaseManager):
 
     def _s2s_on_task_done(self, task) -> None:
         self._s2s_tool_tasks.discard(task)
+        call_id = getattr(task, "s2s_call_id", None)
+        if call_id is not None:
+            self.tools["s2s"].tool_call_finished(call_id)
         if task.cancelled():
             return
         exception = task.exception()
@@ -10061,6 +10075,7 @@ class TaskManager(BaseManager):
         )
 
         ends_call = tool_name.startswith(END_CALL_FUNCTION_PREFIX)
+        transfer_after_result = None
         if ends_call:
             # A configured hangup message is the goodbye for an s2s call: there is no
             # synthesizer to play it separately, so the model has to speak it.
@@ -10084,10 +10099,31 @@ class TaskManager(BaseManager):
                 # param is the configured tool body, which is where call_transfer_number
                 # lives; the model's own arguments go in as the response, same as the llm
                 # path. Passing the arguments as both leaves the webhook no destination.
-                await self._execute_transfer_call_webhook(
-                    tool_name, params.get("url"), params.get("param"), args, meta_info
+                transfer = partial(
+                    self._execute_transfer_call_webhook,
+                    tool_name,
+                    params.get("url"),
+                    params.get("param"),
+                    args,
+                    meta_info,
                 )
-                result = json.dumps({"status": "success", "message": "Transfer initiated; wait silently."})
+                message = "Transfer initiated; wait silently."
+                if s2s.can_prompt_during_tool_call:
+                    await transfer()
+                else:
+                    # The hold line can only ride on the result, and the transfer ends the media stream, so the
+                    # result goes first, where caller speech can no longer cancel the call, and the transfer
+                    # waits for the line to play out.
+                    hold_line = compute_function_pre_call_message(
+                        self.language, tool_name, params.get("pre_call_message")
+                    )
+                    if hold_line:
+                        message = (
+                            f"Transfer initiated. Say exactly this, and nothing else, then wait silently: {hold_line}"
+                        )
+                        transfer = partial(self._s2s_transfer_after_hold_line, self._s2s_turn_seq, transfer)
+                    transfer_after_result = transfer
+                result = json.dumps({"status": "success", "message": message})
         elif tool_name == WEB_SEARCH_FUNCTION_NAME and self.web_search_config is not None:
             search_task = asyncio.create_task(self._run_web_search(args.get("query", ""), meta_info, event.call_id))
             try:
@@ -10112,6 +10148,11 @@ class TaskManager(BaseManager):
         )
         await s2s.send_function_result(event.call_id, event.name, result)
         await s2s.commit_function_results()
+        if not s2s.can_prompt_during_tool_call:
+            # The silence was the tool's, so inactivity counts from its result, not from before the call.
+            self.last_transmitted_timestamp = time.time()
+        if transfer_after_result:
+            await transfer_after_result()
         if ends_call:
             # Armed only once the commit returns, so the next turn to complete is the goodbye.
             # OpenAI guarantees that by awaiting the tool-call turn's response.done inside
@@ -10119,6 +10160,15 @@ class TaskManager(BaseManager):
             # between the two would hang up before the goodbye is spoken.
             self._s2s_hangup_after_response = True
             self._s2s_track_task(asyncio.create_task(self._s2s_hangup_if_goodbye_never_comes()))
+
+    async def _s2s_transfer_after_hold_line(self, turn_seq, transfer) -> None:
+        """Run the transfer once the turn after turn_seq has ended and played out, or after the timeout."""
+        deadline = time.time() + S2S_HOLD_LINE_TIMEOUT_S
+        while not self.conversation_ended and time.time() < deadline:
+            if self._s2s_turn_seq > turn_seq and not self._s2s_agent_has_floor():
+                break
+            await asyncio.sleep(0.1)
+        await transfer()
 
     async def _s2s_before_tool_request(self, tool_name, args, params, meta_info):
         """Pre-call webhook and filler, the same two things the llm path does before a tool."""
@@ -10128,7 +10178,7 @@ class TaskManager(BaseManager):
         # Without this the caller hears dead air for as long as the tool takes, and the
         # are-you-still-there watchdog fires into the gap.
         filler = compute_function_pre_call_message(self.language, tool_name, params.get("pre_call_message"))
-        if filler:
+        if filler and self.tools["s2s"].can_prompt_during_tool_call:
             await self.tools["s2s"].trigger_response(instructions=f"Say exactly this, and nothing else: {filler}")
 
     async def _s2s_call_api_tool(self, tool_name, args, params, meta_info):
