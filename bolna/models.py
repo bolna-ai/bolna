@@ -1095,6 +1095,15 @@ class WebSearchConfig(BaseModel):
     model: str = "gpt-5.4-mini"
 
 
+class WhatsAppConfig(BaseModel):
+    message_type: Literal["text", "template"] = "text"
+    message: Optional[str] = None
+    template_name: Optional[str] = None
+    language_code: str = "en_US"
+    template_parameters: Optional[List[str]] = None
+    recipient_phone_number: Optional[str] = None
+
+
 class ToolsConfig(BaseModel):
     llm_agent: Optional[Union[LlmAgent, SimpleLlmAgent]] = None
     synthesizer: Optional[Synthesizer] = None
@@ -1103,6 +1112,7 @@ class ToolsConfig(BaseModel):
     output: Optional[IOModel] = None
     api_tools: Optional[ToolModel] = None
     web_search: Optional[WebSearchConfig] = None
+    whatsapp: Optional[WhatsAppConfig] = None
     s2s: Optional[S2SConfig] = None
     switch_tool_description: Optional[str] = None
     switch_handoff_messages: Optional[Dict[str, str]] = None
