@@ -70,13 +70,15 @@ SPEECH_STARTED = {"type": "SpeechStarted", "timestamp": 1.0}
 UTTERANCE_END = {"type": "UtteranceEnd", "last_word_end": 1.5}
 
 
-def said(word, is_final=True):
+def said(word, is_final=True, start=20.0):
     return {
         "type": "Results",
-        "channel": {"alternatives": [{"transcript": word, "words": [{"word": word, "start": 20.0, "end": 20.4}]}]},
+        "channel": {
+            "alternatives": [{"transcript": word, "words": [{"word": word, "start": start, "end": start + 0.4}]}]
+        },
         "is_final": is_final,
         "speech_final": is_final,
-        "start": 20.0,
+        "start": start,
         "duration": 0.4,
         "metadata": {"request_id": "test-request"},
     }
@@ -158,6 +160,64 @@ async def test_deepgram_burst_still_inside_the_timeout_keeps_waiting_for_words(d
 
     assert deepgram.speech_without_transcript_events == []
     assert deepgram.turn_latencies[0]["asr_turn_start_epoch_ms"] == 10_000.0
+
+
+def stream_audio_from_10_s(t):
+    """Audio sent in 100 ms frames from wall 10 s, so Deepgram audio second s was spoken at wall 10 + s."""
+    for index in range(100):
+        t.record_audio_frame(0.1, 10_000.0 + (index + 1) * 100)
+
+
+async def a_burst_that_timed_out(deepgram, clock, monkeypatch):
+    """SpeechStarted at 10 s with no words by the monitor's tick at 13.5 s."""
+    stream_audio_from_10_s(deepgram)
+    await receive(deepgram, clock, [(10_000.0, SPEECH_STARTED)])
+    clock.now_ms = 13_500.0
+    await run_monitor_once(monkeypatch, deepgram)
+
+
+@pytest.mark.asyncio
+async def test_deepgram_words_begun_before_a_burst_timed_out_retract_it_and_keep_its_start(
+    deepgram, clock, monkeypatch
+):
+    await a_burst_that_timed_out(deepgram, clock, monkeypatch)
+    # The caller talked through the timeout: these words began 0.3 s into the burst.
+    await receive(deepgram, clock, [(14_000.0, said("hello", start=0.3))])
+
+    assert deepgram.speech_without_transcript_events == []
+    assert deepgram.turn_latencies[0]["asr_turn_start_epoch_ms"] == 10_000.0
+
+
+@pytest.mark.asyncio
+async def test_deepgram_words_begun_after_a_burst_timed_out_leave_it_unheard_without_its_start(
+    deepgram, clock, monkeypatch
+):
+    await a_burst_that_timed_out(deepgram, clock, monkeypatch)
+    await receive(deepgram, clock, [(15_000.0, said("hello", start=4.5))])
+
+    assert deepgram.speech_without_transcript_events == [unheard(10_000.0, 13_500.0, "deepgram")]
+    assert deepgram.turn_latencies[0]["asr_turn_start_epoch_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_deepgram_utterance_end_settles_a_timed_out_burst_as_unheard_and_drops_its_start(
+    deepgram, clock, monkeypatch
+):
+    await a_burst_that_timed_out(deepgram, clock, monkeypatch)
+    # Words placed inside the burst no longer retract it once UtteranceEnd has settled it.
+    await receive(deepgram, clock, [(14_000.0, UTTERANCE_END), (14_500.0, said("hello", start=0.3))])
+
+    assert deepgram.speech_without_transcript_events == [unheard(10_000.0, 13_500.0, "deepgram")]
+    assert deepgram.turn_latencies[0]["asr_turn_start_epoch_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_deepgram_next_speech_started_settles_a_timed_out_burst_as_unheard(deepgram, clock, monkeypatch):
+    await a_burst_that_timed_out(deepgram, clock, monkeypatch)
+    await receive(deepgram, clock, [(16_000.0, SPEECH_STARTED), (16_500.0, said("hello", start=0.3))])
+
+    assert deepgram.speech_without_transcript_events == [unheard(10_000.0, 13_500.0, "deepgram")]
+    assert deepgram.turn_latencies[0]["asr_turn_start_epoch_ms"] == 16_000.0
 
 
 # Sarvam and Gladia: their own speech-end event, whose transcript can arrive just after it

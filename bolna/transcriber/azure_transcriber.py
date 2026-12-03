@@ -178,6 +178,7 @@ class AzureTranscriber(BaseTranscriber):
                         self.count_audio_sent(
                             len(ws_data_packet.get("data")), self.sampling_rate, mulaw=self.encoding == "mulaw"
                         )
+                        self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
         except Exception as e:
             exc_type, exc_obj, exc_tb = sys.exc_info()
             logger.error(f"Error occurred in send_audio_to_transcriber - {e} at {exc_tb.tb_lineno}")
@@ -361,6 +362,7 @@ class AzureTranscriber(BaseTranscriber):
             self.current_turn_interim_details.append(interim_detail)
 
             try:
+                speech_end_stamp = self.stamp_caller_speech_end(self._turn_start_epoch_ms)
                 if not self.current_turn_id:
                     self.current_turn_id = self.meta_info.get("turn_id") or self.meta_info.get("request_id")
 
@@ -377,6 +379,7 @@ class AzureTranscriber(BaseTranscriber):
                     "asr_start_epoch_ms": self._turn_start_epoch_ms,
                     "asr_finalized_epoch_ms": timestamp_ms(),
                     "final_transcript": evt.result.text.strip(),
+                    **speech_end_stamp,
                 }
                 self.turn_latencies.append(turn_info)
 

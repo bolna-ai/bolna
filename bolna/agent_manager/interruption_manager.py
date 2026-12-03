@@ -64,6 +64,8 @@ class InterruptionManager:
         self._adjusted_user_stop_ts: Optional[float] = None
         self._last_user_start_ts: float = -1
         self._pending_user_start_ts: float = -1  # snapshot of user_start paired with _adjusted_user_stop_ts
+        # The utterance's start a transcriber placed by audio energy, for the snapshot's row only; -1 when none.
+        self.pending_utterance_start_ts: float = -1
         self.user_bot_latencies: List[Dict] = []
         # Arrival of the first below-threshold interim over agent audio, and when the caller last stopped speaking.
         self.first_ignored_interim_ts: float = -1
@@ -182,6 +184,7 @@ class InterruptionManager:
         update_utterance_time: bool = True,
         stop_offset_ms: int = 0,
         user_stop_ts_wall: Optional[float] = None,
+        utterance_start_ts_wall: Optional[float] = None,
     ) -> None:
         """Called when user stops speaking (speech_final / UtteranceEnd).
 
@@ -190,6 +193,9 @@ class InterruptionManager:
 
         user_stop_ts_wall (if present) is preferred over now - stop_offset_ms
         for user_bot_latencies; the former avoids vendor endpointing lag.
+
+        utterance_start_ts_wall is the utterance's start from audio energy, where the transcriber has no
+        provider onset; it becomes the row's start and nothing else.
         """
         self.callee_speaking = False
         self.last_speech_ended_ts = time.time()
@@ -208,6 +214,10 @@ class InterruptionManager:
             # A start after this utterance's end is not its start (speech begun since, or stamped on arrival).
             start_is_own = self._last_user_start_ts <= self._adjusted_user_stop_ts
             self._pending_user_start_ts = self._last_user_start_ts if start_is_own else -1
+            starts_before_end = (
+                utterance_start_ts_wall is not None and utterance_start_ts_wall <= self._adjusted_user_stop_ts
+            )
+            self.pending_utterance_start_ts = utterance_start_ts_wall if starts_before_end else -1
 
         if self.callee_speaking_start_time > 0:
             self._total_user_speaking_ms += (now_s - self.callee_speaking_start_time) * 1000
@@ -296,11 +306,12 @@ class InterruptionManager:
             latency_ms = (now_s - self._adjusted_user_stop_ts) * 1000
             # Start and end both come from the snapshot taken when the utterance ended.
             user_start_ts = self._pending_user_start_ts
+            row_start_ts = self.pending_utterance_start_ts if self.pending_utterance_start_ts > 0 else user_start_ts
             self.user_bot_latencies.append(
                 {
                     "sequence_id": sequence_id,
-                    "user_start_s": user_start_ts if user_start_ts > 0 else None,
-                    "user_first_start_s": user_start_ts if user_start_ts > 0 else None,
+                    "user_start_s": row_start_ts if row_start_ts > 0 else None,
+                    "user_first_start_s": row_start_ts if row_start_ts > 0 else None,
                     "user_end_s": self._adjusted_user_stop_ts,
                     "agent_start_s": now_s,
                     "latency_ms": round(latency_ms, 2),
@@ -311,6 +322,7 @@ class InterruptionManager:
                 self._last_user_start_ts = -1
             self._adjusted_user_stop_ts = None
             self._pending_user_start_ts = -1
+            self.pending_utterance_start_ts = -1
         else:
             # Tool-call follow-up or any agent response without a preceding user turn
             # in this sequence (e.g. seq=5 after a tool call consumed seq=4's user timing).

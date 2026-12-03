@@ -24,6 +24,32 @@ MEASURED_FRAME_PROVIDERS = frozenset(
 OPENAI_TRANSCRIBER_HEARTBEAT_INTERVAL_S = 5
 OPENAI_TRANSCRIBER_UTTERANCE_TIMEOUT_S = 0.5
 
+# Caller voice activity from the energy of each inbound frame sent to the ASR. Start values, to tune on test calls.
+# Voiced: this far above the line's noise floor, where speech stands clear of a steady background...
+CALLER_VOICED_MARGIN_DB = 10.0
+# ...and above this level, under quiet telephony speech yet over a clean line's hiss.
+CALLER_VOICED_MIN_DBFS = -50.0
+# The noise floor is this low percentile of frame levels over the window: a caller rarely talks through 90% of 20 s.
+CALLER_NOISE_FLOOR_PERCENTILE = 0.1
+CALLER_NOISE_FLOOR_WINDOW_S = 20.0
+# Frames below this are digital silence (silence suppression, DTX, a muted caller), not the line's noise: they stay
+# out of the floor, where a tenth of them would pull it to about -90 dBFS and let steady noise read as voice.
+CALLER_DIGITAL_SILENCE_DBFS = -85.0
+# More of the window than this in digital silence is a silence-suppressed line, with no noise to measure, so only the
+# absolute floor applies: a noisy line's dropouts are a minority of its frames, while a suppressed line is silent
+# whenever the caller is quiet, most of 20 s of conversation. Read as suppressed, steady noise holds a turn to the
+# hard cap at worst; read as noisy, quiet speech would let a forced final cut the caller off.
+CALLER_SILENCE_SUPPRESSED_SHARE = 0.5
+# A turn stuck past its interim timeout is force-finalized once the caller has been quiet this long, longer
+# than a pause between words...
+FORCE_FINALIZE_SILENCE_GAP_S = 0.6
+# ...or this long past the timeout however the line sounds: 3 s of voice with no new word is noise, not a caller
+# still talking, and Deepgram's 1.2 s timeout then holds a turn about 4 s at most.
+FORCE_FINALIZE_HARD_CAP_S = 3.0
+# Recent voiced stretches kept to place a final's speech start and end: enough to reach back past the sounds in
+# an endpointing wait, then through the pauses of the utterance to its first word (about 25 s of choppy speech).
+CALLER_VOICED_RUNS_KEPT = 64
+
 # ElevenLabs realtime (scribe_v2_realtime) accepts up to 50 keyterms for biasing.
 ELEVENLABS_REALTIME_MAX_KEYTERMS = 50
 
@@ -148,6 +174,10 @@ S2S_STREAM_SID_TIMEOUT_S = 12.0
 S2S_GOODBYE_TIMEOUT_S = 10.0
 # How long a transfer waits for the model to speak its hold line before handing the call off.
 S2S_HOLD_LINE_TIMEOUT_S = 10.0
+# Caller audio a speech-to-speech session keeps mapped to its send times. The provider's speech events name audio
+# seconds old (OpenAI's speech_started / speech_stopped as its VAD fires, Gemini's transcript offsets as the words
+# stream), so five minutes covers any lag with room to spare while the map stays bounded for a long call.
+S2S_AUDIO_FRAMES_KEPT_S = 300.0
 
 # Soniox real-time STT
 SONIOX_WEBSOCKET_HOST = "stt-rt.soniox.com"

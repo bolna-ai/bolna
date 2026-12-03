@@ -5,10 +5,15 @@ Only four named ASR keys used to be converted, and only when set: a null stamp s
 Caller speech the ASR heard start but returned no words for now reaches the transcriber payload too.
 """
 
+import copy
 from types import SimpleNamespace
 
 from bolna.agent_manager.models import TranscriberLatencies
-from bolna.agent_manager.task_manager import TaskManager, to_call_relative_ms
+from bolna.agent_manager.task_manager import (
+    TaskManager,
+    strip_transcriber_latencies_to_master_shape,
+    to_call_relative_ms,
+)
 
 CALL_START_MS = 1_000_000.0
 
@@ -59,3 +64,21 @@ def test_the_transcriber_payload_carries_unheard_speech():
 
     assert dumped["speech_without_transcript"] == [{"start_ms": 1.0, "end_ms": None, "provider": "soniox"}]
     assert TranscriberLatencies().model_dump()["speech_without_transcript"] == []
+
+
+def test_latency_dict_keeps_masters_transcriber_shape_and_progression_data_keeps_the_rest():
+    unheard = [{"start_ms": 1.0, "end_ms": 2.0, "provider": "deepgram"}]
+    turn = {"turn_id": 1, "first_result_latency_ms": 120, "asr_start_ms": 10.0, "user_speech_end_ms": 900.0}
+    latencies = TranscriberLatencies(turn_latencies=[turn], speech_without_transcript=unheard)
+    latency_dict = latencies.model_dump()
+    progression_data = copy.deepcopy(latency_dict)  # taken before the strip, as teardown does
+
+    strip_transcriber_latencies_to_master_shape(latency_dict)
+
+    assert latency_dict == {
+        "connection_latency_ms": None,
+        "turn_latencies": [{"turn_id": 1, "first_result_latency_ms": 120}],
+        "other_latencies": [],
+    }
+    assert progression_data["speech_without_transcript"] == unheard
+    assert progression_data["turn_latencies"][0]["user_speech_end_ms"] == 900.0
