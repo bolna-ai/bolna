@@ -6,6 +6,7 @@ and the fire-and-forget contract: API or network failures come back as the
 task status and never raise into the call.
 """
 
+import asyncio
 import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,7 +16,7 @@ from aiohttp import web
 
 import bolna.agent_types.whatsapp_agent as whatsapp_module
 from bolna.agent_manager.task_manager import TaskManager
-from bolna.agent_types.whatsapp_agent import WhatsAppAgent, mask_phone_number
+from bolna.agent_types.whatsapp_agent import WhatsAppAgent, mask_phone_number, normalize_phone_number
 from bolna.models import ToolsConfig
 
 TOKEN = "test-token"
@@ -29,8 +30,11 @@ class _FakeMeta:
         self.requests = []
         self.status = 200
         self.response = {"messages": [{"id": "wamid.test-1"}]}
+        self.delay = 0
 
     async def handle(self, request):
+        if self.delay:
+            await asyncio.sleep(self.delay)
         self.requests.append({"path": request.path, "headers": dict(request.headers), "json": await request.json()})
         return web.json_response(self.response, status=self.status)
 
@@ -69,13 +73,14 @@ async def test_text_message_interpolates_summary_and_extracted_fields(meta):
     assert result["status"] == "success"
     assert result["message_id"] == "wamid.test-1"
     request = meta.requests[0]
-    assert request["path"] == f"/v23.0/{PHONE_NUMBER_ID}/messages"
+    assert request["path"] == f"/v25.0/{PHONE_NUMBER_ID}/messages"
     assert request["headers"]["Authorization"] == f"Bearer {TOKEN}"
     assert request["json"] == {
         "messaging_product": "whatsapp",
-        "to": "+919876543210",
+        "recipient_type": "individual",
+        "to": "919876543210",
         "type": "text",
-        "text": {"body": "Hi Asha! Booked a demo for Tuesday."},
+        "text": {"preview_url": False, "body": "Hi Asha! Booked a demo for Tuesday."},
     }
 
 
@@ -83,19 +88,36 @@ async def test_recipient_resolution_order(meta):
     # Task config beats the dialled number and the env fallback.
     agent = WhatsAppAgent(message_type="text", message="hi", recipient_phone_number="+911111111111")
     await agent.execute(_payload())
-    assert meta.requests[-1]["json"]["to"] == "+911111111111"
+    assert meta.requests[-1]["json"]["to"] == "911111111111"
 
     # The dialled number beats the env fallback.
     agent = WhatsAppAgent(message_type="text", message="hi")
     await agent.execute(_payload())
-    assert meta.requests[-1]["json"]["to"] == "+919876543210"
+    assert meta.requests[-1]["json"]["to"] == "919876543210"
 
 
 async def test_env_fallback_recipient(meta, monkeypatch):
     monkeypatch.setenv("WHATSAPP_RECIPIENT_PHONE_NUMBER", "+912222222222")
     agent = WhatsAppAgent(message_type="text", message="hi")
     await agent.execute(_payload(context_data={}))
-    assert meta.requests[-1]["json"]["to"] == "+912222222222"
+    assert meta.requests[-1]["json"]["to"] == "912222222222"
+
+
+def test_normalize_phone_number():
+    assert normalize_phone_number("+91 98765 43210") == "919876543210"
+    assert normalize_phone_number("9876543210") == "919876543210"  # bare 10 digits get the default cc
+    assert normalize_phone_number("9876543210", default_country_code="1") == "19876543210"
+    assert normalize_phone_number("9876543210", default_country_code="") == "9876543210"
+    assert normalize_phone_number("+1 (415) 555-0132") == "14155550132"
+    assert normalize_phone_number("not a number") is None
+    assert normalize_phone_number(None) is None
+
+
+async def test_ten_digit_recipient_gets_default_country_code(meta, monkeypatch):
+    monkeypatch.setenv("WHATSAPP_DEFAULT_COUNTRY_CODE", "91")
+    agent = WhatsAppAgent(message_type="text", message="hi", recipient_phone_number="98765 43210")
+    await agent.execute(_payload())
+    assert meta.requests[-1]["json"]["to"] == "919876543210"
 
 
 async def test_template_message_with_interpolated_parameters(meta):
@@ -154,6 +176,23 @@ async def test_api_error_comes_back_as_status(meta):
     result = await agent.execute(_payload())
     assert result["status"] == "failed"
     assert result["error"] == "api_error_403"
+
+
+async def test_error_user_msg_is_preferred_over_technical_message(meta):
+    meta.status = 400
+    meta.response = {"error": {"message": "(#131030) Invalid parameter", "error_user_msg": "Template is paused"}}
+    agent = WhatsAppAgent(message_type="text", message="hi")
+    result = await agent.execute(_payload())
+    assert result["status"] == "failed"
+    assert result["detail"] == "Template is paused"
+
+
+async def test_timeout_comes_back_as_status(meta):
+    meta.delay = 2
+    agent = WhatsAppAgent(message_type="text", message="hi", timeout_seconds=0.2)
+    result = await agent.execute(_payload())
+    assert result["status"] == "failed"
+    assert result["error"] == "timeout"
 
 
 async def test_network_error_never_raises(monkeypatch):
