@@ -414,6 +414,11 @@ class BolnaTranscriberConfig(BaseModel):
     # accepts 0.3 to 0.7 (`vad.threshold_range`) and refuses the session otherwise, so a value outside it is refused
     # on save, in `multilingual` entries too; accuracy was measured only at 0.5. nemo-asr ignores it.
     vad_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.7)
+    # Silence after the caller's speech before the turn is final (the server's 500 ms by default). The server starts
+    # its speculative (eager) transcript at the padded end, ~100 ms in, and confirms it only once this silence has
+    # passed, so a shorter wait answers sooner and a longer one cuts in less on pauses. Kept to 200 to 700: syl refuses
+    # a session outside that (`vad.min_silence_range_ms`); accuracy was measured at 500.
+    silence_duration_ms: Optional[int] = Field(default=None, ge=200, le=700)
 
 
 class Transcriber(BaseModel):
@@ -475,7 +480,10 @@ class Transcriber(BaseModel):
             for path, leg in legs:
                 if isinstance(leg, dict) and leg.get("bolna_config") is not None:
                     try:
-                        BolnaTranscriberConfig.model_validate(leg["bolna_config"])
+                        # Kept as validated, so a numeric string reaches the server as a number.
+                        leg["bolna_config"] = BolnaTranscriberConfig.model_validate(leg["bolna_config"]).model_dump(
+                            exclude_none=True
+                        )
                     except ValidationError as e:
                         problems += [
                             ".".join([path, "bolna_config", *map(str, err["loc"])]) + f": {err['msg']}"

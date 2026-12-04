@@ -107,6 +107,46 @@ def test_a_multilingual_threshold_in_range_saves():
     assert Transcriber(provider="bolna", multilingual={"hi": entry}).multilingual["hi"] == entry
 
 
+def test_an_agents_bolna_end_of_turn_silence_is_sent_to_the_server():
+    td = _input(_transcriber(bolna_config={"silence_duration_ms": 300}))["turn_detection"]
+    assert td["silence_duration_ms"] == 300
+    assert "threshold" not in td
+
+
+def test_threshold_and_end_of_turn_silence_are_sent_together():
+    td = _input(_transcriber(bolna_config={"vad_threshold": 0.4, "silence_duration_ms": 600}))["turn_detection"]
+    assert (td["threshold"], td["silence_duration_ms"]) == (0.4, 600)
+
+
+def test_no_end_of_turn_silence_is_sent_unless_the_agent_sets_one():
+    assert "silence_duration_ms" not in _input(_transcriber(bolna_config={"vad_threshold": 0.4}))["turn_detection"]
+    assert (
+        "silence_duration_ms" not in _input(_transcriber(bolna_config={"silence_duration_ms": None}))["turn_detection"]
+    )
+
+
+@pytest.mark.parametrize("silence", [199, 701, 2000, 0, -500])
+def test_an_end_of_turn_silence_the_servers_would_refuse_is_rejected_on_save(silence):
+    with pytest.raises(ValidationError):
+        Transcriber(provider="bolna", bolna_config={"silence_duration_ms": silence})
+
+
+@pytest.mark.parametrize("silence", [200, 500, 700])
+def test_an_end_of_turn_silence_in_range_saves(silence):
+    assert (
+        Transcriber(provider="bolna", bolna_config={"silence_duration_ms": silence}).bolna_config.silence_duration_ms
+        == silence
+    )
+
+
+def test_a_multilingual_end_of_turn_silence_the_servers_would_refuse_is_rejected_on_save():
+    entry = {"provider": "deepgram", "fallbacks": [{"provider": "bolna", "bolna_config": {"silence_duration_ms": 100}}]}
+    with pytest.raises(
+        ValidationError, match=re.escape("multilingual.hi.fallbacks[0].bolna_config.silence_duration_ms")
+    ):
+        Transcriber(provider="bolna", multilingual={"hi": entry})
+
+
 def test_every_session_asks_for_eager_turns():
     assert _input(_transcriber())["turn_detection"]["eager_end_of_turn"] is True
 
@@ -349,3 +389,17 @@ def test_a_server_without_speech_end_ms_falls_back_to_audio_end_ms():
     t.record_audio_frame(0.2, 1_000_000.0)
     t.handle_event({"type": "input_audio_buffer.speech_stopped", "item_id": "i1", "audio_end_ms": 100})
     assert abs(t.meta_info["user_stop_ts_wall"] - (1000.0 - 0.1)) < 1e-6
+
+
+def test_a_multilingual_bolna_config_is_kept_as_validated():
+    entry = {"provider": "bolna", "bolna_config": {"silence_duration_ms": "300", "vad_threshold": "0.4"}}
+    legs = Transcriber(provider="bolna", multilingual={"hi": entry}).multilingual
+    assert legs["hi"]["bolna_config"] == {"silence_duration_ms": 300, "vad_threshold": 0.4}
+
+
+def test_the_stuck_turn_timeout_grows_with_a_longer_end_of_turn_silence():
+    assert _transcriber().stuck_turn_s == 4.0
+    assert _transcriber(bolna_config={"silence_duration_ms": 500}).stuck_turn_s == 4.0
+    assert _transcriber(bolna_config={"silence_duration_ms": 700}).stuck_turn_s == pytest.approx(4.2)
+    # A shorter wait never shortens it below what the default wait gets.
+    assert _transcriber(bolna_config={"silence_duration_ms": 200}).stuck_turn_s == 4.0
