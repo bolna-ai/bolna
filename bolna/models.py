@@ -406,6 +406,15 @@ class AssemblyAITranscriberConfig(BaseModel):
         return self
 
 
+class BolnaTranscriberConfig(BaseModel):
+    """Self-hosted ASR (provider `bolna`) session parameters; an unset field keeps the server's configured value."""
+
+    # Silero speech probability that starts the caller's speech; it ends 0.15 below. syl (bolna-inference qwen-asr)
+    # accepts 0.3 to 0.7 (`vad.threshold_range`) and refuses the session otherwise, so a value outside it is refused
+    # on save, in `multilingual` entries too; accuracy was measured only at 0.5. nemo-asr ignores it.
+    vad_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.7)
+
+
 class Transcriber(BaseModel):
     model: Optional[str] = "nova-2"
     language: Optional[str] = None
@@ -437,6 +446,7 @@ class Transcriber(BaseModel):
     vad_threshold: Optional[float] = 0.5
     vad_prefix_padding_ms: Optional[int] = 300
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
+    bolna_config: Optional[BolnaTranscriberConfig] = None
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
 
@@ -448,6 +458,30 @@ class Transcriber(BaseModel):
     def fallbacks_belong_to_a_language(self):
         if self.fallbacks and self.multilingual:
             raise ValueError("A multilingual transcriber sets fallbacks per language, inside multilingual.")
+        return self
+
+    @model_validator(mode="after")
+    def multilingual_bolna_configs_are_valid(self):
+        """`multilingual` entries are free-form dicts, so their `bolna_config` (and their fallbacks') is checked here."""
+        problems = []
+        for label, entry in (self.multilingual or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            fallbacks = entry.get("fallbacks") or []
+            legs = [(f"multilingual.{label}", entry)]
+            if isinstance(fallbacks, list):
+                legs += [(f"multilingual.{label}.fallbacks[{i}]", leg) for i, leg in enumerate(fallbacks)]
+            for path, leg in legs:
+                if isinstance(leg, dict) and leg.get("bolna_config") is not None:
+                    try:
+                        BolnaTranscriberConfig.model_validate(leg["bolna_config"])
+                    except ValidationError as e:
+                        problems += [
+                            ".".join([path, "bolna_config", *map(str, err["loc"])]) + f": {err['msg']}"
+                            for err in e.errors()
+                        ]
+        if problems:
+            raise ValueError("; ".join(problems))
         return self
 
 
