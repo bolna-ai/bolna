@@ -410,8 +410,8 @@ class BolnaTranscriberConfig(BaseModel):
     """Self-hosted ASR (provider `bolna`) session parameters; an unset field keeps the server's configured value."""
 
     # Silero speech probability that starts the caller's speech; it ends 0.15 below. syl (bolna-inference qwen-asr)
-    # accepts 0.3 to 0.7 (`vad.threshold_range`) and refuses the session otherwise; accuracy was measured only at 0.5.
-    # nemo-asr ignores it.
+    # accepts 0.3 to 0.7 (`vad.threshold_range`) and refuses the session otherwise, so a value outside it is refused
+    # on save, in `multilingual` entries too; accuracy was measured only at 0.5. nemo-asr ignores it.
     vad_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.7)
 
 
@@ -458,6 +458,20 @@ class Transcriber(BaseModel):
     def fallbacks_belong_to_a_language(self):
         if self.fallbacks and self.multilingual:
             raise ValueError("A multilingual transcriber sets fallbacks per language, inside multilingual.")
+        return self
+
+    @model_validator(mode="after")
+    def multilingual_bolna_configs_are_valid(self):
+        """`multilingual` entries are free-form dicts, so their `bolna_config` (and their fallbacks') is checked here."""
+        for label, entry in (self.multilingual or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            for leg in [entry, *(entry.get("fallbacks") or [])]:
+                if isinstance(leg, dict) and leg.get("bolna_config") is not None:
+                    try:
+                        BolnaTranscriberConfig.model_validate(leg["bolna_config"])
+                    except ValidationError as e:
+                        raise ValueError(f"multilingual.{label}.bolna_config: {e.errors()[0]['msg']}") from None
         return self
 
 

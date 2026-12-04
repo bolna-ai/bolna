@@ -56,6 +56,23 @@ def test_a_threshold_the_servers_would_refuse_is_rejected_on_save(threshold):
         Transcriber(provider="bolna", bolna_config={"vad_threshold": threshold})
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"provider": "bolna", "bolna_config": {"vad_threshold": 0.9}},
+        {"provider": "deepgram", "fallbacks": [{"provider": "bolna", "bolna_config": {"vad_threshold": 0.2}}]},
+    ],
+)
+def test_a_multilingual_threshold_the_servers_would_refuse_is_rejected_on_save(entry):
+    with pytest.raises(ValidationError, match="multilingual.hi.bolna_config"):
+        Transcriber(provider="bolna", multilingual={"hi": entry})
+
+
+def test_a_multilingual_threshold_in_range_saves():
+    entry = {"provider": "bolna", "bolna_config": {"vad_threshold": 0.4}, "fallbacks": [{"provider": "deepgram"}]}
+    assert Transcriber(provider="bolna", multilingual={"hi": entry}).multilingual["hi"] == entry
+
+
 def test_every_session_asks_for_eager_turns():
     assert _input(_transcriber())["turn_detection"]["eager_end_of_turn"] is True
 
