@@ -11,6 +11,7 @@ import math
 from bolna.models import *
 from bolna.agent_types.base_agent import BaseAgent
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.conversation_history import latest_user_message
 from bolna.helpers.rag_service_client import RAGServiceClientSingleton
 from bolna.helpers.function_calling_helpers import guard_llm_base_url
 from bolna.helpers.utils import (
@@ -1694,7 +1695,7 @@ class GraphAgent(BaseAgent):
         if rag_config and rag_config.get("collections"):
             try:
                 client = await RAGServiceClientSingleton.get_client(self.rag_server_url)
-                latest_message = history[-1]["content"] if history else ""
+                latest_message = latest_user_message(history)
                 rag_response = await client.query_for_conversation(
                     query=latest_message,
                     collections=rag_config["collections"],
