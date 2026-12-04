@@ -463,15 +463,25 @@ class Transcriber(BaseModel):
     @model_validator(mode="after")
     def multilingual_bolna_configs_are_valid(self):
         """`multilingual` entries are free-form dicts, so their `bolna_config` (and their fallbacks') is checked here."""
+        problems = []
         for label, entry in (self.multilingual or {}).items():
             if not isinstance(entry, dict):
                 continue
-            for leg in [entry, *(entry.get("fallbacks") or [])]:
+            fallbacks = entry.get("fallbacks") or []
+            legs = [(f"multilingual.{label}", entry)]
+            if isinstance(fallbacks, list):
+                legs += [(f"multilingual.{label}.fallbacks[{i}]", leg) for i, leg in enumerate(fallbacks)]
+            for path, leg in legs:
                 if isinstance(leg, dict) and leg.get("bolna_config") is not None:
                     try:
                         BolnaTranscriberConfig.model_validate(leg["bolna_config"])
                     except ValidationError as e:
-                        raise ValueError(f"multilingual.{label}.bolna_config: {e.errors()[0]['msg']}") from None
+                        problems += [
+                            ".".join([path, "bolna_config", *map(str, err["loc"])]) + f": {err['msg']}"
+                            for err in e.errors()
+                        ]
+        if problems:
+            raise ValueError("; ".join(problems))
         return self
 
 

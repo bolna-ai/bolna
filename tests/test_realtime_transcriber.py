@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 
 import pytest
 import websockets
@@ -57,15 +58,48 @@ def test_a_threshold_the_servers_would_refuse_is_rejected_on_save(threshold):
 
 
 @pytest.mark.parametrize(
-    "entry",
+    "entry, path",
     [
-        {"provider": "bolna", "bolna_config": {"vad_threshold": 0.9}},
-        {"provider": "deepgram", "fallbacks": [{"provider": "bolna", "bolna_config": {"vad_threshold": 0.2}}]},
+        ({"provider": "bolna", "bolna_config": {"vad_threshold": 0.9}}, "multilingual.hi.bolna_config.vad_threshold"),
+        (
+            {"provider": "deepgram", "fallbacks": [{"provider": "bolna", "bolna_config": {"vad_threshold": 0.2}}]},
+            "multilingual.hi.fallbacks[0].bolna_config.vad_threshold",
+        ),
     ],
 )
-def test_a_multilingual_threshold_the_servers_would_refuse_is_rejected_on_save(entry):
-    with pytest.raises(ValidationError, match="multilingual.hi.bolna_config"):
+def test_a_multilingual_threshold_the_servers_would_refuse_is_rejected_on_save(entry, path):
+    with pytest.raises(ValidationError, match=re.escape(path)):
         Transcriber(provider="bolna", multilingual={"hi": entry})
+
+
+def test_a_bad_fallback_threshold_names_the_fallback_not_its_valid_leg():
+    entry = {
+        "provider": "bolna",
+        "bolna_config": {"vad_threshold": 0.5},
+        "fallbacks": [{"provider": "deepgram"}, {"provider": "bolna", "bolna_config": {"vad_threshold": 0.8}}],
+    }
+    with pytest.raises(ValidationError) as e:
+        Transcriber(provider="bolna", multilingual={"hi": entry})
+    message = str(e.value)
+    assert "multilingual.hi.fallbacks[1].bolna_config.vad_threshold" in message
+    assert "multilingual.hi.bolna_config" not in message
+
+
+def test_every_bad_multilingual_threshold_is_reported_at_once():
+    multilingual = {
+        "hi": {"provider": "bolna", "bolna_config": {"vad_threshold": 0.9}},
+        "ta": {"provider": "bolna", "bolna_config": {"vad_threshold": 0.1}},
+        "en": {"provider": "deepgram", "fallbacks": [{"provider": "bolna", "bolna_config": {"vad_threshold": 0.75}}]},
+    }
+    with pytest.raises(ValidationError) as e:
+        Transcriber(provider="bolna", multilingual=multilingual)
+    message = str(e.value)
+    for path in [
+        "multilingual.hi.bolna_config.vad_threshold",
+        "multilingual.ta.bolna_config.vad_threshold",
+        "multilingual.en.fallbacks[0].bolna_config.vad_threshold",
+    ]:
+        assert path in message
 
 
 def test_a_multilingual_threshold_in_range_saves():
