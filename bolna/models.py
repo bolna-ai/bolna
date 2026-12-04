@@ -479,7 +479,10 @@ class Transcriber(BaseModel):
             for path, leg in legs:
                 if isinstance(leg, dict) and leg.get("bolna_config") is not None:
                     try:
-                        BolnaTranscriberConfig.model_validate(leg["bolna_config"])
+                        # Kept as validated, so a numeric string reaches the server as a number.
+                        leg["bolna_config"] = BolnaTranscriberConfig.model_validate(leg["bolna_config"]).model_dump(
+                            exclude_none=True
+                        )
                     except ValidationError as e:
                         problems += [
                             ".".join([path, "bolna_config", *map(str, err["loc"])]) + f": {err['msg']}"

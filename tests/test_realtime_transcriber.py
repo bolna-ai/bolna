@@ -389,3 +389,9 @@ def test_a_server_without_speech_end_ms_falls_back_to_audio_end_ms():
     t.record_audio_frame(0.2, 1_000_000.0)
     t.handle_event({"type": "input_audio_buffer.speech_stopped", "item_id": "i1", "audio_end_ms": 100})
     assert abs(t.meta_info["user_stop_ts_wall"] - (1000.0 - 0.1)) < 1e-6
+
+
+def test_a_multilingual_bolna_config_is_kept_as_validated():
+    entry = {"provider": "bolna", "bolna_config": {"silence_duration_ms": "300", "vad_threshold": "0.4"}}
+    legs = Transcriber(provider="bolna", multilingual={"hi": entry}).multilingual
+    assert legs["hi"]["bolna_config"] == {"silence_duration_ms": 300, "vad_threshold": 0.4}
