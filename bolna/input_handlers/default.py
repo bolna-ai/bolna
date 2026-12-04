@@ -266,8 +266,15 @@ class DefaultInputHandler:
 
     def __process_text(self, text):
         logger.info(f"Sequences {self.input_types}")
+        # A text packet carries the text sequence; a text-only chat has no "audio" key at all.
+        input_types = self.input_types or {}
         ws_data_packet = create_ws_data_packet(
-            data=text, meta_info={"io": "default", "type": "text", "sequence": self.input_types["audio"]}
+            data=text,
+            meta_info={
+                "io": "default",
+                "type": "text",
+                "sequence": input_types.get("text", input_types.get("audio", 0)),
+            },
         )
 
         if self.turn_based_conversation:
@@ -280,8 +287,13 @@ class DefaultInputHandler:
                 if self.queue is not None:
                     logger.info(f"self.queue is not None and hence listening to the queue")
                     request = await self.queue.get()
-                else:
+                elif self.websocket is not None:
                     request = await self.websocket.receive_json()
+                else:
+                    # Library use (bolna.Assistant) has no websocket; without a queue
+                    # there is no input source, so end the stream instead of crashing.
+                    self._end_input_stream("default")
+                    return
                 await self.process_message(request)
 
         except WebSocketDisconnect as e:
