@@ -27,6 +27,8 @@ SESSION_READY = ("transcription_session.updated", "session.updated")
 class RealtimeTranscriber(BaseTranscriber):
     CONNECT_TIMEOUT_S = 10.0
     STUCK_TURN_S = 4.0
+    # The server's end-of-turn silence when a session sets none; STUCK_TURN_S was sized for it.
+    SERVER_SILENCE_MS = 500
     EOS_DRAIN_S = 5.0
     # Read by task_manager: this transcriber starts speculative replies.
     eager_end_of_turn = True
@@ -290,14 +292,21 @@ class RealtimeTranscriber(BaseTranscriber):
             for packet in self.handle_event(event):
                 yield packet
 
+    @property
+    def stuck_turn_s(self) -> float:
+        """How long a stopped turn may wait for the server's final. The clock starts at the eager end of turn, ~100 ms
+        into the silence, so a longer end-of-turn silence than the server's default gets that much more time."""
+        extra_ms = max(0, (self.silence_duration_ms or self.SERVER_SILENCE_MS) - self.SERVER_SILENCE_MS)
+        return self.STUCK_TURN_S + extra_ms / 1000
+
     async def _watch_turns(self):
         """Release a turn the server never settled, so a speculative reply never waits on it."""
         while True:
             await asyncio.sleep(0.25)
             now = time.time()
             for item_id, item in list(self.items.items()):
-                if item["stopped_at"] is not None and now - item["stopped_at"] > self.STUCK_TURN_S:
-                    logger.warning(f"Realtime turn {item['turn_id']} not settled after {self.STUCK_TURN_S}s")
+                if item["stopped_at"] is not None and now - item["stopped_at"] > self.stuck_turn_s:
+                    logger.warning(f"Realtime turn {item['turn_id']} not settled after {self.stuck_turn_s}s")
                     packets = []
                     if item["eager"] is not None:
                         packets.append(create_ws_data_packet({"type": "turn_resumed"}, self.meta_info))

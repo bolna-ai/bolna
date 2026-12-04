@@ -395,3 +395,21 @@ def test_a_multilingual_bolna_config_is_kept_as_validated():
     entry = {"provider": "bolna", "bolna_config": {"silence_duration_ms": "300", "vad_threshold": "0.4"}}
     legs = Transcriber(provider="bolna", multilingual={"hi": entry}).multilingual
     assert legs["hi"]["bolna_config"] == {"silence_duration_ms": 300, "vad_threshold": 0.4}
+
+
+def test_the_stuck_turn_timeout_grows_with_a_longer_end_of_turn_silence():
+    assert _transcriber().stuck_turn_s == 4.0
+    assert _transcriber(bolna_config={"silence_duration_ms": 500}).stuck_turn_s == 4.0
+    assert _transcriber(bolna_config={"silence_duration_ms": 2000}).stuck_turn_s == 5.5
+    # A shorter wait never shortens it below what the default wait gets.
+    assert _transcriber(bolna_config={"silence_duration_ms": 200}).stuck_turn_s == 4.0
+
+
+async def test_a_turn_with_a_long_silence_is_not_released_at_the_default_timeout():
+    t = _transcriber(bolna_config={"silence_duration_ms": 2000})
+    t.STUCK_TURN_S = 0.0  # leaves only the extra 1.5 s of the longer wait
+    t.handle_event({"type": "input_audio_buffer.eager_end_of_turn", "item_id": "i1", "transcript": "haan"})
+    watchdog = asyncio.create_task(t._watch_turns())
+    await asyncio.sleep(0.6)
+    watchdog.cancel()
+    assert t.transcriber_output_queue.empty()
