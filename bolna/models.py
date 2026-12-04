@@ -16,6 +16,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from .providers import *
 from .enums import (
+    ChatFirstTurn,
     DecisionProvider,
     TelephonyProvider,
     SynthesizerProvider,
@@ -1178,6 +1179,8 @@ class ConversationConfig(BaseModel):
     voicemail_detection_duration: Optional[float] = 30.0  # Time window in seconds
     voicemail_check_interval: Optional[float] = 7.0  # Min time between interim checks
     voicemail_min_transcript_length: Optional[int] = 7  # Min words for interim check
+    # Text chats only; calls always open with the welcome message.
+    chat_first_turn: Optional[ChatFirstTurn] = ChatFirstTurn.WELCOME
 
     @field_validator("hangup_after_silence", mode="before")
     def set_hangup_after_silence(cls, v):

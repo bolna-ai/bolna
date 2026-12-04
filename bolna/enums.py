@@ -243,6 +243,22 @@ class HangupReason(str, Enum):
         return [r.value for r in cls]
 
 
+class ChatFirstTurn(str, Enum):
+    """How a text chat opens: the welcome template, a reply written by the LLM, or nothing until the customer writes."""
+
+    WELCOME = "welcome"
+    LLM = "llm"
+    NONE = "none"
+
+
+class ReplyScript(str, Enum):
+    """How a chat reply writes a non-English language: in its own script, or in English letters (Hinglish and the
+    like). It mirrors the customer's latest message."""
+
+    NATIVE = "native"
+    ROMAN = "roman"
+
+
 class FallbackComponent(str, Enum):
     """The parts of a call that run on a provider and can move to a fallback."""
 
@@ -261,6 +277,7 @@ class FallbackReason(str, Enum):
 class LogComponent(str, Enum):
     """Enum for CSV trace log component types."""
 
+    CHAT_MESSAGE = "chat_message"
     ERROR = "error"
     FUNCTION_CALL = "function_call"
     GRAPH_ROUTING = "graph_routing"
@@ -293,6 +310,7 @@ _DISPLAY_NAMES = {
     LogComponent.LLM_LANGUAGE_SWITCH: "LLM language switch",
     LogComponent.FUNCTION_CALL: "Function call",
     LogComponent.GRAPH_ROUTING: "Graph routing",
+    LogComponent.CHAT_MESSAGE: "Customer message",
 }
 
 

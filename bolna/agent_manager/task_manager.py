@@ -99,6 +99,7 @@ from bolna.llms.fallback_llm import (
 from bolna.llms.routing_stream import CONFIDENCE_KEY, REASONING_KEY
 from bolna.enums import (
     AudioPlaybackReason,
+    ChatFirstTurn,
     FallbackComponent,
     FallbackReason,
     TelephonyProvider,
@@ -113,7 +114,14 @@ from bolna.enums import (
 from bolna.exceptions import BolnaComponentError, LLMError, SynthesizerError, TranscriberError
 from bolna.prompts import *
 from bolna.helpers.language_detector import LanguageDetector
-from bolna.helpers.jev_language_switcher import build_language_switcher
+from bolna.helpers.jev_language_switcher import DRIFT_MIN_SECONDS, SUBSTANTIVE_MIN, build_language_switcher
+from bolna.helpers.chat_language import (
+    build_chat_language_switcher,
+    build_chat_lid_record,
+    chat_language_directive,
+    chat_reply_script,
+    script_decision,
+)
 from bolna.transcriber.transcriber_pool import TranscriberPool
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 from bolna.helpers.utils import (
@@ -264,6 +272,25 @@ def is_alphanumeric_readout(text: str) -> bool:
         return False
     code_tokens = [t for t in tokens if any(ch.isdigit() for ch in t)]
     return len(code_tokens) >= 1 and (len(tokens) - len(code_tokens)) <= 2
+
+
+CHAT_OPENING_META_KEY = "chat_opening"
+
+
+def chat_first_turn_of(conversation_config: dict | None, agent_type: str = "simple_llm_agent") -> ChatFirstTurn:
+    """The agent's chat opening; a missing or unknown value keeps the welcome message."""
+    value = (conversation_config or {}).get("chat_first_turn")
+    try:
+        first_turn = ChatFirstTurn(value) if value else ChatFirstTurn.WELCOME
+    except ValueError:
+        logger.warning(f"Unknown chat_first_turn {value!r}, opening with the welcome message")
+        return ChatFirstTurn.WELCOME
+    if first_turn == ChatFirstTurn.LLM and agent_type != "simple_llm_agent":
+        # The opening's instruction reaches the agent as the customer's first words: a graph agent would route
+        # on it and a knowledge-base agent would search with it.
+        logger.warning(f"chat_first_turn llm is for simple agents, not {agent_type}; opening with the welcome message")
+        return ChatFirstTurn.WELCOME
+    return first_turn
 
 
 def build_lid_decision_record(
@@ -800,6 +827,12 @@ class TaskManager(BaseManager):
         # Dedicated LLM that decides language switches from the unbiased detector
         # transcript. Set up in __setup_transcriber only for gated multilingual agents.
         self.language_switcher = None
+        # Text chats: Jev on each typed message (set in __setup_text_chat), the earlier messages it weighs as
+        # (language, seconds, switched) like voice turns, how replies write the language, and the decision records.
+        self.chat_language_switcher = None
+        self._chat_lid_turns: list[tuple] = []
+        self._chat_reply_script = None
+        self._chat_lid_events: list[dict] = []
         # Serializes switch decisions so overlapping turns can't interleave two
         # switch+follow-up sequences. Background-only: the caller-facing pipeline
         # (ASR -> main LLM -> TTS) never waits on this lock.
@@ -824,6 +857,9 @@ class TaskManager(BaseManager):
         self.hangup_task = None
 
         self.conversation_config = None
+        self.chat_first_turn = ChatFirstTurn.WELCOME
+        # A chat that opens with the LLM or with nothing never starts this task; teardown still reads it.
+        self.first_message_task = None
 
         if task_id == 0:
             # An S2S task carries no synthesizer block; its voice lives on the s2s config.
@@ -842,6 +878,10 @@ class TaskManager(BaseManager):
             self.nitro = True
             self.conversation_config = task.get("task_config", {})
             logger.info("Conversation config %s", scalar_fields(self.conversation_config))
+            self.chat_first_turn = chat_first_turn_of(
+                self.conversation_config,
+                (self.task_config["tools_config"].get("llm_agent") or {}).get("agent_type", "simple_llm_agent"),
+            )
 
             # Enable DTMF flow
             dtmf_enabled = self.conversation_config.get("dtmf_enabled", False)
@@ -1936,6 +1976,7 @@ class TaskManager(BaseManager):
             self.language = transcriber_config.get("language") or DEFAULT_LANGUAGE_CODE
         if self.task_config["tools_config"].get("llm_agent") is not None and llm_config is not None:
             llm_config["buffer_size"] = (self.task_config["tools_config"].get("synthesizer") or {}).get("buffer_size")
+        self.chat_language_switcher = build_chat_language_switcher(self.task_config["tools_config"], self.run_id)
 
     def __pool_leg_kwargs(self, base_kwargs, key_name, provider, fallback=False):
         """Swap in this leg's own provider key; dropping it leaves the provider's env fallback."""
@@ -5215,7 +5256,11 @@ class TaskManager(BaseManager):
         meta_info["llm_start_time"] = time.time()
         self._append_eager_llm_stub(meta_info)
 
-        if self.turn_based_conversation:
+        if meta_info.get(CHAT_OPENING_META_KEY):
+            # Asks for the chat's first message. Kept in the history so a tool call's follow-up still reads it,
+            # flagged so the transcript never shows it as the customer's words.
+            self.conversation_history.append_user(message["data"], exclude_from_transcript=True)
+        elif self.turn_based_conversation:
             self.history.append({"role": "user", "content": message["data"]})
         messages = self.conversation_history.get_copy()
 
@@ -5764,6 +5809,8 @@ class TaskManager(BaseManager):
             f"Starting listening to LLM queue as either Connected to dashboard = {self.turn_based_conversation} or  it's a textual chat agent {self.textual_chat_agent}"
         )
         consecutive_failures = 0
+        if self.turn_based_conversation and self.chat_first_turn == ChatFirstTurn.LLM:
+            await self.__chat_opening_turn()
         while True:
             try:
                 ws_data_packet = await self.queues["llm"].get()
@@ -5775,11 +5822,21 @@ class TaskManager(BaseManager):
                             self.hangup_detail = HangupReason.CLIENT_DISCONNECTED
                     break
                 meta_info = self.__get_updated_meta_info(ws_data_packet["meta_info"])
+                # A chat's customer turn has no transcriber row, so the trace records the typed message itself.
+                convert_to_request_log(
+                    message=ws_data_packet["data"],
+                    meta_info=meta_info,
+                    model=None,
+                    component=LogComponent.CHAT_MESSAGE,
+                    direction=LogDirection.REQUEST,
+                    run_id=self.run_id,
+                )
                 bos_packet = create_ws_data_packet("<beginning_of_stream>", meta_info)
                 await self.tools["output"].handle(bos_packet)
                 self.user_spoke = True
                 self._chat_turn_in_flight = True
                 try:
+                    await self.__chat_language_turn(ws_data_packet["data"])
                     await self._run_llm_task(create_ws_data_packet(ws_data_packet["data"], meta_info))
                 finally:
                     self._chat_turn_in_flight = False
@@ -5808,6 +5865,90 @@ class TaskManager(BaseManager):
                     await self.tools["output"].handle(create_ws_data_packet("<end_of_stream>", eos_meta_info))
                 except Exception as flush_error:
                     logger.warning(f"Failed to flush end_of_stream after a failed chat turn: {flush_error}")
+
+    async def __chat_language_turn(self, message) -> None:
+        """Chat LID, before the reply is written: Jev picks the language from the customer's typed message, and the
+        reply mirrors how they wrote it, in that language's own script or in English letters. Never fails the turn."""
+        switcher = self.chat_language_switcher
+        if switcher is None or not isinstance(message, str) or not message.strip():
+            return
+        fired_at = time.time()
+        active = self.language
+        try:
+            # Explicit-only agents switch on a request alone, which only Jev can read.
+            decision = None if switcher.explicit_only else script_decision(message, switcher.available_labels, active)
+            if decision is None:
+                decision = await switcher.decide_chat(
+                    message, active, self._chat_lid_turns, self.conversation_history.last_assistant_content()
+                )
+            if decision is None:
+                outcome = "error"
+            else:
+                outcome = await self.__apply_chat_language_decision(message, active, decision)
+        except Exception as e:
+            logger.error(f"chat language detection failed: {e}", exc_info=True)
+            decision, outcome = None, "error"
+        self._chat_lid_events.append(
+            build_chat_lid_record(
+                fired_at=fired_at,
+                now=time.time(),
+                active=active,
+                message=message,
+                decision=decision,
+                outcome=outcome,
+                reply_script=self._chat_reply_script,
+            )
+        )
+
+    async def __apply_chat_language_decision(self, message: str, active: str, decision: dict) -> str:
+        """Switch language and/or reply script for this chat decision; returns the outcome recorded for it."""
+        target = decision.get("target_language")
+        if self.chat_language_switcher.explicit_only:
+            authorized = decision.get("request_status") == "switch" and decision.get("explicit_request")
+        else:
+            min_confidence = float(os.getenv("LANGUAGE_SWITCH_MIN_CONFIDENCE", "0.7"))
+            authorized = (decision.get("target_confidence") or 0.0) >= min_confidence
+        switch_to = target if target and target != active and authorized else None
+        language = switch_to or active
+        substantive = (decision.get("substance") or 0.0) >= SUBSTANTIVE_MIN
+        # Only a real message in the reply's language says how the customer writes it; "ok" keeps the last way.
+        script = self._chat_reply_script
+        if substantive and decision.get("detected_language") == language:
+            script = chat_reply_script(language, message)
+        self._chat_lid_turns.append(
+            (decision.get("detected_language") or None, DRIFT_MIN_SECONDS if substantive else 0.0, bool(switch_to))
+        )
+        changed_script = script != self._chat_reply_script
+        self._chat_reply_script = script
+        directive = chat_language_directive(language, script)
+        if switch_to:
+            await self.switch_language(switch_to, triggered_by="lid_chat", context_note=directive)
+            return "switch"
+        if changed_script:
+            self.__apply_language_directive(language, directive)
+            return "script"
+        return "stay"
+
+    async def __chat_opening_turn(self):
+        """The chat's first message, written by the LLM from the prompt and the chat's variables before the customer
+        writes. It runs ahead of the message loop, so a message sent meanwhile waits in the queue behind it."""
+        sequence = getattr(self.tools.get("input"), "input_types", {}).get("audio", 0)
+        meta_info = self.__get_updated_meta_info(
+            {"io": "default", "type": "text", "sequence": sequence, "bypass_synth": True, CHAT_OPENING_META_KEY: True}
+        )
+        self._chat_turn_in_flight = True
+        try:
+            await self.tools["output"].handle(create_ws_data_packet("<beginning_of_stream>", meta_info))
+            try:
+                await self._run_llm_task(create_ws_data_packet(CHAT_OPENING_INSTRUCTION, meta_info))
+            finally:
+                await self.tools["output"].handle(create_ws_data_packet("<end_of_stream>", meta_info))
+        except Exception as e:
+            # The customer can still start the chat themselves.
+            logger.error(f"chat opening turn failed: {e}", exc_info=True)
+        finally:
+            self._chat_turn_in_flight = False
+            self._chat_last_activity_ts = time.time()
 
     async def __chat_watchdog(self):
         """Text chat has none of the audio-side completion checks; cap idle time and total duration so an
@@ -7173,7 +7314,9 @@ class TaskManager(BaseManager):
         """
         pool = self.tools.get("transcriber")
         if pool is None:
-            return []
+            # A text chat has no detector pool; its records live on the task manager.
+            self.__record_chat_lid_usage()
+            return list(self._chat_lid_events)
         record = getattr(pool, "_record_detector_health", None)
         if callable(record):
             try:
@@ -7206,6 +7349,26 @@ class TaskManager(BaseManager):
                 }
             )
         events.append(record)
+
+    def __record_chat_lid_usage(self) -> None:
+        """One per-chat spend record for the Jev judge, the shape __record_lid_usage writes for a call."""
+        switcher = self.chat_language_switcher
+        events = self._chat_lid_events
+        if switcher is None or not events or any(e.get("type") == "lid_usage" for e in events):
+            return
+        events.append(
+            {
+                "type": "lid_usage",
+                "ts": time.time(),
+                "detector_audio_seconds": 0.0,
+                "judge_models": switcher.models_used or [switcher.model],
+                "judge_model": switcher.model,
+                "judge_requests": switcher.usage_totals.get("requests", 0),
+                "judge_input_tokens": switcher.usage_totals.get("input_tokens", 0),
+                "judge_output_tokens": switcher.usage_totals.get("output_tokens", 0),
+                "judge_cached_tokens": switcher.usage_totals.get("cached_tokens", 0),
+            }
+        )
 
     def __record_lid_event(self, record: dict) -> None:
         """Append a metrics record to the pool's lid_detection_events (persisted to
@@ -10243,7 +10406,8 @@ class TaskManager(BaseManager):
                     tasks.append(asyncio.create_task(self._run_s2s_conversation()))
                 else:
                     # In the case of web call we would play the first message once we receive the init event
-                    if self.turn_based_conversation:
+                    # The other chat openings run in the LLM loop, ahead of the customer's first message.
+                    if self.turn_based_conversation and self.chat_first_turn == ChatFirstTurn.WELCOME:
                         self.first_message_task = asyncio.create_task(self.__first_message())
 
                     if not self.turn_based_conversation:
@@ -10785,12 +10949,13 @@ class TaskManager(BaseManager):
                             await aux_llm.close()
                         except Exception as e:
                             logger.error(f"Error closing language detector LLM: {e}")
-                close_switcher = getattr(self.language_switcher, "aclose", None)
-                if close_switcher is not None:
-                    try:
-                        await close_switcher()
-                    except Exception as e:
-                        logger.error(f"Error closing language switcher: {e}")
+                for switcher in (self.language_switcher, self.chat_language_switcher):
+                    close_switcher = getattr(switcher, "aclose", None)
+                    if close_switcher is not None:
+                        try:
+                            await close_switcher()
+                        except Exception as e:
+                            logger.error(f"Error closing language switcher: {e}")
                 for obs in self.observable_variables.values():
                     obs._observers.clear()
                 self.observable_variables.clear()
