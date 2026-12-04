@@ -413,6 +413,11 @@ class BolnaTranscriberConfig(BaseModel):
     # accepts 0.3 to 0.7 (`vad.threshold_range`) and refuses the session otherwise, so a value outside it is refused
     # on save, in `multilingual` entries too; accuracy was measured only at 0.5. nemo-asr ignores it.
     vad_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.7)
+    # Silence after the caller's speech before the turn is final (the server's 500 ms by default). The server starts
+    # its speculative (eager) transcript at the padded end, ~100 ms in, and confirms it only once this silence has
+    # passed, so a shorter wait answers sooner and a longer one cuts in less on pauses. syl and nemo-asr both accept
+    # 200 to 2000 (`vad.min_silence_range_ms`) and refuse the session otherwise; accuracy was measured at 500.
+    silence_duration_ms: Optional[int] = Field(default=None, ge=200, le=2000)
 
 
 class Transcriber(BaseModel):
