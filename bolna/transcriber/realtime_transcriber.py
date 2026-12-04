@@ -9,7 +9,7 @@ import time
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
-from bolna.enums import TelephonyProvider
+from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
@@ -142,6 +142,7 @@ class RealtimeTranscriber(BaseTranscriber):
             self.record_audio_frame(self._frame_seconds(len(data)), timestamp_ms())
             await ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(data).decode()}))
             self.count_audio_sent(len(data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+            self.observe_caller_frame(packet, self.encoding == "mulaw", time.time())
 
     def _audio_position_wall_s(self, position_s: float):
         """Wall time the audio at `position_s` was spoken: its frame's send time less the audio after it."""
@@ -161,6 +162,7 @@ class RealtimeTranscriber(BaseTranscriber):
                 "interims": [],
                 "start_ms": timestamp_ms(),
                 "stopped_at": None,
+                "speech_end_wall": None,
             }
         return self.items[item_id]
 
@@ -179,10 +181,20 @@ class RealtimeTranscriber(BaseTranscriber):
         if item["eager"] is not None and transcript != item["eager"]:
             packets.append(create_ws_data_packet({"type": "turn_resumed"}, self.meta_info))
         if not transcript:
+            if not item["text"]:
+                stopped_at = item["stopped_at"]
+                self.speech_without_transcript_events.append(
+                    {
+                        "start_epoch_ms": item["start_ms"],
+                        "end_epoch_ms": stopped_at * 1000 if stopped_at is not None else timestamp_ms(),
+                        "provider": TranscriberProvider.BOLNA.value,
+                    }
+                )
             packets.append(create_ws_data_packet({"type": "speech_ended"}, self.meta_info))
             return packets
         self._mark_last_interim_final(item)
         first_ms, last_ms = self.calculate_interim_to_final_latencies(item["interims"])
+        speech_end_stamp = self.stamp_caller_speech_end(item["start_ms"], provider_end_wall=item["speech_end_wall"])
         latency = {
             "turn_id": item["turn_id"],
             "sequence_id": item["turn_id"],
@@ -193,9 +205,8 @@ class RealtimeTranscriber(BaseTranscriber):
             "asr_turn_start_epoch_ms": item["start_ms"],
             "asr_finalized_epoch_ms": timestamp_ms(),
             "final_transcript": transcript,
+            **speech_end_stamp,
         }
-        if self.meta_info.get("user_stop_ts_wall"):
-            latency["user_speech_end_epoch_ms"] = self.meta_info["user_stop_ts_wall"] * 1000
         self._upsert_turn_latency(latency)
         data = {"type": "transcript", "content": transcript, "was_eager": transcript == item["eager"], **flags}
         packets.append(create_ws_data_packet(data, self.meta_info))
@@ -254,6 +265,7 @@ class RealtimeTranscriber(BaseTranscriber):
             # speech_end_ms (an extension) is where speech stopped; audio_end_ms includes the end padding.
             stopped_ms = event.get("speech_end_ms", event.get("audio_end_ms", 0))
             stopped_wall = self._audio_position_wall_s(stopped_ms / 1000)
+            item["speech_end_wall"] = stopped_wall
             if stopped_wall is not None:
                 self.meta_info["user_stop_ts_wall"] = stopped_wall
                 self.meta_info["user_stop_offset_ms"] = round((time.time() - stopped_wall) * 1000)

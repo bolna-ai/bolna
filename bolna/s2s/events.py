@@ -59,6 +59,8 @@ class AudioDelta:
     """A chunk of output audio, PCM-16 at the provider's output_sample_rate."""
 
     data: bytes
+    # Late audio of a response the caller's speech already cancelled: it still plays, but it answers nothing.
+    from_cancelled_response: bool = False
 
 
 @dataclass
@@ -99,11 +101,26 @@ class ResponseDone:
 
     transcript: str
     usage: Optional[S2SUsage] = field(default=None)
+    cancelled: bool = False
 
 
 @dataclass
 class Interrupted:
     """User barged in, provider stopped generating."""
+
+
+@dataclass
+class SpeechStarted:
+    """The caller started speaking: wall-clock seconds the provider placed it at, None if it gave no position."""
+
+    user_start_ts_wall: Optional[float] = None
+
+
+@dataclass
+class SpeechStopped:
+    """The caller stopped speaking: wall-clock seconds the provider placed it at, None if it gave no position."""
+
+    user_stop_ts_wall: Optional[float] = None
 
 
 @dataclass

@@ -20,7 +20,7 @@ from typing import Optional
 
 from .base_transcriber import BaseTranscriber
 from bolna.helpers.logger_config import configure_logger
-from bolna.enums import TelephonyProvider
+from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.constants import SARVAM_END_SPEECH_DELAY_MS, SARVAM_MAX_KEYTERM_CHARACTERS, SARVAM_MAX_KEYTERMS
 from bolna.helpers.asr_keywords import keyword_terms
 from bolna.helpers.ssl_context import get_ssl_context
@@ -100,6 +100,8 @@ class SarvamTranscriber(BaseTranscriber):
         self._turn_start_epoch_ms = None
         # When the open turn's latest text segment arrived; its text is final then, not at END_SPEECH.
         self.turn_last_segment_epoch_ms = None
+        # The open turn's caller speech end, placed at its latest text segment or at END_SPEECH, whichever came first.
+        self.turn_speech_end_stamp = None
         self.first_result_latency_ms = None
         self.total_stream_duration_ms = None
         self.last_vocal_frame_timestamp = None
@@ -359,6 +361,7 @@ class SarvamTranscriber(BaseTranscriber):
                     await ws.send(json.dumps(message))
                     if isinstance(audio_data, (bytes, bytearray)):
                         self.count_audio_sent(len(audio_data), self.input_sampling_rate, mulaw=self.encoding == "mulaw")
+                        self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
         except asyncio.CancelledError:
             pass
 
@@ -387,6 +390,7 @@ class SarvamTranscriber(BaseTranscriber):
 
                         if transcript and transcript.strip():
                             logger.debug(f"Sarvam transcript received: {transcript.strip()[:50]}...")
+                            self.speech_burst_heard()
                             now_timestamp = time.time()
 
                             if self.first_result_latency_ms is None and self.audio_submission_time:
@@ -416,6 +420,9 @@ class SarvamTranscriber(BaseTranscriber):
                                 # Its text is only final now, so ASR time runs to this segment, not to END_SPEECH.
                                 closed_turn["final_transcript"] = self.final_transcript
                                 closed_turn["asr_finalized_epoch_ms"] = self.turn_last_segment_epoch_ms
+                            elif self.current_turn_id is not None:
+                                # Ahead of END_SPEECH this segment is the turn's final so far.
+                                self.turn_speech_end_stamp = self.stamp_caller_speech_end(self._turn_start_epoch_ms)
 
                             self.last_vocal_frame_timestamp = now_timestamp
                             self.meta_info["last_vocal_frame_timestamp"] = self.last_vocal_frame_timestamp
@@ -430,6 +437,7 @@ class SarvamTranscriber(BaseTranscriber):
                         vad = data.get("data", {})
                         if vad.get("signal_type") == "START_SPEECH":
                             logger.debug("Sarvam VAD: speech started")
+                            self.speech_burst_started(TranscriberProvider.SARVAM.value)
                             self.current_turn_start_time = time.perf_counter()
                             self._turn_start_epoch_ms = timestamp_ms()
                             self.turn_counter += 1
@@ -439,6 +447,7 @@ class SarvamTranscriber(BaseTranscriber):
                             # in turn_latencies (below) only holds this turn's text.
                             self.final_transcript = ""
                             self.turn_last_segment_epoch_ms = None
+                            self.turn_speech_end_stamp = None
                             # New turn: drop the previous turn's speech-end stamp so it can't leak.
                             self.meta_info.pop("user_stop_ts_wall", None)
                             # Onset on the same clock as END_SPEECH; the transcript only arrives after it.
@@ -447,13 +456,20 @@ class SarvamTranscriber(BaseTranscriber):
 
                         elif vad.get("signal_type") == "END_SPEECH":
                             logger.debug("Sarvam VAD: speech ended")
+                            # A short utterance's text can arrive after END_SPEECH, so the burst stays open for it.
+                            self.speech_burst_ended()
                             now = time.time()
                             self.last_vocal_frame_timestamp = now
                             self.meta_info["last_vocal_frame_timestamp"] = self.last_vocal_frame_timestamp
-                            # Real speech end for user_end_ms (task_manager prefers this over
-                            # dispatch time), so per-turn user timing stops being a late stamp.
                             # END_SPEECH itself arrives a silence window after the caller stopped.
-                            self.meta_info["user_stop_ts_wall"] = now - SARVAM_END_SPEECH_DELAY_MS / 1000
+                            end_speech_wall = now - SARVAM_END_SPEECH_DELAY_MS / 1000
+                            if self.turn_speech_end_stamp is None:
+                                self.turn_speech_end_stamp = self.stamp_caller_speech_end(
+                                    self._turn_start_epoch_ms, provider_end_wall=end_speech_wall
+                                )
+                            else:
+                                # The end already went out with the turn's text; Sarvam's own is kept beside it.
+                                self.turn_speech_end_stamp["provider_speech_end_epoch_ms"] = end_speech_wall * 1000
 
                             if self.current_turn_start_time:
                                 total_stream_duration = time.perf_counter() - self.current_turn_start_time
@@ -471,6 +487,7 @@ class SarvamTranscriber(BaseTranscriber):
                                     # Text that has not arrived yet moves this when it does (see the data branch).
                                     "asr_finalized_epoch_ms": self.turn_last_segment_epoch_ms or timestamp_ms(),
                                     "final_transcript": self.final_transcript or None,
+                                    **self.turn_speech_end_stamp,
                                 }
                                 # Via the base helper so meta_info["asr_turn_id"] is published —
                                 # a raw append left user messages unjoinable (asr_turn_id null).

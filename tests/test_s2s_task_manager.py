@@ -59,6 +59,9 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
     tm._s2s_welcome_sent = True
     tm._s2s_agent_speaking = False
     tm._s2s_turn_seq = 0
+    tm.s2s_response_spoke = False
+    tm.s2s_first_response_closed = False
+    tm.s2s_speaking_sequence_id = 0
     tm._s2s_playout_until = 0.0
     tm.interruption_manager = MagicMock()
     tm.last_transmitted_timestamp = 0
@@ -76,6 +79,7 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
         trigger_response=AsyncMock(),
         can_prompt_during_tool_call=True,
         tool_call_finished=MagicMock(),
+        set_sequence_id_source=MagicMock(),
     )
     output = SimpleNamespace(
         handle=AsyncMock(), handle_interruption=AsyncMock(), get_provider=MagicMock(return_value=io_provider)
@@ -280,7 +284,7 @@ class TestAudioOutput:
 
     def test_hangup_audio_is_tagged_so_it_bypasses_interruption_gating(self):
         tm = make_tm()
-        tm._s2s_turn_seq = 1  # past the welcome turn, which carries its own category
+        tm.s2s_first_response_closed = True  # past the welcome turn, which carries its own category
         assert "message_category" not in tm._s2s_meta()
         tm._s2s_hangup_after_response = True
         assert tm._s2s_meta()["message_category"] == "agent_hangup"
@@ -399,7 +403,7 @@ class TestWelcomeMessageMarking:
 
     def test_later_turns_are_not_tagged(self):
         tm = make_tm()
-        tm._s2s_turn_seq = 1
+        tm.s2s_first_response_closed = True
         assert "message_category" not in tm._s2s_meta()
 
     def test_hangup_tagging_wins_over_the_welcome_tag(self):

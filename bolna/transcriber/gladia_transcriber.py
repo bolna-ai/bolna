@@ -13,7 +13,7 @@ from websockets.exceptions import ConnectionClosedError, InvalidHandshake, Conne
 from dotenv import load_dotenv
 
 from .base_transcriber import BaseTranscriber
-from bolna.enums import TelephonyProvider
+from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.helpers.asr_keywords import keyword_terms
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
@@ -343,6 +343,7 @@ class GladiaTranscriber(BaseTranscriber):
             self._reset_turn_state()
             return
 
+        speech_end_stamp = self.stamp_caller_speech_end(self.speech_start_time)
         # Build turn latencies
         try:
             first_interim_to_final_ms, last_interim_to_final_ms = self.calculate_interim_to_final_latencies(
@@ -360,6 +361,7 @@ class GladiaTranscriber(BaseTranscriber):
                     "asr_start_epoch_ms": self.speech_start_time,
                     "asr_finalized_epoch_ms": timestamp_ms(),
                     "final_transcript": transcript_to_send,
+                    **speech_end_stamp,
                 }
             )
         except Exception as e:
@@ -382,9 +384,10 @@ class GladiaTranscriber(BaseTranscriber):
                     and not self.is_transcript_sent_for_processing
                     and (self.final_transcript.strip() or self.current_turn_interim_details)
                 ):
-                    elapsed = time.time() - self.last_interim_time
+                    now = time.time()
+                    elapsed = now - self.last_interim_time
 
-                    if elapsed > self.interim_timeout:
+                    if self.should_force_finalize(elapsed, self.interim_timeout, now):
                         logger.warning(
                             f"Utterance timeout: No finalization for {elapsed:.1f}s. "
                             f"Force-finalizing turn {self.current_turn_id}"
@@ -536,6 +539,7 @@ class GladiaTranscriber(BaseTranscriber):
                         await ws.send(json.dumps(message))
                         if isinstance(audio_data, bytes):
                             self.count_audio_sent(len(audio_data), self.sample_rate, mulaw=self.encoding == "wav/ulaw")
+                            self.observe_caller_frame(ws_data_packet, self.encoding == "wav/ulaw", time.time())
 
                     except ConnectionClosedError as e:
                         logger.error(f"Connection closed while sending audio: {e}")
@@ -571,6 +575,7 @@ class GladiaTranscriber(BaseTranscriber):
                     detected_language = utterance.get("language")
 
                     if text:
+                        self.speech_burst_heard()
                         now_timestamp = time.time()
 
                         # Calculate latency using end position
@@ -611,6 +616,7 @@ class GladiaTranscriber(BaseTranscriber):
                                 self.meta_info["transcriber_total_stream_duration"] = total_stream_duration
                                 self.meta_info["transcriber_latency"] = total_stream_duration
 
+                            speech_end_stamp = self.stamp_caller_speech_end(self.speech_start_time)
                             # Build turn latencies
                             try:
                                 first_interim_to_final_ms, last_interim_to_final_ms = (
@@ -627,6 +633,7 @@ class GladiaTranscriber(BaseTranscriber):
                                         "asr_start_epoch_ms": self.speech_start_time,
                                         "asr_finalized_epoch_ms": timestamp_ms(),
                                         "final_transcript": self.final_transcript,
+                                        **speech_end_stamp,
                                     }
                                 )
                             except Exception as e:
@@ -648,6 +655,7 @@ class GladiaTranscriber(BaseTranscriber):
                 ):
                     # Speech started event (VAD detected voice)
                     logger.info("Received speech_begin event from Gladia")
+                    self.speech_burst_started(TranscriberProvider.GLADIA.value)
                     self.turn_counter += 1
                     self.current_turn_id = self.turn_counter
                     self.speech_start_time = timestamp_ms()
@@ -663,6 +671,8 @@ class GladiaTranscriber(BaseTranscriber):
                     # Speech ended event
                     logger.info("Received speech_end event from Gladia")
                     self.speech_end_time = timestamp_ms()
+                    # The final transcript can arrive after speech_end, so the burst stays open for it.
+                    self.speech_burst_ended()
 
                 elif msg_type == "error":
                     error_data = data.get("data", {})

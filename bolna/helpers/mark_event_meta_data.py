@@ -81,22 +81,31 @@ class MarkEventMetaData:
         self.last_heard_response_uid = None
         self.welcome_pre_mark_id = None
         self.audio_playing_until = 0.0
+        self.all_audio_playing_until = 0.0
 
     def _note_audio_queued(self, value, duration):
         # Audio is handed over faster than real time, so a chunk starts playing when the
         # previously queued audio ends, not when it is sent. The online-check prompt is left out
         # so it does not postpone the inactivity hangup, as in final_chunk_played_observable.
-        if duration <= 0 or value.get("type") == IS_USER_ONLINE_MESSAGE:
+        if duration <= 0:
             return
-        self.audio_playing_until = max(self.audio_playing_until, time.time()) + duration
+        now = time.time()
+        self.all_audio_playing_until = max(self.all_audio_playing_until, now) + duration
+        if value.get("type") != IS_USER_ONLINE_MESSAGE:
+            self.audio_playing_until = max(self.audio_playing_until, now) + duration
 
     def get_audio_playing_until(self) -> float:
         """Estimated wall-clock end of queued agent audio; in the past once playback is done."""
         return self.audio_playing_until
 
+    def get_all_audio_playing_until(self) -> float:
+        """Like get_audio_playing_until, with the online-check prompt counted: when the agent stops being heard."""
+        return self.all_audio_playing_until
+
     def drop_playout_estimate(self) -> None:
         """Queued audio was discarded, so nothing is playing."""
         self.audio_playing_until = 0.0
+        self.all_audio_playing_until = 0.0
 
     def update_data(self, mark_id, value):
         value["counter"] = self.counter

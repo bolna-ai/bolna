@@ -79,6 +79,7 @@ def _make_tm(output):
     tm = TaskManager.__new__(TaskManager)
     tm.conversation_history = ConversationHistory()
     tm.tools = {"input": MagicMock(), "output": output}
+    tm.mark_event_meta_data = output.mark_event_meta_data
     tm.tools["input"].welcome_message_played.return_value = True
     tm.interruption_manager = MagicMock()
     tm.interruption_manager.should_delay_output.return_value = (False, 0)

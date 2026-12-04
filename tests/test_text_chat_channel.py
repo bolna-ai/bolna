@@ -10,6 +10,7 @@ import pytest
 from fastapi import WebSocketDisconnect
 
 import bolna.agent_manager.task_manager as task_manager_module
+from bolna.agent_manager.models import ComponentLatencies
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.enums import HangupReason
 from bolna.helpers.utils import create_ws_data_packet
@@ -37,6 +38,10 @@ def make_chat_tm():
     tm.start_time = time.time()
     tm._TaskManager__get_updated_meta_info = lambda meta_info=None: dict(meta_info or {})
     tm._chat_transfer_declined = False
+    # A tool follow-up records its own LLM row.
+    tm.llm_latencies = ComponentLatencies()
+    tm.llm_config = {}
+    tm.conversation_start_init_ts = 0
     return tm
 
 
