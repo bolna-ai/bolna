@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import time
+from collections import deque
 from typing import AsyncGenerator, List, Optional
 
 import websockets
@@ -31,6 +32,12 @@ GEMINI_LIVE_URL = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 
+# Caller audio kept while a tool call is pending: a few sentences, without unbounded growth on a slow tool.
+HELD_AUDIO_MAX_S = 10
+# After the last result, held input waits up to this long for the answer's first audio: replayed
+# sooner, held speech cuts the answer off before the model has said the result.
+ANSWER_HOLD_MAX_S = 2.0
+
 
 class GeminiLiveS2S(BaseS2SProvider):
     """Gemini Live API speech-to-speech provider.
@@ -41,6 +48,9 @@ class GeminiLiveS2S(BaseS2SProvider):
 
     input_sample_rate = 16000
     output_sample_rate = 24000
+    # A client turn interrupts generation, and the server cancels the paused tool call with it.
+    # Caller speech does the same, so caller audio and keypad turns are held while a call is pending.
+    can_prompt_during_tool_call = False
 
     def __init__(
         self,
@@ -85,6 +95,11 @@ class GeminiLiveS2S(BaseS2SProvider):
         self._turn_usage: Optional[S2SUsage] = None
         self._current_response_transcript = ""
         self._current_input_transcript = ""
+        self._pending_tool_calls: set = set()
+        self._held_audio: deque = deque()
+        self._held_audio_bytes = 0
+        self._held_dtmf: list = []
+        self._answer_hold_until = 0.0
 
     def _take_input_transcript(self) -> str:
         """Return the caller's accumulated words and reset, so they are emitted once."""
@@ -172,6 +187,15 @@ class GeminiLiveS2S(BaseS2SProvider):
     async def send_audio(self, pcm_bytes: bytes) -> None:
         if self._reconnecting:
             return  # Brief gap while the session is restored; dropping is better than raising.
+        if self._holding_input():
+            # Silence in its place keeps the stream continuous without the VAD hearing the caller.
+            self._hold_audio(pcm_bytes)
+            await self._send_audio_frame(b"\x00" * len(pcm_bytes))
+            return
+        await self._release_held_input()
+        await self._send_audio_frame(pcm_bytes)
+
+    async def _send_audio_frame(self, pcm_bytes: bytes) -> None:
         await self._send(
             {
                 "realtimeInput": {
@@ -182,6 +206,30 @@ class GeminiLiveS2S(BaseS2SProvider):
                 }
             }
         )
+
+    def _holding_input(self) -> bool:
+        """A tool call is pending, or the answer to its result has no audio yet."""
+        return bool(self._pending_tool_calls) or time.time() < self._answer_hold_until
+
+    def _hold_audio(self, pcm_bytes: bytes) -> None:
+        """Keep the most recent HELD_AUDIO_MAX_S of caller audio."""
+        self._held_audio.append(pcm_bytes)
+        self._held_audio_bytes += len(pcm_bytes)
+        max_bytes = HELD_AUDIO_MAX_S * self.input_sample_rate * 2
+        while self._held_audio_bytes > max_bytes:
+            self._held_audio_bytes -= len(self._held_audio.popleft())
+
+    async def _release_held_input(self) -> None:
+        """Replay held caller audio as one burst, then held keypad digits, in the order they arrived."""
+        while self._held_audio and not self._holding_input():
+            chunk = self._held_audio.popleft()
+            self._held_audio_bytes -= len(chunk)
+            await self._send_audio_frame(chunk)
+        while self._held_dtmf and not self._holding_input():
+            await self._send_dtmf_turn(self._held_dtmf.pop(0))
+
+    def tool_call_finished(self, call_id: str) -> None:
+        self._pending_tool_calls.discard(call_id)
 
     async def receive_events(self) -> AsyncGenerator:
         yield SessionReady(connection_time_ms=self.connection_time or 0.0)
@@ -232,6 +280,9 @@ class GeminiLiveS2S(BaseS2SProvider):
                     pass
             await self._open_session()
             logger.info("Gemini Live session resumed")
+            # Pending calls are not carried into a resumed session, so the caller is heard again.
+            self._pending_tool_calls.clear()
+            self._answer_hold_until = 0.0
         finally:
             self._reconnecting = False
 
@@ -254,6 +305,7 @@ class GeminiLiveS2S(BaseS2SProvider):
 
             if "toolCall" in message:
                 for call in message["toolCall"].get("functionCalls", []):
+                    self._pending_tool_calls.add(call.get("id", ""))
                     yield FunctionCall(
                         name=call.get("name", ""),
                         call_id=call.get("id", ""),
@@ -262,7 +314,9 @@ class GeminiLiveS2S(BaseS2SProvider):
                 continue
 
             if "toolCallCancellation" in message:
-                yield FunctionCallCancelled(call_ids=message["toolCallCancellation"].get("ids", []))
+                call_ids = message["toolCallCancellation"].get("ids", [])
+                self._pending_tool_calls.difference_update(call_ids)
+                yield FunctionCallCancelled(call_ids=call_ids)
                 continue
 
             if "usageMetadata" in message:
@@ -316,6 +370,7 @@ class GeminiLiveS2S(BaseS2SProvider):
                 if not inline_data or not inline_data.get("data"):
                     continue
                 self.record_first_audio()
+                self._answer_hold_until = 0.0
                 yield AudioDelta(data=base64.b64decode(inline_data["data"]))
 
             if server_content.get("turnComplete"):
@@ -354,6 +409,10 @@ class GeminiLiveS2S(BaseS2SProvider):
         # Gemini resumes generating on its own once the results land, so there is no
         # separate trigger the way OpenAI needs response.create.
         await self._send({"toolResponse": {"functionResponses": responses}})
+        # Only once the results are on the wire can held caller audio no longer cancel them.
+        self._pending_tool_calls.difference_update(response["id"] for response in responses)
+        if not self._pending_tool_calls:
+            self._answer_hold_until = time.time() + ANSWER_HOLD_MAX_S
 
     async def trigger_response(self, instructions: Optional[str] = None) -> None:
         self._start_turn_clock()
@@ -363,6 +422,13 @@ class GeminiLiveS2S(BaseS2SProvider):
         )
 
     async def send_dtmf(self, digits: str) -> None:
+        if self._holding_input() or self._held_audio or self._held_dtmf:
+            # A keypad turn cancels a pending call; held ones go out after the held audio.
+            self._held_dtmf.append(digits)
+            return
+        await self._send_dtmf_turn(digits)
+
+    async def _send_dtmf_turn(self, digits: str) -> None:
         await self._send(
             {
                 "clientContent": {
@@ -374,6 +440,11 @@ class GeminiLiveS2S(BaseS2SProvider):
 
     async def disconnect(self) -> None:
         self._closed = True
+        self._pending_tool_calls.clear()
+        self._held_audio.clear()
+        self._held_audio_bytes = 0
+        self._held_dtmf.clear()
+        self._answer_hold_until = 0.0
         if self._ws:
             try:
                 await self._ws.close()
