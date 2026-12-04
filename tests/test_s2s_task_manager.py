@@ -8,6 +8,7 @@ and DTMF forwarding.
 import asyncio
 import audioop
 import json
+import math
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -265,18 +266,70 @@ class TestAudioIngest:
 
 
 class TestAudioOutput:
-    def test_model_audio_is_downsampled_and_mulaw_encoded_for_carriers(self):
-        tm = make_tm(io_provider="plivo", out_rate=24000)
-        encoded = tm._s2s_encode_output(_silence_pcm(480))  # 20ms @24k
-        # 480 samples @24k -> 160 samples @8k -> 160 mu-law bytes
-        assert len(encoded) == 160
-        assert audioop.ulaw2lin(encoded, 2) == _silence_pcm(160)
+    @staticmethod
+    async def _run_audio_events(tm, events):
+        async def stream():
+            for event in events:
+                yield event
 
-    def test_web_output_stays_pcm_at_the_playback_rate(self):
+        tm.tools["s2s"].receive_events = stream
+        await tm._s2s_event_loop()
+
+    async def test_web_output_stays_pcm_at_the_playback_rate(self):
         # Model already emits 24k and the browser plays 24k, so nothing is resampled.
         tm = make_tm(io_provider="default", web=True, out_rate=24000)
         pcm = _silence_pcm(480)
-        assert tm._s2s_encode_output(pcm) == pcm
+        await self._run_audio_events(tm, [s2s_events.AudioDelta(pcm), s2s_events.ResponseDone(transcript="")])
+        assert tm.buffered_output_queue.get_nowait()["data"] == pcm
+        assert tm.buffered_output_queue.get_nowait()["meta_info"]["end_of_synthesizer_stream"]
+        assert tm.buffered_output_queue.empty()
+
+    async def test_carrier_turn_resamples_continuously_and_finishes_before_final_mark(self):
+        from bolna.helpers.utils import resample
+
+        tm = make_tm(io_provider="twilio")
+        pcm = b"".join(
+            int(12000 * math.sin(2 * math.pi * 440 * i / 24000)).to_bytes(2, "little", signed=True)
+            for i in range(480 * 4)
+        )
+        expected = pcm_to_ulaw(resample(pcm, 8000, format="pcm", original_sample_rate=24000))
+        events = [s2s_events.AudioDelta(pcm[i : i + 960]) for i in range(0, len(pcm), 960)]
+        events.append(s2s_events.ResponseDone(transcript=""))
+
+        await self._run_audio_events(tm, events)
+
+        audio = bytearray()
+        while True:
+            packet = tm.buffered_output_queue.get_nowait()
+            if packet["meta_info"].get("end_of_synthesizer_stream"):
+                break
+            audio.extend(packet["data"])
+        assert audio == expected
+        assert tm.buffered_output_queue.empty()
+
+    async def test_interruption_drops_the_resampler_tail_before_the_next_turn(self):
+        tm = make_tm(io_provider="twilio")
+        await self._run_audio_events(
+            tm,
+            [
+                s2s_events.AudioDelta((10_000).to_bytes(2, "little") * 480),
+                s2s_events.Interrupted(),
+                s2s_events.ResponseDone(transcript=""),
+                s2s_events.AudioDelta(_silence_pcm(480)),
+                s2s_events.ResponseDone(transcript=""),
+            ],
+        )
+
+        interrupted_final = tm.buffered_output_queue.get_nowait()
+        assert interrupted_final["meta_info"]["end_of_synthesizer_stream"]
+        audio = bytearray()
+        while True:
+            packet = tm.buffered_output_queue.get_nowait()
+            if packet["meta_info"].get("end_of_synthesizer_stream"):
+                break
+            audio.extend(packet["data"])
+        assert audio == pcm_to_ulaw(_silence_pcm(160))
+        assert tm.buffered_output_queue.empty()
 
     def test_hangup_audio_is_tagged_so_it_bypasses_interruption_gating(self):
         tm = make_tm()
