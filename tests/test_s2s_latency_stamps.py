@@ -324,6 +324,30 @@ async def test_a_barge_in_after_the_reply_played_credits_recovery_to_that_reply(
 
 
 @pytest.mark.asyncio
+async def test_late_audio_of_a_cancelled_response_neither_skips_an_id_nor_counts_as_recovery():
+    tm = make_tm()
+    await run_events(
+        tm,
+        [
+            s2s_events.AudioDelta(data=_silence_pcm(4800)),
+            s2s_events.Interrupted(),
+            s2s_events.AudioDelta(data=_silence_pcm(160), from_cancelled_response=True),
+            s2s_events.ResponseDone(transcript="", usage=None, cancelled=True),
+            s2s_events.AudioDelta(data=_silence_pcm(160)),
+            s2s_events.ResponseDone(transcript="sure", usage=None),
+        ],
+    )
+
+    # The real reply takes the next id, and the late audio still played.
+    assert tm.interruption_manager.on_agent_speech_started.call_args_list == [call(0), call(1)]
+    assert tm._s2s_turn_seq == 2
+    tm.interruption_manager.on_successful_response_delivered.assert_called_once_with(1)
+    queued = [tm.buffered_output_queue.get_nowait() for _ in range(tm.buffered_output_queue.qsize())]
+    audio = [packet for packet in queued if not packet["meta_info"].get("end_of_synthesizer_stream")]
+    assert len(audio) == 2  # the late audio after the barge-in's clear, then the reply
+
+
+@pytest.mark.asyncio
 async def test_the_provider_numbers_its_rows_with_the_calls_sequence_id():
     tm = make_tm(io_provider="default", web=True, in_rate=16000)
     tm.conversation_config = {}

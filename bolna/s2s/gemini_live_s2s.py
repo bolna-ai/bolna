@@ -104,6 +104,8 @@ class GeminiLiveS2S(BaseS2SProvider):
         self._answer_hold_until = 0.0
         # When the caller's latest words were spoken: the transcript's own end offset, else when they arrived.
         self.input_transcript_end_wall: Optional[float] = None
+        # The model has started answering; caller words arriving now are late fragments of the answered utterance.
+        self.model_answering = False
 
     def _take_input_transcript(self) -> str:
         """Return the caller's accumulated words and reset, so they are emitted once."""
@@ -112,10 +114,13 @@ class GeminiLiveS2S(BaseS2SProvider):
         return text
 
     def close_caller_utterance(self) -> list:
-        """Events for a caller utterance the model has started answering, or that ended unanswered."""
+        """Events for a caller utterance the model has started answering, or that ended unanswered. Late fragments of
+        an utterance already answered carry no speech stop: their end would pair a stale time with a later reply."""
         caller = self._take_input_transcript()
         if not caller:
             return []
+        if self.model_answering:
+            return [InputTranscript(caller, True)]
         return [SpeechStopped(user_stop_ts_wall=self.input_transcript_end_wall), InputTranscript(caller, True)]
 
     def offset_wall_time(self, offset) -> Optional[float]:
@@ -134,6 +139,8 @@ class GeminiLiveS2S(BaseS2SProvider):
         self._ws = await websockets.connect(url, max_size=None)
         # Transcript offsets count from the start of this session's audio.
         self.reset_audio_frame_state()
+        # A new session has no answer under way, and an interrupted one never sends its turnComplete.
+        self.model_answering = False
         logger.debug(f"Gemini Live socket open in {round((time.time() - started) * 1000)}ms")
         await self._send({"setup": self._build_setup()})
 
@@ -358,6 +365,7 @@ class GeminiLiveS2S(BaseS2SProvider):
                     # turnComplete never arrives for an interrupted turn, so without this
                     # what the caller heard before barging in goes unrecorded.
                     yield TranscriptDelta(content=partial, is_final=True)
+                self.model_answering = False
                 yield Interrupted()
                 continue
 
@@ -366,7 +374,7 @@ class GeminiLiveS2S(BaseS2SProvider):
                 # Gemini has no response.created, so the caller's transcript is the earliest
                 # signal that a turn is under way and is what first-audio latency measures from.
                 self._start_turn_clock()
-                if not self._current_input_transcript:
+                if not self._current_input_transcript and not self.model_answering:
                     yield SpeechStarted(user_start_ts_wall=self.offset_wall_time(transcription.get("startOffset")))
                 # Gemini streams the caller's words in fragments with no finality flag.
                 # Marking each one final would record a single sentence as several turns.
@@ -380,6 +388,7 @@ class GeminiLiveS2S(BaseS2SProvider):
             ).get("parts"):
                 for event in self.close_caller_utterance():
                     yield event
+                self.model_answering = True
 
             transcription = server_content.get("outputTranscription")
             if transcription and transcription.get("text"):
@@ -399,6 +408,7 @@ class GeminiLiveS2S(BaseS2SProvider):
                 # Backstop for a turn that completed without the model ever answering.
                 for event in self.close_caller_utterance():
                     yield event
+                self.model_answering = False
                 transcript = self._current_response_transcript.strip()
                 if transcript:
                     yield TranscriptDelta(content=transcript, is_final=True)

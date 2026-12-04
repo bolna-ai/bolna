@@ -93,6 +93,8 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
         self._current_response_transcript = ""
         self._response_done_event = asyncio.Event()
         self._response_done_event.set()
+        self.open_response_id = None
+        self.cancelled_response_id = None
 
     @property
     def is_reasoning_model(self) -> bool:
@@ -272,7 +274,8 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
 
             if event_type == "response.output_audio.delta":
                 self.record_first_audio()
-                yield AudioDelta(data=base64.b64decode(event["delta"]))
+                late = self.cancelled_response_id is not None and event.get("response_id") == self.cancelled_response_id
+                yield AudioDelta(data=base64.b64decode(event["delta"]), from_cancelled_response=late)
 
             elif event_type == "response.output_audio_transcript.delta":
                 yield TranscriptDelta(content=event.get("delta", ""), is_final=False)
@@ -300,6 +303,7 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
             elif event_type == "response.created":
                 self.start_turn()
                 self._response_done_event.clear()
+                self.open_response_id = (event.get("response") or {}).get("id")
 
             elif event_type == "response.done":
                 usage = self._extract_usage(event)
@@ -307,11 +311,15 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
                 transcript = self._current_response_transcript.strip()
                 self._current_response_transcript = ""
                 self._response_done_event.set()
-                yield ResponseDone(transcript=transcript, usage=usage)
+                cancelled = (event.get("response") or {}).get("status") == "cancelled"
+                self.open_response_id = None
+                yield ResponseDone(transcript=transcript, usage=usage, cancelled=cancelled)
 
             elif event_type == "input_audio_buffer.speech_started":
                 # Keep the transcript accumulated so far: the caller already heard that much,
                 # and response.done still needs to report it before clearing.
+                if self.open_response_id is not None:
+                    self.cancelled_response_id = self.open_response_id
                 self.cancel_turn()
                 yield SpeechStarted(user_start_ts_wall=self.audio_ms_wall_time(event.get("audio_start_ms")))
                 yield Interrupted()
