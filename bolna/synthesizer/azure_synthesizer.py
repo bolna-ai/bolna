@@ -232,9 +232,6 @@ class AzureSynthesizer(BaseSynthesizer):
                             self.latency_stats["total_first_byte_latency"] += first_chunk_time
                             self.latency_stats["min_latency"] = min(self.latency_stats["min_latency"], first_chunk_time)
                             self.latency_stats["max_latency"] = max(self.latency_stats["max_latency"], first_chunk_time)
-                            if self._timed_turn.get("first_result_latency_ms") is None:
-                                self._timed_turn["first_result_latency_ms"] = first_chunk_time
-                                self._upsert_turn_latency(dict(self._timed_turn))
                             try:
                                 if "synthesizer_first_result_latency" not in meta_info:
                                     meta_info["synthesizer_first_result_latency"] = time.perf_counter() - meta_info.get(
@@ -243,6 +240,13 @@ class AzureSynthesizer(BaseSynthesizer):
                                     meta_info["synthesizer_latency"] = meta_info["synthesizer_first_result_latency"]
                             except Exception:
                                 pass
+
+                        # The row's own value, not first_chunk_generated: a barge-in leaves that flag set into the next turn.
+                        if self._timed_turn.get("first_result_latency_ms") is None:
+                            self._timed_turn["first_result_latency_ms"] = round(
+                                (time.perf_counter() - start_time) * 1000
+                            )
+                            self._upsert_turn_latency(dict(self._timed_turn))
 
                         self._stamp_first_chunk(meta_info)
 

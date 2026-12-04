@@ -275,3 +275,17 @@ async def test_an_azure_turn_takes_first_audio_from_the_first_request_that_had_a
     assert row["characters"] == len("One moment.") + len(TEXT)
     # From the second request's start: the silent first request's wait is not first audio.
     assert row["first_result_latency_ms"] < FakeAzureSpeech.GAP_S * 1000 / 2
+
+
+@pytest.mark.asyncio
+async def test_an_azure_turn_after_a_barge_in_still_records_its_first_audio():
+    synth = azure()
+    # A barged-in turn never reaches its end-of-stream chunk, so the flag it set is still on.
+    synth.first_chunk_generated = True
+    await synth.push({"data": TEXT, "meta_info": dict(META)})
+
+    await play_azure(synth, audio_packets=2)
+
+    (row,) = synth.turn_latencies
+    assert row["first_result_latency_ms"] is not None
+    assert row["first_result_latency_ms"] < FakeAzureSpeech.GAP_S * 1000 / 2

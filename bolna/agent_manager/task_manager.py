@@ -10256,8 +10256,10 @@ class TaskManager(BaseManager):
                 break
 
             if isinstance(event, s2s_events.AudioDelta):
-                self.s2s_response_spoke = True
-                if not self._s2s_agent_speaking:
+                # Late audio of a cancelled response plays as before but opens no turn of its own.
+                if not event.from_cancelled_response:
+                    self.s2s_response_spoke = True
+                if not self._s2s_agent_speaking and not event.from_cancelled_response:
                     self._s2s_agent_speaking = True
                     self.s2s_speaking_sequence_id = self._s2s_turn_seq
                     self.interruption_manager.on_agent_speech_started(self._s2s_turn_seq)
@@ -10392,8 +10394,9 @@ class TaskManager(BaseManager):
         if self._s2s_agent_speaking:
             self.interruption_manager.on_agent_speech_ended()
             # A turn that produced audio and ran to completion is the agent recovering
-            # from whatever interrupted the previous one.
-            self.interruption_manager.on_successful_response_delivered(self.s2s_speaking_sequence_id)
+            # from whatever interrupted the previous one; a cancelled one is not.
+            if not event.cancelled:
+                self.interruption_manager.on_successful_response_delivered(self.s2s_speaking_sequence_id)
             self._s2s_agent_speaking = False
         self.s2s_close_response()
 
