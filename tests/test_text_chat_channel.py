@@ -14,7 +14,8 @@ import bolna.agent_manager.task_manager as task_manager_module
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.enums import ChatFirstTurn, HangupReason, LogComponent, LogDirection
 from bolna.helpers.conversation_history import ConversationHistory
-from bolna.helpers.utils import _request_log_row, create_ws_data_packet
+from bolna.helpers.utils import _request_log_row, create_ws_data_packet, format_messages
+from bolna.llms.message_models import strip_internal_keys
 from bolna.models import ConversationConfig
 from bolna.input_handlers.default import DefaultInputHandler
 from bolna.output_handlers.default import DefaultOutputHandler
@@ -546,6 +547,18 @@ async def test_a_failed_llm_opening_still_serves_the_customer():
     assert sent_texts(tm) == ["<beginning_of_stream>", "<end_of_stream>"] * 2
 
 
+async def test_an_opening_that_cannot_be_sent_still_serves_the_customer():
+    tm = make_chat_tm()
+    tm.chat_first_turn = ChatFirstTurn.LLM
+    tm._run_llm_task = AsyncMock()
+    tm.tools["output"].handle = AsyncMock(side_effect=[ConnectionError("socket send failed"), None, None])
+    tm.queues["llm"].put_nowait(create_ws_data_packet("hello", {"type": "text"}))
+    tm.queues["llm"].put_nowait(SENTINEL)
+    await asyncio.wait_for(tm._listen_llm_input_queue(), timeout=2)
+    assert [call.args[0]["data"] for call in tm._run_llm_task.await_args_list] == ["hello"]
+    assert tm._chat_turn_in_flight is False
+
+
 def make_turn_tm():
     tm = make_chat_tm()
     tm.task_id = 1
@@ -569,8 +582,24 @@ async def test_the_opening_instruction_reaches_the_llm_but_never_the_transcript(
             create_ws_data_packet(task_manager_module.CHAT_OPENING_INSTRUCTION, meta_info), 0, meta_info
         )
     sent = tm._TaskManager__do_llm_generation.await_args.args[0]
-    assert sent[-1] == {"role": "user", "content": task_manager_module.CHAT_OPENING_INSTRUCTION}
-    assert [m["role"] for m in tm.conversation_history.get_copy()] == ["system"]
+    assert strip_internal_keys(sent)[-1] == {"role": "user", "content": task_manager_module.CHAT_OPENING_INSTRUCTION}
+    assert task_manager_module.CHAT_OPENING_INSTRUCTION not in format_messages(tm.conversation_history.get_copy())
+
+
+async def test_a_tool_call_in_the_opening_keeps_the_instruction_in_its_follow_up():
+    tm = make_turn_tm()
+    meta_info = {"type": "text", task_manager_module.CHAT_OPENING_META_KEY: True}
+    with patch(f"{MOD}.convert_to_request_log"):
+        await tm._process_conversation_task(
+            create_ws_data_packet(task_manager_module.CHAT_OPENING_INSTRUCTION, meta_info), 0, meta_info
+        )
+    tool_call = {"id": "call-1", "type": "function", "function": {"name": "check_rc", "arguments": "{}"}}
+    tm.conversation_history.append_assistant("", tool_calls=[tool_call])
+    tm.conversation_history.append_tool_result("call-1", '{"status": "dispatched"}')
+    # Tool-call follow-ups rebuild their request from the history, not from the opening's first request.
+    follow_up = strip_internal_keys(tm.conversation_history.get_copy())
+    assert [m["role"] for m in follow_up] == ["system", "user", "assistant", "tool"]
+    assert follow_up[1]["content"] == task_manager_module.CHAT_OPENING_INSTRUCTION
 
 
 async def test_a_customer_message_is_stored_as_before():

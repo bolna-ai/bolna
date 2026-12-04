@@ -5256,13 +5256,13 @@ class TaskManager(BaseManager):
         meta_info["llm_start_time"] = time.time()
         self._append_eager_llm_stub(meta_info)
 
-        opening = meta_info.get(CHAT_OPENING_META_KEY)
-        if self.turn_based_conversation and not opening:
+        if meta_info.get(CHAT_OPENING_META_KEY):
+            # Asks for the chat's first message. Kept in the history so a tool call's follow-up still reads it,
+            # flagged so the transcript never shows it as the customer's words.
+            self.conversation_history.append_user(message["data"], exclude_from_transcript=True)
+        elif self.turn_based_conversation:
             self.history.append({"role": "user", "content": message["data"]})
         messages = self.conversation_history.get_copy()
-        if opening:
-            # Asks for the chat's first message: sent to the LLM this once, never part of the transcript.
-            messages.append({"role": "user", "content": message["data"]})
 
         # Request logs converted inside do_llm_generation for knowledgebase agent
         if not self.__is_knowledgebase_agent() and not self.__is_graph_agent():
@@ -5936,17 +5936,19 @@ class TaskManager(BaseManager):
         meta_info = self.__get_updated_meta_info(
             {"io": "default", "type": "text", "sequence": sequence, "bypass_synth": True, CHAT_OPENING_META_KEY: True}
         )
-        await self.tools["output"].handle(create_ws_data_packet("<beginning_of_stream>", meta_info))
         self._chat_turn_in_flight = True
         try:
-            await self._run_llm_task(create_ws_data_packet(CHAT_OPENING_INSTRUCTION, meta_info))
+            await self.tools["output"].handle(create_ws_data_packet("<beginning_of_stream>", meta_info))
+            try:
+                await self._run_llm_task(create_ws_data_packet(CHAT_OPENING_INSTRUCTION, meta_info))
+            finally:
+                await self.tools["output"].handle(create_ws_data_packet("<end_of_stream>", meta_info))
         except Exception as e:
             # The customer can still start the chat themselves.
             logger.error(f"chat opening turn failed: {e}", exc_info=True)
         finally:
             self._chat_turn_in_flight = False
-        self._chat_last_activity_ts = time.time()
-        await self.tools["output"].handle(create_ws_data_packet("<end_of_stream>", meta_info))
+            self._chat_last_activity_ts = time.time()
 
     async def __chat_watchdog(self):
         """Text chat has none of the audio-side completion checks; cap idle time and total duration so an
