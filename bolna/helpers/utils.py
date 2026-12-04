@@ -1062,7 +1062,7 @@ async def write_request_logs(message, run_id):
     else:
         write_header = False
 
-    async with aiofiles.open(log_file_path, mode="a") as log_file:
+    async with aiofiles.open(log_file_path, mode="a", encoding="utf-8") as log_file:
         if write_header:
             await log_file.write(header + log_string)
         else:
