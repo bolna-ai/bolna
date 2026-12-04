@@ -1097,7 +1097,7 @@ class TaskManager(BaseManager):
             if self.tools.get("transcriber") is not None:
                 self.tools["transcriber"].set_agent_context_source(self.conversation_history.last_assistant_content)
             self.__setup_synthesizer(self.llm_config)
-            if not self.turn_based_conversation and task_id == 0:
+            if not self.turn_based_conversation and task_id == 0 and self.tools.get("synthesizer") is not None:
                 self.synthesizer_monitor_task = asyncio.create_task(self.tools["synthesizer"].monitor_connection())
 
         # Language switching, gated per call by the LANGUAGE_SWITCH feature flag
@@ -1169,6 +1169,11 @@ class TaskManager(BaseManager):
                 webhook_url = self.task_config["tools_config"]["api_tools"]["tools_params"]["webhook"]["url"]
             logger.info(f"Webhook URL {webhook_url}")
             self.tools["webhook_agent"] = WebhookAgent(webhook_url=webhook_url)
+        elif self.task_config["task_type"] == "whatsapp":
+            whatsapp_config = self.task_config["tools_config"].get("whatsapp") or {}
+            logger.info("Setting up WhatsApp follow-up task")
+            self.whatsapp_response = None
+            self.tools["whatsapp_agent"] = WhatsAppAgent(**whatsapp_config)
 
     @staticmethod
     def _sanitize_api_call_headers(headers):
@@ -1468,8 +1473,8 @@ class TaskManager(BaseManager):
         return self.__agent_type() == "multiagent"
 
     def __agent_type(self):
-        """Configured llm_agent type, or None for webhook and speech-to-speech tasks."""
-        if self.task_config["task_type"] == "webhook":
+        """Configured llm_agent type, or None for webhook, WhatsApp and speech-to-speech tasks."""
+        if self.task_config["task_type"] in ("webhook", "whatsapp"):
             return None
         return (self.task_config["tools_config"].get("llm_agent") or {}).get("agent_type", None)
 
@@ -2720,7 +2725,7 @@ class TaskManager(BaseManager):
         return f"{enriched_prompt}\n{notes}\n{DATE_PROMPT.format(today, current_time, current_timezone)}"
 
     async def load_prompt(self, assistant_name, task_id, local, **kwargs):
-        if self.task_config["task_type"] == "webhook":
+        if self.task_config["task_type"] in ("webhook", "whatsapp"):
             return
 
         agent_type = (self.task_config["tools_config"].get("llm_agent") or {}).get("agent_type", "simple_llm_agent")
@@ -3580,12 +3585,21 @@ class TaskManager(BaseManager):
             self.stream_sid = message["meta_info"]["stream_sid"]
 
     async def _process_followup_task(self, message=None):
+        input_parameters = self.input_parameters or {}
         if self.task_config["task_type"] == "webhook":
             logger.info(f"Input patrameters {self.input_parameters}")
-            extraction_details = self.input_parameters.get("extraction_details", {})
+            extraction_details = input_parameters.get("extraction_details", {})
             logger.info(f"DOING THE POST REQUEST TO WEBHOOK {extraction_details}")
             self.webhook_response = await self.tools["webhook_agent"].execute(extraction_details)
             logger.info(f"Response from the server {self.webhook_response}")
+        elif self.task_config["task_type"] == "whatsapp":
+            whatsapp_payload = {
+                "extraction_details": input_parameters.get("extraction_details", {}),
+                "summary": input_parameters.get("summary"),
+                "context_data": self.context_data or {},
+            }
+            self.whatsapp_response = await self.tools["whatsapp_agent"].execute(whatsapp_payload)
+            logger.info(f"WhatsApp follow-up task status {self.whatsapp_response}")
         else:
             message = format_messages(
                 self.input_parameters["messages"], include_tools=True
@@ -10526,7 +10540,7 @@ class TaskManager(BaseManager):
             else:
                 # Run agent followup tasks
                 try:
-                    if self.task_config["task_type"] == "webhook":
+                    if self.task_config["task_type"] in ("webhook", "whatsapp"):
                         await self._process_followup_task()
                     else:
                         await self._run_llm_task(self.input_parameters)
@@ -10909,6 +10923,8 @@ class TaskManager(BaseManager):
                     }
                 elif self.task_config["task_type"] == "webhook":
                     output = {"status": self.webhook_response, "task_type": "webhook"}
+                elif self.task_config["task_type"] == "whatsapp":
+                    output = {"status": self.whatsapp_response, "task_type": "whatsapp"}
 
             try:
                 await asyncio.gather(*tasks_to_cancel)
