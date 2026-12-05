@@ -24,6 +24,7 @@ def _telephony_task_manager(last_transmitted_timestamp, *, hang_conversation_aft
     tm = TaskManager.__new__(TaskManager)
     now = time.time()
     tm.is_web_based_call = False
+    tm.max_call_seconds = 0
     tm.has_transfer = False
     tm.transfer_call_params = {"provider": "plivo"}
     tm.start_time = now - age
@@ -178,6 +179,53 @@ async def test_a_transferred_call_is_never_capped(monkeypatch):
 async def test_an_unset_call_terminate_caps_nothing(monkeypatch):
     # Absent must not be read as the schema default, which would cut every call at 90s.
     tm = _telephony_task_manager(time.time(), hang_conversation_after=0, call_terminate=0, age=90000)
+    assert await _drive(tm, monkeypatch) == "still_spinning"
+    assert tm.ended == []
+
+
+def _freeswitch_web_call(*, max_call_seconds, call_terminate=0, age=900):
+    """A browser call over the FreeSWITCH edge: not a telephony handler, not flagged as a web call, not a trunk."""
+    tm = _telephony_task_manager(time.time(), hang_conversation_after=0, call_terminate=call_terminate, age=age)
+    tm.task_config["tools_config"]["input"]["provider"] = "freeswitch"
+    tm.transfer_call_params = {}
+    tm.max_call_seconds = max_call_seconds
+    return tm
+
+
+async def test_a_calls_own_cap_ends_a_freeswitch_web_call(monkeypatch):
+    tm = _freeswitch_web_call(max_call_seconds=600)
+    assert await _drive(tm, monkeypatch) == "loop_exited"
+    assert tm.ended == [True]
+    assert tm.hangup_detail == HangupReason.WEB_CALL_MAX_DURATION_REACHED
+
+
+async def test_a_freeswitch_web_call_without_its_own_cap_is_not_cut(monkeypatch):
+    # call_terminate doesn't reach these calls; only a cap the call carries does.
+    tm = _freeswitch_web_call(max_call_seconds=0, call_terminate=600)
+    assert await _drive(tm, monkeypatch) == "still_spinning"
+    assert tm.ended == []
+
+
+async def test_a_calls_own_cap_does_not_cut_it_early(monkeypatch):
+    tm = _freeswitch_web_call(max_call_seconds=600, age=120)
+    assert await _drive(tm, monkeypatch) == "still_spinning"
+    assert tm.ended == []
+
+
+async def test_the_lower_of_call_terminate_and_the_calls_own_cap_wins(monkeypatch):
+    lower_own_cap = _telephony_task_manager(time.time(), hang_conversation_after=0, call_terminate=1800, age=900)
+    lower_own_cap.max_call_seconds = 600
+    assert await _drive(lower_own_cap, monkeypatch) == "loop_exited"
+    assert lower_own_cap.hangup_detail == HangupReason.MAX_DURATION_REACHED
+
+    lower_call_terminate = _telephony_task_manager(time.time(), hang_conversation_after=0, call_terminate=600, age=900)
+    lower_call_terminate.max_call_seconds = 1800
+    assert await _drive(lower_call_terminate, monkeypatch) == "loop_exited"
+
+
+async def test_a_transferred_call_is_not_cut_by_its_own_cap(monkeypatch):
+    tm = _freeswitch_web_call(max_call_seconds=600)
+    tm.has_transfer = True
     assert await _drive(tm, monkeypatch) == "still_spinning"
     assert tm.ended == []
 
