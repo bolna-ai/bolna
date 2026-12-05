@@ -437,3 +437,24 @@ class ConversationHistory:
     @property
     def interim(self) -> list[dict]:
         return self._interim
+
+
+def latest_user_message(messages: list[dict] | None) -> str:
+    """Return the most recent caller turn's text, or '' if none exists.
+
+    Follow-up generations after a tool call end with assistant(tool_calls) and
+    tool(result) messages, and silence nudges append engine-only user rows flagged
+    exclude_from_transcript, so RAG callers walk back past them to the caller's
+    actual message.
+    """
+    for message in reversed(messages or ()):
+        if message.get("role") in (ChatRole.USER, ChatRole.USER.value):
+            if message.get("exclude_from_transcript"):
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                return content
+            if content is None:
+                return ""
+            return str(content)
+    return ""
