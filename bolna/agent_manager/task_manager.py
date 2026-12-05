@@ -124,6 +124,7 @@ from bolna.helpers.chat_language import (
 )
 from bolna.transcriber.transcriber_pool import TranscriberPool
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
+from bolna.helpers.ssl_context import tcp_connector
 from bolna.helpers.utils import (
     spoken_word_count,
     word_tokens,
@@ -5696,7 +5697,9 @@ class TaskManager(BaseManager):
             await self.tools["output"].handle(eos_packet)
             return
 
-        async with aiohttp.ClientSession(connector=outbound_connector(url) if customer_url else None) as session:
+        async with aiohttp.ClientSession(
+            connector=outbound_connector(url) if customer_url else tcp_connector()
+        ) as session:
             logger.info(f"Sending the payload to stop the conversation {payload} url {url}")
             while self.tools["input"].is_audio_being_played_to_user():
                 await asyncio.sleep(1)
