@@ -18,7 +18,7 @@ from bolna.synthesizer.elevenlabs_synthesizer import (
     ElevenlabsV3Synthesizer,
 )
 
-VOICE_ID = "JBFqnCBsd6RMkjVDRZzb"
+VOICE_ID = "6WwXjDDEMyNmFG95zycZ"
 
 
 class StubTaskManager:
