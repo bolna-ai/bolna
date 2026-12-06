@@ -24,8 +24,20 @@ def _wav_bytes(duration_ms, frame_rate, amplitude):
     return buffer.getvalue()
 
 
+class _WavAudioSegment(AudioSegment):
+    """Reads untyped input as WAV, so the test needs no ffprobe (the CI image has none).
+
+    In a call the caller's audio is a webm stream that pydub hands to ffmpeg; the test feeds WAV.
+    """
+
+    @classmethod
+    def from_file(cls, file, format=None, **kwargs):
+        return super().from_file(file, format=format or "wav", **kwargs)
+
+
 def test_recording_is_stereo_with_caller_left_and_assistant_right(monkeypatch):
     uploads = {}
+    monkeypatch.setattr(utils, "AudioSegment", _WavAudioSegment)
 
     async def fake_store_file(bucket_name, file_key, file_data, content_type):
         uploads[file_key] = file_data.read()
