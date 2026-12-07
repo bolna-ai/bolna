@@ -7,6 +7,7 @@ gates and the switch path downstream are unchanged.
 """
 
 import asyncio
+import copy
 import os
 import string
 import time
@@ -690,7 +691,100 @@ def data_tokens(text: str) -> tuple[int, int]:
     return hits, total
 
 
-def build_jev_request(model_id: str, transcript: str, labels: list) -> dict:
+def default_instructions(family: str = "indian") -> dict:
+    """Return the editable production default Jev instructions for a language family ('indian' or 'mandarin')."""
+    profile = MANDARIN_PROFILE if family == "mandarin" else INDIAN_PROFILE
+    lq = profile.language_question
+    out = {
+        "family": "mandarin" if profile is MANDARIN_PROFILE else "indian",
+        "model": DEFAULT_JEV_MODEL,
+        "language_question": lq["instructions"]["question"],
+        "language_how_to_decide": list(lq["instructions"]["how_to_decide"]),
+        "language_other": lq["criteria"]["other"]["what"],
+        "language_telltales": {
+            code: crit["telltale_words_and_endings"] for code, crit in lq["criteria"].items() if code != "other"
+        },
+        "has_clause_instructions": profile.has_clause["instructions"],
+        "has_clause_true": profile.has_clause["criteria"]["true"]["what"],
+        "has_clause_false": profile.has_clause["criteria"]["false"]["what"],
+        "filler_only_instructions": profile.filler_only["instructions"],
+        "filler_only_true": profile.filler_only["criteria"]["true"]["what"],
+        "filler_only_false": profile.filler_only["criteria"]["false"]["what"],
+        "data_readout_instructions": profile.data_readout["instructions"],
+        "data_readout_true": profile.data_readout["criteria"]["true"]["what"],
+        "data_readout_false": profile.data_readout["criteria"]["false"]["what"],
+        "english_frame_instructions": profile.english_frame["instructions"],
+        "english_frame_true": profile.english_frame["criteria"]["true"]["what"],
+        "english_frame_false": profile.english_frame["criteria"]["false"]["what"],
+        "wants_true_extra": "",
+        "wants_false_extra": "",
+        "refuses_true_extra": "",
+        "refuses_false_extra": "",
+    }
+    if profile is INDIAN_PROFILE:
+        out["hindi_or_marathi_how_to_decide"] = HINDI_OR_MARATHI["instructions"]["how_to_decide"]
+        out["hindi_or_marathi_hi_signs"] = HINDI_OR_MARATHI["criteria"]["hi"]["signs"]
+        out["hindi_or_marathi_mr_signs"] = HINDI_OR_MARATHI["criteria"]["mr"]["signs"]
+    return out
+
+
+def apply_instruction_overrides(payload: dict, instruction_overrides: dict | None) -> dict:
+    """Return a deep copy of a Jev request payload with optional instruction overrides applied."""
+    if not instruction_overrides:
+        return payload
+    out = copy.deepcopy(payload)
+    qs = out.get("questions") or {}
+
+    if "language" in qs:
+        lq = qs["language"]
+        if "language_question" in instruction_overrides:
+            lq["instructions"]["question"] = instruction_overrides["language_question"]
+        if "language_how_to_decide" in instruction_overrides:
+            lq["instructions"]["how_to_decide"] = list(instruction_overrides["language_how_to_decide"])
+        if "language_other" in instruction_overrides and "other" in lq.get("criteria", {}):
+            lq["criteria"]["other"]["what"] = instruction_overrides["language_other"]
+        for code, telltale in (instruction_overrides.get("language_telltales") or {}).items():
+            if code in lq.get("criteria", {}):
+                lq["criteria"][code]["telltale_words_and_endings"] = telltale
+
+    for qname in ("has_clause", "filler_only", "data_readout", "english_frame"):
+        if qname not in qs:
+            continue
+        q = qs[qname]
+        if f"{qname}_instructions" in instruction_overrides:
+            q["instructions"] = instruction_overrides[f"{qname}_instructions"]
+        if f"{qname}_true" in instruction_overrides:
+            q["criteria"]["true"]["what"] = instruction_overrides[f"{qname}_true"]
+        if f"{qname}_false" in instruction_overrides:
+            q["criteria"]["false"]["what"] = instruction_overrides[f"{qname}_false"]
+
+    if "hindi_or_marathi" in qs:
+        hm = qs["hindi_or_marathi"]
+        if "hindi_or_marathi_how_to_decide" in instruction_overrides:
+            hm["instructions"]["how_to_decide"] = instruction_overrides["hindi_or_marathi_how_to_decide"]
+        if "hindi_or_marathi_hi_signs" in instruction_overrides:
+            hm["criteria"]["hi"]["signs"] = instruction_overrides["hindi_or_marathi_hi_signs"]
+        if "hindi_or_marathi_mr_signs" in instruction_overrides:
+            hm["criteria"]["mr"]["signs"] = instruction_overrides["hindi_or_marathi_mr_signs"]
+
+    for qname, q in qs.items():
+        if qname.startswith("wants_"):
+            if instruction_overrides.get("wants_true_extra"):
+                q["criteria"]["true"] = f"{q['criteria']['true']} {instruction_overrides['wants_true_extra']}"
+            if instruction_overrides.get("wants_false_extra"):
+                q["criteria"]["false"] = f"{q['criteria']['false']} {instruction_overrides['wants_false_extra']}"
+        elif qname.startswith("refuses_"):
+            if instruction_overrides.get("refuses_true_extra"):
+                q["criteria"]["true"] = f"{q['criteria']['true']} {instruction_overrides['refuses_true_extra']}"
+            if instruction_overrides.get("refuses_false_extra"):
+                q["criteria"]["false"] = f"{q['criteria']['false']} {instruction_overrides['refuses_false_extra']}"
+
+    return out
+
+
+def build_jev_request(
+    model_id: str, transcript: str, labels: list, *, instruction_overrides: dict | None = None
+) -> dict:
     # State is the transcript only: TypeSafe documents that extra context distracts Jev.
     profile = profile_for(labels) or INDIAN_PROFILE
     questions = {
@@ -705,11 +799,18 @@ def build_jev_request(model_id: str, transcript: str, labels: list) -> dict:
     for code in dict.fromkeys(jev_code(label) for label in labels):
         questions[f"wants_{code}"] = _wants_question(code, profile.langs)
         questions[f"refuses_{code}"] = _refuses_question(code, profile.langs)
-    return {"model": model_id, "state": {"turn": {"transcript": transcript}}, "questions": questions}
+    payload = {"model": model_id, "state": {"turn": {"transcript": transcript}}, "questions": questions}
+    return apply_instruction_overrides(payload, instruction_overrides)
 
 
 def build_jev_explicit_request(
-    model_id: str, transcript: str, live_transcript: str, agent_turn: str, labels: list
+    model_id: str,
+    transcript: str,
+    live_transcript: str,
+    agent_turn: str,
+    labels: list,
+    *,
+    instruction_overrides: dict | None = None,
 ) -> dict:
     # Explicit requests hinge on the agent's question and on short replies the unbiased recognizer
     # can garble, so this state carries both transcripts and the agent turn.
@@ -729,7 +830,8 @@ def build_jev_explicit_request(
         questions[f"refuses_{code}"] = _reading_both(_refuses_question(code, profile.langs))
         if agent_turn:
             questions[f"selects_{code}"] = _selects_question(code, profile.langs)
-    return {"model": model_id, "state": state, "questions": questions}
+    payload = {"model": model_id, "state": state, "questions": questions}
+    return apply_instruction_overrides(payload, instruction_overrides)
 
 
 def build_jev_chat_request(
@@ -971,11 +1073,12 @@ def decide_explicit_from_answers(
 class JevLanguageSwitcher(LanguageSwitcher):
     """LanguageSwitcher backed by Jev; after repeated Jev failures the call continues on the default LLM judge."""
 
-    def __init__(self, available_labels, run_id=None, model=None, explicit_only=False):
+    def __init__(self, available_labels, run_id=None, model=None, explicit_only=False, instruction_overrides=None):
         # super().__init__ is skipped on purpose: it builds the LiteLLM judge, needed here only on fallback.
         self.available_labels = list(available_labels or [])
         self.run_id = run_id
         self.explicit_only = bool(explicit_only)
+        self.instruction_overrides = dict(instruction_overrides) if instruction_overrides else None
         self.model = model or f"{JEV_MODEL_PREFIX}{DEFAULT_JEV_MODEL}"
         self._jev_model_id = self.model.removeprefix(JEV_MODEL_PREFIX)
         self.latency_ms = None
@@ -1039,11 +1142,21 @@ class JevLanguageSwitcher(LanguageSwitcher):
         if self.explicit_only:
             agent_turn = (last_agent_turn or "").strip()
             payload = build_jev_explicit_request(
-                self._jev_model_id, transcript, live, agent_turn, self.available_labels
+                self._jev_model_id,
+                transcript,
+                live,
+                agent_turn,
+                self.available_labels,
+                instruction_overrides=self.instruction_overrides,
             )
             also_sent = {"live_transcript": live, **({"agent_turn": agent_turn} if agent_turn else {})}
         else:
-            payload = build_jev_request(self._jev_model_id, transcript, self.available_labels)
+            payload = build_jev_request(
+                self._jev_model_id,
+                transcript,
+                self.available_labels,
+                instruction_overrides=self.instruction_overrides,
+            )
         start_time = time.time()
         log_meta = self._log_request(detector_transcript, start_time, also_sent)
         try:

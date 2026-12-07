@@ -924,3 +924,31 @@ def test_the_two_language_rules_stay_off_for_indian_agents():
     refused = decide_from_answers(_answers("hi", refuses="hi"), "मुझे हिंदी नहीं आती", "", "hi", ["hi", "en"])
     assert named["target_language"] is None
     assert refused["target_language"] is None
+
+
+def test_instruction_overrides_patch_payload_without_mutating_defaults():
+    from bolna.helpers.jev_language_switcher import LANGUAGE_QUESTION, default_instructions
+
+    defaults = default_instructions("indian")
+    assert defaults["family"] == "indian"
+    assert "gu" in defaults["language_telltales"]
+
+    before = list(LANGUAGE_QUESTION["instructions"]["how_to_decide"])
+    overrides = {
+        "language_how_to_decide": ["Single Gujarati filler word before English stays English."],
+        "english_frame_true": "English sentence even with Gujarati greeting",
+        "language_telltales": {"gu": "hu, tame, mane"},
+        "wants_false_extra": "Ignore greetings.",
+    }
+    req = build_jev_request("jev-1.13.0", "હાં I want my balance", ["en", "gu"], instruction_overrides=overrides)
+    assert LANGUAGE_QUESTION["instructions"]["how_to_decide"] == before
+    assert req["questions"]["language"]["instructions"]["how_to_decide"] == overrides["language_how_to_decide"]
+    assert req["questions"]["english_frame"]["criteria"]["true"]["what"] == overrides["english_frame_true"]
+    assert req["questions"]["language"]["criteria"]["gu"]["telltale_words_and_endings"] == "hu, tame, mane"
+    assert req["questions"]["wants_gu"]["criteria"]["false"].endswith("Ignore greetings.")
+
+    exp = build_jev_explicit_request(
+        "jev-1.13.0", "હાં I want my balance", "", "", ["en", "gu"], instruction_overrides=overrides
+    )
+    assert exp["questions"]["language"]["instructions"]["how_to_decide"] == overrides["language_how_to_decide"]
+    assert exp["questions"]["wants_gu"]["criteria"]["false"].endswith("Ignore greetings.")
