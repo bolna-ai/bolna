@@ -113,6 +113,37 @@ async def test_a_static_node_clip_sent_to_a_web_output_counts():
         assert agent_speaking_ms(tm, clock, T0 + 30) == 2000
 
 
+class WebOutput(Output):
+    """Books compressed audio as 0 s, as the default (web) output handler does so its watchdog never trusts it."""
+
+    async def handle(self, packet):
+        self.sent.append(packet)
+        self.mark.update_data(f"mark-{len(self.sent)}", {"type": "", "sequence_id": -1, "duration": 0})
+        return True
+
+
+@pytest.mark.asyncio
+async def test_a_static_node_mp3_clip_on_a_web_output_counts_its_length():
+    clock = Clock()
+    tm = speaking_task_manager(output_provider="default")
+    tm.tools["output"] = WebOutput(tm.mark_event_meta_data, "default")
+    tm.yield_chunks = False
+    tm.turn_based_conversation = False
+    tm.task_config = {"tools_config": {"output": {"provider": "default", "format": "wav"}}}
+    tm.assistant_name = "agent"
+    tm.assistant_id = "agent-1"
+    tm.is_local = False
+    tm._turn_audio_flushed = MagicMock()
+    meta_info = {"message_category": "event_proactive", "sequence_id": -1, "text": "Your booking is confirmed."}
+    clip = (b"\xff\xfb\x90\x00" + b"\x00" * 413) * 150  # MPEG-1 Layer III, 128 kbps
+
+    with patch("time.time", clock), patch(f"{MOD}.get_raw_audio_bytes", AsyncMock(return_value=clip)):
+        await tm._TaskManager__send_preprocessed_audio(meta_info, "clip-key")
+        assert agent_speaking_ms(tm, clock, T0 + 30) == round(len(clip) * 8 / 128_000 * 1000)
+
+    assert tm.mark_event_meta_data.get_audio_playing_until() == 0.0  # the watchdog's estimate still ignores it
+
+
 @pytest.mark.asyncio
 async def test_a_non_streamed_reply_counts():
     clock = Clock()

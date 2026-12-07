@@ -324,6 +324,21 @@ class BaseTranscriber:
             "speech_end_source": end_source.value,
         }
 
+    def meta_for_speech_stamp(self, stamp: dict) -> dict:
+        """meta_info for a final whose utterance `stamp` placed. Once a newer utterance has been committed, the shared
+        meta_info holds that one's stop and start, which the final's reply timing would otherwise read."""
+        meta = dict(self.meta_info)
+        meta["user_stop_ts_wall"] = stamp["user_speech_end_epoch_ms"] / 1000
+        start_ms = stamp["user_speech_start_epoch_ms"]
+        meta.pop("user_energy_start_ts_wall", None)
+        if stamp["speech_start_source"] == SpeechTimeSource.PROVIDER.value and start_ms is not None:
+            meta["user_start_ts_wall"] = start_ms / 1000
+        else:
+            meta.pop("user_start_ts_wall", None)
+            if stamp["speech_start_source"] == SpeechTimeSource.ENERGY.value and start_ms is not None:
+                meta["user_energy_start_ts_wall"] = start_ms / 1000
+        return meta
+
     def _upsert_turn_latency(self, entry: dict) -> None:
         """Replace existing turn_latencies entry with matching turn_id, or append if new."""
         # task_manager overwrites meta_info["turn_id"] with its own counter, so publish the ASR id separately.

@@ -141,6 +141,7 @@ from bolna.helpers.utils import (
     select_message_by_language,
     get_date_time_from_timezone,
     calculate_audio_duration,
+    mp3_duration_s,
     create_ws_data_packet,
     get_file_names_in_directory,
     get_raw_audio_bytes,
@@ -9354,6 +9355,9 @@ class TaskManager(BaseManager):
         tts_start_ms, causing inversion."""
         sequence_id = message["meta_info"].get("sequence_id")
         if sequence_id is not None and isinstance(message.get("data"), bytes):
+            if message["meta_info"].get("format") == "mp3":
+                # The output handler times compressed audio as 0 s; its length comes from the MP3 frame headers.
+                self.mark_event_meta_data.note_untimed_audio_queued(mp3_duration_s(message["data"]) or 0)
             self.interruption_manager.on_agent_speech_started(
                 sequence_id, self.mark_event_meta_data.get_all_audio_playing_until()
             )

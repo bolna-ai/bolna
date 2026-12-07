@@ -988,6 +988,29 @@ async def test_an_openai_transcript_after_a_later_commit_keeps_its_own_commits_s
 
 
 @pytest.mark.asyncio
+async def test_an_openai_final_after_a_later_commit_carries_its_own_utterances_timing(openai_on_the_clock, clock):
+    # The reply's end-to-end row reads the final packet's times, so they must match that final's own ASR row.
+    t = openai_on_the_clock
+    t.meta_info["user_start_ts_wall"] = 104.0
+    await commit_at(t, clock, 105.0, "turn_1")
+    t.meta_info["user_start_ts_wall"] = 106.5  # the caller's next utterance began before the first's transcript
+    await commit_at(t, clock, 107.0, "turn_2")
+    clock.now = 108.0
+
+    packets = transcripts(
+        await drain(
+            t, [committed("item-a"), committed("item-b"), completed("item-a", "yes"), completed("item-b", "no")]
+        )
+    )
+
+    timing = {
+        p["data"]["content"]: (p["meta_info"]["user_start_ts_wall"], p["meta_info"]["user_stop_ts_wall"])
+        for p in packets
+    }
+    assert timing == {"yes": (104.0, 105.0), "no": (106.5, 107.0)}
+
+
+@pytest.mark.asyncio
 async def test_an_openai_transcript_without_a_commit_of_its_own_is_placed_on_arrival(openai_on_the_clock, clock):
     t = openai_on_the_clock
     await commit_at(t, clock, 105.0, "turn_1")

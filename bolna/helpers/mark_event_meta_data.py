@@ -102,6 +102,12 @@ class MarkEventMetaData:
         """Like get_audio_playing_until, with the online-check prompt counted: when the agent stops being heard."""
         return self.all_audio_playing_until
 
+    def note_untimed_audio_queued(self, duration: float) -> None:
+        """Compressed audio the output handler reported as 0 s, so the watchdog never trusts a guessed length: count
+        its estimated length toward when the agent stops being heard only."""
+        if duration > 0:
+            self.all_audio_playing_until = max(self.all_audio_playing_until, time.time()) + duration
+
     def drop_playout_estimate(self) -> None:
         """Queued audio was discarded, so nothing is playing."""
         self.audio_playing_until = 0.0

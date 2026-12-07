@@ -463,14 +463,14 @@ class OpenAITranscriber(BaseTranscriber):
                             )
                             self._reset_turn_state()
 
-                            # Attach turn_latencies only on the final transcript packet,
-                            # then remove it so interim packets for the next turn stay small.
-                            self.meta_info["turn_latencies"] = self.turn_latencies
+                            # Attach turn_latencies only on the final transcript packet, so interim packets for the
+                            # next turn stay small; its caller timing is its own commit's, not the latest one's.
+                            final_meta = self.meta_for_speech_stamp(speech_end_stamp)
+                            final_meta["turn_latencies"] = self.turn_latencies
                             yield create_ws_data_packet(
                                 {"type": "transcript", "content": transcript},
-                                self.meta_info,
+                                final_meta,
                             )
-                            del self.meta_info["turn_latencies"]
 
                     elif event_type == "conversation.item.input_audio_transcription.failed":
                         err = data.get("error", {})
