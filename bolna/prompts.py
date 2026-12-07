@@ -197,6 +197,13 @@ If there were any proper nouns, or number or date or time involved explicitly ma
 
 FILLER_PROMPT = "Please, do not start your response with fillers like Got it, Noted.\nAbstain from using any greetings like hey, hello at the start of your conversation"
 
+# Sent to the LLM once, as the user turn of a chat that opens with an LLM-written message; never stored.
+CHAT_OPENING_INSTRUCTION = (
+    "[The customer has just opened this chat and has not written anything yet. Write your first message to them "
+    "now, following your instructions and the details you were given about this customer. If those details hold a "
+    "question or request from the customer, answer it directly instead of greeting them. Do not mention this note.]"
+)
+
 DATE_PROMPT = """### Today Current Date and Time:\n {} at {} local time in the {} timezone. Use this information to ensure all time-related responses are accurate and contextually relevant based on the user's location."""
 
 FUNCTION_CALL_PROMPT = "We made a function calling for user. We hit the function : {} and send a {} request and it returned us the response as given below: {} \n\n . Understand the above response and convey this response in a context to user. ### Important\n1. If there was an issue with the API call, kindly respond with - Hey, I'm not able to use the system right now, can you please try later? \n2. IF YOU CALLED THE FUNCTION BEFORE, PLEASE DO NOT CALL THE SAME FUNCTION AGAIN!"

@@ -11,6 +11,7 @@ import os
 import string
 import time
 import unicodedata
+from dataclasses import dataclass
 
 import aiohttp
 
@@ -20,7 +21,9 @@ from bolna.helpers.language_switcher import (
     LanguageSwitcher,
     resolve_switch_llm_credentials,
 )
+from bolna.constants import HAN_CHARACTER_RANGES
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.utils import HAN_CHARACTER, word_tokens
 from bolna.llms import LiteLLM
 
 logger = configure_logger(__name__)
@@ -44,6 +47,8 @@ ENGLISH_FRAME_MIN = 0.55
 SELECT_MIN = 0.5
 YES_MIN = 0.6
 CLEAR_MARGIN = 0.3
+# A turn that is only a language's name ("中文", "English.") is as direct a request as Jev scores one.
+LANGUAGE_NAME_ALONE_CONFIDENCE = 0.9
 
 LANGS = {
     "en": dict(
@@ -138,6 +143,7 @@ SCRIPT_BLOCKS = [
     ("kannada", 0x0C80, 0x0CFF),
     ("malayalam", 0x0D00, 0x0D7F),
     ("latin", 0x0041, 0x024F),
+    *(("han", low, high) for low, high in HAN_CHARACTER_RANGES),
 ]
 # Devanagari and Latin are shared by several languages, so they map to none.
 SCRIPT_TO_LANG = {
@@ -151,7 +157,9 @@ SCRIPT_TO_LANG = {
     "malayalam": "ml",
 }
 NUMBER_WORDS = set("zero oh one two three four five six seven eight nine ten double triple hundred thousand".split())
+CHINESE_NUMBER_CHARACTERS = set("零〇一二两三四五六七八九十百千万幺")
 WORD_EDGES = string.punctuation + "।॥…—–"
+CJK_PUNCTUATION = "，。？！、；：～"
 
 LANGUAGE_QUESTION = {
     "type": "choice",
@@ -250,9 +258,96 @@ ENGLISH_FRAME = {
     },
 }
 
+# Chat: a customer's typed message, where Indian languages are mostly written in English letters, with short forms.
+CHAT_TELLTALE = {
+    "hi": "kab, kya, kyu, kaise, kitna, kahan, aayega, milega, chahiye, karo, batao, h (hai), nhi / nai, mera, aapka",
+    "mr": "kadhi, kay, ka, kasa, kiti, kuthe, yeil, milel, pahije, kara, sanga, aahe, nahi, majha, tumcha, ajun",
+    "gu": "kyare, shu, kem, ketlu, kya, aavshe, malshe, joie, karo, kaho, chhe, nathi, maru, tamaru, haju",
+    "pa": "kado, ki, kiven, kinna, kithe, aauga, milega, chahida, karo, dasso, hai, nahin, mera, tuhada, hale",
+    "bn": "kobe, ki, keno, kemon, koto, kothay, asbe, pabo, lagbe, korun, bolun, ache, na, amar, apnar, ekhono",
+    "or": "kebe, kana, kahinki, kemiti, kete, kouthi, asiba, miliba, darkar, karantu, kuhantu, achhi, mora, apananka",
+    "kn": "yavaga, yenu, yaake, hege, eshtu, elli, barutte, sigutte, beku, maadi, heli, ide, illa, nanna, nimma, innu",
+    "ta": "eppo, eppadi, enna, yen, evlo, enga, varum, kidaikum, venum, pannunga, sollunga, irukku, illa, unga, innum",
+    "te": "eppudu, enti, enduku, ela, entha, ekkada, vastundi, dorukutundi, kavali, cheyyandi, cheppandi, ledu, inka",
+    "ml": "eppol, enthu, enthinu, engane, ethra, evide, varum, kittum, venam, cheyyu, parayu, undu, illa, ente, ippozhum",
+}
+CHAT_LANGUAGE_QUESTION = {
+    "type": "choice",
+    "instructions": {
+        "question": "Which language forms the grammatical frame of `turn.transcript`, a message a customer typed "
+        "in a chat?",
+        "how_to_decide": [
+            "Judge by pronouns, function words and verb endings, not by the letters the message is typed in.",
+            (
+                "Most customers type Indian languages in English letters: 'mera RC kab aayega' is Hindi, 'en RC eppo "
+                "varum' is Tamil, 'naa RC eppudu vastundi' is Telugu, 'majha RC kadhi yeil' is Marathi. These are "
+                "those languages, not English."
+            ),
+            (
+                "Typed messages shorten words: kb, nhi, nai, kyu, h for hai, plz, msg, thx. Read them as the words "
+                "they stand for."
+            ),
+            (
+                "English nouns and terms (RC, transfer, status, courier, address, payment, account) inside an "
+                "Indian-language sentence do not make it English."
+            ),
+            (
+                "When most of the words and grammar are one language, a single word or a short tail in another "
+                "language belongs to that same language."
+            ),
+            "English words spelled in Indian letters, with no Indian grammar around them, are English.",
+            "A lone yes/no word, thanks or greeting belongs to the language it comes from.",
+        ],
+    },
+    "criteria": {
+        **{
+            code: {
+                "language": lang["name"],
+                "telltale_words_and_endings": (
+                    f"{lang['telltale']}; typed in chat: {CHAT_TELLTALE[code]}"
+                    if code in CHAT_TELLTALE
+                    else lang["telltale"]
+                ),
+                "not_to_confuse_with": SIBLINGS[code],
+            }
+            for code, lang in LANGS.items()
+        },
+        "other": {"what": "A language not listed above, or no language at all: only digits, codes, a name or noise"},
+    },
+}
+CHAT_HINDI_OR_MARATHI = {
+    **HINDI_OR_MARATHI,
+    "instructions": {
+        "question": "Is `turn.transcript` Hindi or Marathi?",
+        "how_to_decide": "Both are typed in Devanagari or in English letters, so look at verb endings and small "
+        "words, not the letters. aahe, aahet, nahi at the end, mala, majha, kay and -tay are Marathi; hai, hain, "
+        "mujhe, mera, kya and nahi before the verb are Hindi.",
+    },
+}
+CHAT_ENGLISH_FRAME = {
+    "type": "noul",
+    "instructions": "Are the grammar and most of the words of `turn.transcript`, a typed chat message, English, "
+    "whatever letters it is written in?",
+    "criteria": {
+        "true": {
+            "what": "An English sentence, even with a filler like arre, yaar or achha, or spelled in Indian letters",
+            "examples": ["arre the app is not opening yaar", "my RC is not delivered yet", "वेयर इज़ माय बिल"],
+        },
+        "false": {
+            "what": "An Indian-language sentence typed in any letters, even if it borrows English nouns",
+            "examples": [
+                "mera RC kab aayega",
+                "RC transfer status kya hai",
+                "naa account block ayindi",
+                "मेरा bill कब आएगा",
+            ],
+        },
+    },
+}
 
-def _wants_question(code: str) -> dict:
-    lang = LANGS[code]
+
+def _wants_question(code: str, langs: dict = LANGS) -> dict:
+    lang = langs[code]
     return {
         "type": "noul",
         "instructions": {
@@ -269,8 +364,8 @@ def _wants_question(code: str) -> dict:
     }
 
 
-def _refuses_question(code: str) -> dict:
-    lang = LANGS[code]
+def _refuses_question(code: str, langs: dict = LANGS) -> dict:
+    lang = langs[code]
     return {
         "type": "noul",
         "instructions": {
@@ -305,7 +400,159 @@ SAYS_YES = {
 }
 
 
-def _agent_offer_question(codes: list) -> dict:
+@dataclass(frozen=True)
+class JevProfile:
+    """One language family's table and question wording. An agent is judged with the family all its
+    languages belong to, so adding a family never changes what Jev is asked for another one."""
+
+    langs: dict
+    siblings: dict
+    script_to_lang: dict
+    language_question: dict
+    has_clause: dict
+    filler_only: dict
+    data_readout: dict
+    english_frame: dict
+    says_yes: dict
+    # Two-language rules the Mandarin family uses and the Indian family leaves off, so Indian decisions stay as
+    # they are: a turn that is only a language's name asks for it, and refusing the active language switches
+    # to the agent's other one.
+    language_name_alone_is_request: bool = False
+    refusing_active_language_switches: bool = False
+
+
+INDIAN_PROFILE = JevProfile(
+    LANGS, SIBLINGS, SCRIPT_TO_LANG, LANGUAGE_QUESTION, HAS_CLAUSE, FILLER_ONLY, DATA_READOUT, ENGLISH_FRAME, SAYS_YES
+)
+
+MANDARIN_LANGS = {
+    "en": dict(
+        name="English",
+        script="latin",
+        names="English, 英文, 英语, 英語",
+        telltale=LANGS["en"]["telltale"],
+    ),
+    "zh": dict(
+        name="Mandarin Chinese",
+        script="han",
+        names="Chinese, Mandarin, 中文, 普通话, 普通話, 汉语, 漢語, 华语, 華語, 国语, 國語, 中国话, 中國話",
+        telltale="我, 你, 他, 是, 的, 了, 吗, 呢, 吧, 不, 没有, 要, 想, 可以, 什么, 怎么, 哪里, 多少",
+    ),
+}
+MANDARIN_SIBLINGS = {
+    "en": "Chinese written in pinyin",
+    "zh": "Cantonese",
+}
+MANDARIN_LANGUAGE_QUESTION = {
+    "type": "choice",
+    "instructions": {
+        "question": "Which language forms the grammatical frame of `turn.transcript`?",
+        "how_to_decide": [
+            (
+                "Judge by pronouns, function words, particles (吗, 呢, 吧, 了) and word order, not by the letters "
+                "the text is written in."
+            ),
+            "English words inside a Chinese sentence do not change its language: 我要check一下booking is Chinese.",
+            (
+                "Chinese names of people, companies or places inside an English sentence do not change its "
+                "language: I work at 阿里巴巴 is English."
+            ),
+            (
+                "A Chinese filler or greeting in front of an English sentence does not change its language: 嗯, "
+                "I want to pay the bill is English."
+            ),
+            "Chinese written in Latin letters (pinyin) is still Chinese, not English.",
+            (
+                "A lone yes/no word or greeting belongs to the language it comes from: 好的, 对, 嗯 and 喂 are "
+                "Chinese; okay and yes are English."
+            ),
+        ],
+    },
+    "criteria": {
+        **{
+            code: {
+                "language": lang["name"],
+                "telltale_words_and_endings": lang["telltale"],
+                "not_to_confuse_with": MANDARIN_SIBLINGS[code],
+            }
+            for code, lang in MANDARIN_LANGS.items()
+        },
+        "other": {"what": "A language not listed above, or no language at all: only digits, codes, a name or noise"},
+    },
+}
+MANDARIN_HAS_CLAUSE = {
+    "type": "noul",
+    "instructions": "Does `turn.transcript` contain a clause of its own: a verb, a question word, or a pronoun "
+    "with a verb?",
+    "criteria": {
+        "true": {
+            "what": "At least one real clause",
+            "examples": ["where is it", "tell me", "多少钱", "我要付款", "什么时候到"],
+        },
+        "false": {
+            "what": "No clause: only a yes/no word, greeting, thanks, a name, a noun, or numbers",
+            "examples": ["okay", "hello", "好的", "喂", "谢谢", "一二三"],
+        },
+    },
+}
+MANDARIN_FILLER_ONLY = {
+    **FILLER_ONLY,
+    "criteria": {
+        "true": {
+            "what": "Only yes / no / okay / hmm, hello / bye, thanks / sorry, in English or Chinese (嗯, 对, 好, "
+            "好的, 是的, 哦, 喂, 谢谢, 不好意思), or one or two loose borrowed nouns"
+        },
+        "false": FILLER_ONLY["criteria"]["false"],
+    },
+}
+MANDARIN_DATA_READOUT = {
+    **DATA_READOUT,
+    "criteria": {
+        "true": {
+            "what": "Mostly digits, spelled letters or number words, English or Chinese (一 二 三, 幺 for one), "
+            "maybe with a short lead-in like 'my number is' or 我的号码是"
+        },
+        "false": DATA_READOUT["criteria"]["false"],
+    },
+}
+MANDARIN_ENGLISH_FRAME = {
+    **ENGLISH_FRAME,
+    "criteria": {
+        "true": {
+            "what": "An English sentence, even with a Chinese filler like 嗯 or 那个 in front or a Chinese name inside",
+            "examples": ["嗯 can you tell me the amount", "那个 my payment failed", "I work at 阿里巴巴"],
+        },
+        "false": {
+            "what": "A Chinese sentence, even if it borrows English words",
+            "examples": ["我要check一下我的booking", "这个payment什么时候到"],
+        },
+    },
+}
+MANDARIN_SAYS_YES = {
+    **SAYS_YES,
+    "criteria": {
+        "true": {
+            "what": "Yes, okay, sure, 好, 好的, 可以, 是, 是的, 对, 行, 没问题, or any agreement, in any language"
+        },
+        "false": SAYS_YES["criteria"]["false"],
+    },
+}
+MANDARIN_PROFILE = JevProfile(
+    MANDARIN_LANGS,
+    MANDARIN_SIBLINGS,
+    {"han": "zh"},
+    MANDARIN_LANGUAGE_QUESTION,
+    MANDARIN_HAS_CLAUSE,
+    MANDARIN_FILLER_ONLY,
+    MANDARIN_DATA_READOUT,
+    MANDARIN_ENGLISH_FRAME,
+    MANDARIN_SAYS_YES,
+    language_name_alone_is_request=True,
+    refusing_active_language_switches=True,
+)
+
+
+def _agent_offer_question(codes: list, langs: dict = LANGS) -> dict:
     return {
         "type": "choice",
         "instructions": {
@@ -320,13 +567,13 @@ def _agent_offer_question(codes: list) -> dict:
         "criteria": {
             "none": {"what": "No question or offer about which language to use"},
             "several": {"what": "Asks which language to use, or offers two or more languages"},
-            **{code: {"what": f"Offers, or asks to confirm, only {LANGS[code]['name']}"} for code in codes},
+            **{code: {"what": f"Offers, or asks to confirm, only {langs[code]['name']}"} for code in codes},
         },
     }
 
 
-def _explicit_wants_question(code: str) -> dict:
-    lang = LANGS[code]
+def _explicit_wants_question(code: str, langs: dict = LANGS) -> dict:
+    lang = langs[code]
     return {
         "type": "noul",
         "instructions": {
@@ -346,8 +593,8 @@ def _explicit_wants_question(code: str) -> dict:
     }
 
 
-def _selects_question(code: str) -> dict:
-    lang = LANGS[code]
+def _selects_question(code: str, langs: dict = LANGS) -> dict:
+    lang = langs[code]
     return {
         "type": "noul",
         "instructions": {
@@ -375,8 +622,19 @@ def jev_code(label: str) -> str:
     return "or" if base == "od" else base
 
 
+def profile_for(labels) -> JevProfile | None:
+    """The language family all of the agent's labels belong to; None when they span families or one is unknown."""
+    codes = {jev_code(label) for label in labels or []}
+    if not codes:
+        return None
+    for profile in (INDIAN_PROFILE, MANDARIN_PROFILE):
+        if codes <= set(profile.langs):
+            return profile
+    return None
+
+
 def supports_labels(labels) -> bool:
-    return bool(labels) and all(jev_code(label) in LANGS for label in labels)
+    return profile_for(labels) is not None
 
 
 def script_of(text: str) -> str:
@@ -389,52 +647,64 @@ def script_of(text: str) -> str:
     return max(counts, key=counts.get) if counts else ""
 
 
-def names_language(text: str, code: str) -> bool:
+def names_language(text: str, code: str, langs: dict = LANGS) -> bool:
     lowered = unicodedata.normalize("NFC", str(text)).lower()
-    return any(name.strip().lower() in lowered for name in LANGS[code]["names"].split(",") if name.strip())
+    return any(name.strip().lower() in lowered for name in langs[code]["names"].split(",") if name.strip())
 
 
-def refuses_language(a: dict, code: str, text: str) -> bool:
+def language_named_alone(text: str, langs: dict) -> str | None:
+    """The language whose name is the whole turn ("中文", "English."), or None."""
+    bare = unicodedata.normalize("NFC", str(text)).strip(WORD_EDGES + string.whitespace + CJK_PUNCTUATION).lower()
+    for code, lang in langs.items():
+        if any(bare == name.strip().lower() for name in lang["names"].split(",") if name.strip()):
+            return code
+    return None
+
+
+def refuses_language(a: dict, code: str, text: str, langs: dict = LANGS) -> bool:
     # A refusal must also outscore any request for the same language: asking for a language while saying
     # you can't follow the agent scores both, and the request is what the caller means.
     refusal = a.get(f"refuses_{code}", 0)
     request = max(a.get(f"wants_{code}", 0), a.get(f"selects_{code}", 0))
-    return refusal >= REFUSAL_MIN and refusal >= request and names_language(text, code)
+    return refusal >= REFUSAL_MIN and refusal >= request and names_language(text, code, langs)
 
 
 def data_tokens(text: str) -> tuple[int, int]:
     """(data words, words). Words split on spaces so Indic vowel signs and "don't" stay whole. A digit group
-    weighs up to two spoken words: "98765" outweighs one word, while a year like "2027" stays two."""
+    weighs up to two spoken words: "98765" outweighs one word, while a year like "2027" stays two. Chinese has
+    no spaces, so a run with Chinese characters is weighed character by character."""
     hits = total = 0
     for token in str(text).split():
         token = token.strip(WORD_EDGES)
         if not token:
             continue
-        digits = min(sum(ch.isdigit() for ch in token), 2)
-        if digits:
-            hits += digits
-            total += digits
-            continue
-        total += 1
-        spelled_letter = len(token) == 1 and token.isascii() and token.isalpha() and token not in ("I", "a")
-        hits += token.lower() in NUMBER_WORDS or spelled_letter
+        for piece in word_tokens(token) if HAN_CHARACTER.search(token) else [token]:
+            digits = min(sum(ch.isdigit() for ch in piece), 2)
+            if digits:
+                hits += digits
+                total += digits
+                continue
+            total += 1
+            spelled_letter = len(piece) == 1 and piece.isascii() and piece.isalpha() and piece not in ("I", "a")
+            hits += piece.lower() in NUMBER_WORDS or spelled_letter or piece in CHINESE_NUMBER_CHARACTERS
     return hits, total
 
 
 def build_jev_request(model_id: str, transcript: str, labels: list) -> dict:
     # State is the transcript only: TypeSafe documents that extra context distracts Jev.
+    profile = profile_for(labels) or INDIAN_PROFILE
     questions = {
-        "language": LANGUAGE_QUESTION,
-        "has_clause": HAS_CLAUSE,
-        "filler_only": FILLER_ONLY,
-        "data_readout": DATA_READOUT,
+        "language": profile.language_question,
+        "has_clause": profile.has_clause,
+        "filler_only": profile.filler_only,
+        "data_readout": profile.data_readout,
     }
-    if script_of(transcript) == "devanagari":
+    if profile is INDIAN_PROFILE and script_of(transcript) == "devanagari":
         questions["hindi_or_marathi"] = HINDI_OR_MARATHI
-    questions["english_frame"] = ENGLISH_FRAME
+    questions["english_frame"] = profile.english_frame
     for code in dict.fromkeys(jev_code(label) for label in labels):
-        questions[f"wants_{code}"] = _wants_question(code)
-        questions[f"refuses_{code}"] = _refuses_question(code)
+        questions[f"wants_{code}"] = _wants_question(code, profile.langs)
+        questions[f"refuses_{code}"] = _refuses_question(code, profile.langs)
     return {"model": model_id, "state": {"turn": {"transcript": transcript}}, "questions": questions}
 
 
@@ -443,22 +713,49 @@ def build_jev_explicit_request(
 ) -> dict:
     # Explicit requests hinge on the agent's question and on short replies the unbiased recognizer
     # can garble, so this state carries both transcripts and the agent turn.
+    profile = profile_for(labels) or INDIAN_PROFILE
     codes = list(dict.fromkeys(jev_code(label) for label in labels))
-    questions = {"language": LANGUAGE_QUESTION, "english_frame": ENGLISH_FRAME}
-    if script_of(transcript) == "devanagari":
+    questions = {"language": profile.language_question, "english_frame": profile.english_frame}
+    if profile is INDIAN_PROFILE and script_of(transcript) == "devanagari":
         questions["hindi_or_marathi"] = HINDI_OR_MARATHI
     turn = {"transcript": transcript, "live_transcript": live_transcript}
     state = {"turn": turn}
     if agent_turn:
         state["agent_turn"] = agent_turn
-        questions["agent_offer"] = _agent_offer_question(codes)
-        questions["says_yes"] = SAYS_YES
+        questions["agent_offer"] = _agent_offer_question(codes, profile.langs)
+        questions["says_yes"] = profile.says_yes
     for code in codes:
-        questions[f"wants_{code}"] = _explicit_wants_question(code)
-        questions[f"refuses_{code}"] = _reading_both(_refuses_question(code))
+        questions[f"wants_{code}"] = _explicit_wants_question(code, profile.langs)
+        questions[f"refuses_{code}"] = _reading_both(_refuses_question(code, profile.langs))
         if agent_turn:
-            questions[f"selects_{code}"] = _selects_question(code)
+            questions[f"selects_{code}"] = _selects_question(code, profile.langs)
     return {"model": model_id, "state": state, "questions": questions}
+
+
+def build_jev_chat_request(
+    model_id: str, message: str, labels: list, explicit_only: bool = False, agent_turn: str = ""
+) -> dict:
+    """The voice request for a customer's typed chat message, with the language questions tuned for typed text.
+    The message is the only evidence, so it fills both transcripts the explicit request reads."""
+    if explicit_only:
+        payload = build_jev_explicit_request(model_id, message, message, agent_turn, labels)
+    else:
+        payload = build_jev_request(model_id, message, labels)
+    profile = profile_for(labels) or INDIAN_PROFILE
+    questions = payload["questions"]
+    # Every chat decision weighs substance, so a bare "ok" changes neither the language nor the script.
+    questions["has_clause"] = profile.has_clause
+    questions["filler_only"] = profile.filler_only
+    if profile is INDIAN_PROFILE:
+        questions["language"] = CHAT_LANGUAGE_QUESTION
+        questions["english_frame"] = CHAT_ENGLISH_FRAME
+        script = script_of(message)
+        codes = {jev_code(label) for label in labels}
+        # Typed Marathi is mostly in English letters; ask there only when the agent has both, since a wrong
+        # Marathi answer on romanised Hindi would otherwise keep a Hindi-only agent's chat in English.
+        if script == "devanagari" or (script == "latin" and {"hi", "mr"} <= codes):
+            questions["hindi_or_marathi"] = CHAT_HINDI_OR_MARATHI
+    return payload
 
 
 def flatten_answers(answers: dict) -> dict:
@@ -476,8 +773,8 @@ def flatten_answers(answers: dict) -> dict:
     return flat
 
 
-def _confusable(a: str, b: str) -> bool:
-    return b in SIBLINGS.get(a, "").split(", ") or a in SIBLINGS.get(b, "").split(", ")
+def _confusable(a: str, b: str, siblings: dict = SIBLINGS) -> bool:
+    return b in siblings.get(a, "").split(", ") or a in siblings.get(b, "").split(", ")
 
 
 def _recent_after_last_switch(recent_turns) -> list:
@@ -498,14 +795,15 @@ def _probability(choice: dict) -> float:
     return choice["probabilities"].get(choice["choice"], choice["confidence"])
 
 
-def _spoken_language(a: dict, transcript: str) -> tuple:
+def _spoken_language(a: dict, transcript: str, profile: JevProfile = INDIAN_PROFILE) -> tuple:
     """Jev's language answer, corrected by the English-frame check, the transcript's script and Hindi vs Marathi."""
     lang, lang_p = a["language"]["choice"], _probability(a["language"])
     script = script_of(transcript)
+    langs, script_to_lang = profile.langs, profile.script_to_lang
     if a.get("english_frame", 0) >= ENGLISH_FRAME_MIN:
         lang, lang_p = "en", a["english_frame"]
-    elif lang in LANGS and lang != "en" and script in SCRIPT_TO_LANG and LANGS[lang]["script"] != script:
-        lang = SCRIPT_TO_LANG[script]
+    elif lang in langs and lang != "en" and script in script_to_lang and langs[lang]["script"] != script:
+        lang = script_to_lang[script]
     if lang in ("hi", "mr") and "hindi_or_marathi" in a:
         lang, lang_p = a["hindi_or_marathi"]["choice"], _probability(a["hindi_or_marathi"])
     return lang, lang_p
@@ -518,11 +816,13 @@ def decide_from_answers(
     label_of = {jev_code(label): label for label in labels}
     active = jev_code(active_label)
     supported = list(label_of)
-    lang, lang_p = _spoken_language(a, transcript)
+    profile = profile_for(labels) or INDIAN_PROFILE
+    langs = profile.langs
+    lang, lang_p = _spoken_language(a, transcript, profile)
     detected = label_of.get(lang, lang) if lang != "other" else ""
 
     def refused(code):
-        return refuses_language(a, code, transcript)
+        return refuses_language(a, code, transcript, langs)
 
     note = ""
 
@@ -542,14 +842,20 @@ def decide_from_answers(
     if (total and hits / total >= 0.5) or jev_readout:
         return out(None, 0, False, "number or code readout, stay")
 
+    named = language_named_alone(transcript, langs) if profile.language_name_alone_is_request else None
+    if named in supported:
+        if named == active:
+            return out(None, 0, False, f"named {langs[named]['name']}, already active")
+        return out(named, LANGUAGE_NAME_ALONE_CONFIDENCE, True, f"caller named {langs[named]['name']}")
+
     def counts(code):
         # A request that names no language must be strong: Jev scores false ones (a bare acknowledgement) at
         # 0.5-0.8, and real ones whose case ending our name lists miss at 0.94 and up.
-        return names_language(transcript, code) or a[f"wants_{code}"] >= UNNAMED_REQUEST_MIN
+        return names_language(transcript, code, langs) or a[f"wants_{code}"] >= UNNAMED_REQUEST_MIN
 
     candidates = {code: a[f"wants_{code}"] for code in supported if not refused(code)}
     wants = {code: score for code, score in candidates.items() if counts(code)}
-    ignored = [LANGS[code]["name"] for code, score in candidates.items() if score >= REQUEST_MIN and code not in wants]
+    ignored = [langs[code]["name"] for code, score in candidates.items() if score >= REQUEST_MIN and code not in wants]
     if ignored:
         note = f" (ignored an unnamed request for {', '.join(ignored)})"
     if wants and max(wants.values()) >= REQUEST_MIN:
@@ -557,8 +863,15 @@ def decide_from_answers(
         if target == active:
             return out(None, 0, False, f"asked for {target}, already active")
         if wants[target] >= SWITCH_MIN:
-            return out(target, wants[target], True, f"caller asked for {LANGS[target]['name']}")
-        note += f" (request for {LANGS[target]['name']} below {SWITCH_MIN})"
+            return out(target, wants[target], True, f"caller asked for {langs[target]['name']}")
+        note += f" (request for {langs[target]['name']} below {SWITCH_MIN})"
+
+    others = [code for code in supported if code != active]
+    if profile.refusing_active_language_switches and len(others) == 1 and refused(active):
+        # refused() already needs the language named and a refusal that outscores any request for it, so it
+        # clears the switch bar however unsure Jev is about a soft one like 我中文不好.
+        confidence = max(a[f"refuses_{active}"], SWITCH_MIN)
+        return out(others[0], confidence, True, f"caller can't follow {langs[active]['name']}")
 
     if lang == active:
         acknowledgement = a["filler_only"] >= SUBSTANTIVE_MIN
@@ -566,9 +879,9 @@ def decide_from_answers(
     if lang == "other":
         return out(None, 0, False, "language unclear, stay")
     if lang not in supported:
-        return out(None, 0, False, f"{LANGS[lang]['name']} not supported, stay")
+        return out(None, 0, False, f"{langs[lang]['name']} not supported, stay")
     if refused(lang):
-        return out(None, 0, False, f"caller refused {LANGS[lang]['name']}")
+        return out(None, 0, False, f"caller refused {langs[lang]['name']}")
 
     recent = _recent_after_last_switch(recent_turns)
     live = (live_transcript or "").strip()
@@ -576,9 +889,9 @@ def decide_from_answers(
     # Rule 4a covers siblings the detector confuses; English after Hindi turns is a real change of language.
     if (
         len(tags) >= 2
-        and all(code == active or _confusable(code, active) for code in tags | {lang})
+        and all(code == active or _confusable(code, active, profile.siblings) for code in tags | {lang})
         and len(live.split()) >= 2
-        and script_of(live) == LANGS[active]["script"]
+        and script_of(live) == langs[active]["script"]
     ):
         return out(None, 0, False, "tags unstable, live transcript stable, stay")
 
@@ -587,10 +900,10 @@ def decide_from_answers(
     if substantive < SUBSTANTIVE_MIN:
         return out(None, 0, False, "filler or borrowed word, stay")
     if sum(1 for code, seconds in recent if code == lang and seconds >= DRIFT_MIN_SECONDS) >= DRIFT_MIN_TURNS:
-        return out(lang, lang_p, False, f"sustained {LANGS[lang]['name']} across turns")
+        return out(lang, lang_p, False, f"sustained {langs[lang]['name']} across turns")
 
     # Discounted by substance: a certain language still needs substantive >= 0.7 to clear bolna's 0.7 bar.
-    return out(lang, lang_p * substantive, False, f"caller speaking {LANGS[lang]['name']}")
+    return out(lang, lang_p * substantive, False, f"caller speaking {langs[lang]['name']}")
 
 
 def decide_explicit_from_answers(
@@ -599,11 +912,13 @@ def decide_explicit_from_answers(
     """Explicit-only contract: switch only on a request, a capability question, or an answer to the agent's
     language question; the language being spoken never switches. Fills request_status / request_source."""
     label_of = {jev_code(label): label for label in labels}
-    lang, lang_p = _spoken_language(a, transcript)
+    profile = profile_for(labels) or INDIAN_PROFILE
+    langs = profile.langs
+    lang, lang_p = _spoken_language(a, transcript, profile)
     heard = f"{transcript} {live_transcript or ''}"
 
     def refused(code):
-        return refuses_language(a, code, heard)
+        return refuses_language(a, code, heard, langs)
 
     def scored(prefix, minimum):
         return {c: a[f"{prefix}_{c}"] for c in label_of if a.get(f"{prefix}_{c}", 0) >= minimum and not refused(c)}
@@ -620,7 +935,7 @@ def decide_explicit_from_answers(
         picked = {
             c: s
             for c, s in scored("wants", REQUEST_MIN).items()
-            if names_language(heard, c) or s >= UNNAMED_REQUEST_MIN
+            if names_language(heard, c, langs) or s >= UNNAMED_REQUEST_MIN
         }
         source = "direct_request" if picked else "none"
 
@@ -646,7 +961,7 @@ def decide_explicit_from_answers(
     if len(ranked) > 1 and ranked[0][1] - ranked[1][1] < CLEAR_MARGIN:
         return out("ambiguous", why="more than one language named")
     code, score = ranked[0]
-    name = LANGS[code]["name"]
+    name = langs[code]["name"]
     if code == jev_code(active_label):
         return out("already_active", code, why=f"asked for {name}, already active")
     verb = "chose" if source == "agent_prompted_selection" else "asked for"
@@ -756,6 +1071,42 @@ class JevLanguageSwitcher(LanguageSwitcher):
         self._log_response(result, log_meta, start_time)
         return result
 
+    async def decide_chat(
+        self, message: str, active_label: str, recent_turns: list | None = None, last_agent_turn: str | None = None
+    ) -> dict | None:
+        """Judge a customer's typed chat message. Chats run on Jev only: a failure returns None and keeps the
+        current language, and never moves the chat to the default LLM judge."""
+        text = (message or "").strip()
+        if not text:
+            return None
+        self.last_usage = None
+        agent_turn = (last_agent_turn or "").strip() if self.explicit_only else ""
+        payload = build_jev_chat_request(
+            self._jev_model_id, text, self.available_labels, self.explicit_only, agent_turn
+        )
+        start_time = time.time()
+        log_meta = self._log_request(text, start_time, {"agent_turn": agent_turn} if agent_turn else None)
+        try:
+            body = await self._post(payload)
+            self._tally_usage(body.get("usage"))
+            answers = flatten_answers(body["answers"])
+            if self.explicit_only:
+                result = decide_explicit_from_answers(answers, text, text, active_label, self.available_labels)
+            else:
+                result = decide_from_answers(answers, text, "", active_label, self.available_labels, recent_turns)
+            result["substance"] = round((answers["has_clause"] + 1 - answers["filler_only"]) / 2, 3)
+        except asyncio.CancelledError:
+            self._log_response({"error": "cancelled"}, log_meta, start_time)
+            raise
+        except Exception as e:
+            logger.error(f"JevLanguageSwitcher chat decision error: {e}")
+            self._log_response({"error": str(e)}, log_meta, start_time)
+            return None
+        self.latency_ms = (time.time() - start_time) * 1000
+        logger.info(f"JevLanguageSwitcher chat decision: {result} (latency_ms={self.latency_ms:.0f})")
+        self._log_response(result, log_meta, start_time)
+        return result
+
     def _note_failure(self):
         if self._runtime_fallback_done:
             return super()._note_failure()
@@ -783,12 +1134,13 @@ class JevLanguageSwitcher(LanguageSwitcher):
 
 
 def build_language_switcher(available_labels, run_id=None, model=None, explicit_only=False):
-    """Jev judge for a `typesafe/` model on an agent whose languages are all in LANGS; else the LLM judge."""
+    """Jev judge for a `typesafe/` model on an agent whose languages all belong to one family (Indian or
+    Mandarin); else the LLM judge."""
     if model and model.startswith(JEV_MODEL_PREFIX):
         if not os.getenv("TYPESAFE_API_KEY", "").strip():
             reason = "TYPESAFE_API_KEY not set"
         elif not supports_labels(available_labels):
-            reason = f"labels {list(available_labels or [])} outside {sorted(LANGS)}"
+            reason = f"labels {list(available_labels or [])} not all in one language family"
         else:
             return JevLanguageSwitcher(available_labels, run_id=run_id, model=model, explicit_only=explicit_only)
         logger.warning(f"Jev judge '{model}' not used ({reason}) — using the default LLM judge")

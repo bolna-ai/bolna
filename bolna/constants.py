@@ -35,6 +35,9 @@ SMALLEST_MAX_KEYWORDS = 100
 
 SARVAM_MAX_KEYTERMS = 50
 SARVAM_MAX_KEYTERM_CHARACTERS = 64
+# Brings Sarvam's speech end in line with Deepgram's: END_SPEECH arrival lands ~125 ms (median) after Deepgram's
+# last-word end. Both run later than the speech end found in the recording (medians 233 ms and 108 ms).
+SARVAM_END_SPEECH_DELAY_MS = 120
 
 # Beyond this a phrase list costs Azure accuracy and latency rather than buying either.
 AZURE_MAX_PHRASES = 2000
@@ -96,6 +99,10 @@ DEFAULT_MAX_SILENCE_REPEATS = 2
 # no error, it just hangs - force it to fail after this many seconds and hang up, instead of
 # leaving the call stuck forever. BOLNA-2563.
 LLM_GENERATION_TIMEOUT_S = 60.0
+# A conversation turn that sends nothing for this long is re-issued once, or moved to the agent's
+# next fallback model. Sits above the healthy first-token tail of every model it is armed for; the
+# LLM_FIRST_CHUNK_TIMEOUT_S env overrides it and 0 turns it off.
+LLM_FIRST_CHUNK_TIMEOUT_S = 3.0
 
 # LLM-driven language-switch defaults, all overridable by the matching LANGUAGE_SWITCH_* env.
 # Read via os.getenv(..., CONSTANT) at call time, never frozen at import (load_dotenv runs later).
@@ -139,6 +146,8 @@ STUCK_AUDIO_GATE_RELEASE_S = 2.0
 S2S_STREAM_SID_TIMEOUT_S = 12.0
 # How long an armed goodbye gets before the call is closed without it.
 S2S_GOODBYE_TIMEOUT_S = 10.0
+# How long a transfer waits for the model to speak its hold line before handing the call off.
+S2S_HOLD_LINE_TIMEOUT_S = 10.0
 
 # Soniox real-time STT
 SONIOX_WEBSOCKET_HOST = "stt-rt.soniox.com"
@@ -156,7 +165,19 @@ SONIOX_FINALIZE_DISCARD_S = 3.0
 # Hinted for multilingual auto-detect: Soniox identifies and code-switches across these in one
 # stream; hinting the relevant set sharpens accuracy over fully-open auto. No real-time as/od.
 SONIOX_DEFAULT_MULTILINGUAL_HINTS = ["en", "hi", "ta", "te", "kn", "ml", "mr", "bn", "gu", "pa", "ur"]
+# Languages Soniox accepts as hints (docs.soniox.com supported languages); any other hint is a 400.
+SONIOX_HINT_LANGUAGES = frozenset(
+    {
+        "af", "sq", "ar", "az", "eu", "be", "bn", "bs", "bg", "ca", "zh", "hr", "cs", "da", "nl", "en", "et", "fi",
+        "fr", "gl", "de", "el", "gu", "he", "hi", "hu", "id", "it", "ja", "kn", "kk", "ko", "lv", "lt", "mk", "ms",
+        "ml", "mr", "no", "fa", "pl", "pt", "pa", "ro", "ru", "sr", "sk", "sl", "es", "sw", "sv", "tl", "ta", "te",
+        "th", "tr", "uk", "ur", "vi", "cy",
+    }
+)  # fmt: skip
 SONIOX_AUTO_LANGUAGE_VALUES = {"", "multi", "auto", "multilingual", "unknown"}
+# CJK Unified Ideographs and Extension A. Chinese has no spaces between words, so word counts treat
+# each of these characters as a word.
+HAN_CHARACTER_RANGES = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF))
 
 # How each provider words a moderation rejection: OpenAI says "content policy", Azure says
 # "content management policy" and carries code content_filter.
@@ -315,6 +336,7 @@ LANGUAGE_NAMES = {
     "th": "Thai",
     "vi": "Vietnamese",
     "od": "Odia",
+    "zh": "Mandarin Chinese",
 }
 
 # Request fields the pipeline owns; a custom LLM's extra_body may not override them.
@@ -586,6 +608,25 @@ def default_reasoning_effort(model: str) -> str:
     if not supported or RE.MINIMAL in supported:
         return RE.MINIMAL.value
     return supported[0].value
+
+
+# Providers whose router reaches the Responses API, where a reasoning model thinks before it calls a tool. That
+# path skips `_route_completion`, so a provider that overrides it (Azure's overflow) does not belong here as is.
+ROUTING_THINKING_PROVIDERS = frozenset({LLMProvider.OPENAI.value})
+
+# Reasoning a router on the Responses API may write before its call, allowed on top of the routing cap.
+ROUTING_REASONING_ALLOWANCE = 4096
+
+
+def routes_thinking_on_responses(model: str, provider: str) -> bool:
+    """Whether a router on this model thinks on the Responses API: one that would otherwise route with no reasoning."""
+    lowest_effort = default_reasoning_effort(canonical_model(model))
+    return provider in ROUTING_THINKING_PROVIDERS and lowest_effort == RE.NONE.value
+
+
+def default_routing_reasoning_effort(model: str, provider: str) -> str:
+    """Low where the router thinks before it picks an edge; elsewhere the model's lowest-latency effort."""
+    return RE.LOW.value if routes_thinking_on_responses(model, provider) else default_reasoning_effort(model)
 
 
 GEMINI_THINKING_LEVEL_MAP = {

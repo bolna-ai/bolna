@@ -1,9 +1,18 @@
+import os
+
+from bolna.constants import LLM_FIRST_CHUNK_TIMEOUT_S
 from bolna.helpers.logger_config import configure_logger
+from .first_chunk_deadline import FirstChunkTimeout, read_first_chunk
 
 logger = configure_logger(__name__)
 
 
 class BaseLLM:
+    # Seconds a turn's stream may send nothing before it is re-issued; None waits indefinitely.
+    _first_chunk_timeout_s = None
+    # In a fallback chain a silent turn moves to the next model instead of being re-issued on this one.
+    _reissues_silent_turn = True
+
     def __init__(self, max_tokens=100, buffer_size=40):
         self.buffer_size = buffer_size
         self.max_tokens = max_tokens
@@ -23,6 +32,44 @@ class BaseLLM:
         None when the model emitted no tool call. Overridden per provider.
         """
         raise NotImplementedError(f"{type(self).__name__} does not support graph routing")
+
+    def fail_fast(self):
+        """Stop retrying a failed request in place: a fallback model serves the turn instead."""
+        self._reissues_silent_turn = False
+
+    def _init_first_chunk_deadline(self):
+        """Arm the first-chunk deadline from LLM_FIRST_CHUNK_TIMEOUT_S; 0 leaves it off."""
+        timeout_s = float(os.getenv("LLM_FIRST_CHUNK_TIMEOUT_S", str(LLM_FIRST_CHUNK_TIMEOUT_S)))
+        if timeout_s > 0:
+            self._first_chunk_timeout_s = timeout_s
+
+    async def _open_stream_with_deadline(self, open_stream, reissue, meta_info, has_output, has_spare=None):
+        """open_stream(), or reissue() once when it sends no model output within the first-chunk deadline.
+
+        In a fallback chain the FirstChunkTimeout is raised instead, so the chain moves the turn to its next model,
+        unless has_spare() says reissue() still has another deployment of this model to send it to.
+        """
+        if not self._first_chunk_timeout_s:
+            return await open_stream()
+        try:
+            return await read_first_chunk(open_stream, self._first_chunk_timeout_s, has_output)
+        except FirstChunkTimeout as e:
+            if not (self._reissues_silent_turn or (has_spare is not None and has_spare())):
+                raise
+            logger.warning(
+                f"LLM sent no output within {self._first_chunk_timeout_s}s, re-issuing the turn "
+                f"model={getattr(self, 'model', None)} run_id={getattr(self, 'run_id', None)}"
+            )
+            if isinstance(meta_info, dict):
+                meta_info.setdefault("_non_fatal_errors", []).append(
+                    {
+                        "error_type": "first_chunk_timeout",
+                        "error": str(e),
+                        "model": getattr(self, "model", None),
+                        "reissued": True,
+                    }
+                )
+        return await reissue()
 
     def invalidate_response_chain(self):
         """Reset stateful response chaining (e.g., previous_response_id).

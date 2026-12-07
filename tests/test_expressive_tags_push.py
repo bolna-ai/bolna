@@ -174,7 +174,11 @@ def test_every_language_voice_gets_the_agents_setting(monkeypatch):
     tm = MagicMock()
     tm.turn_based_conversation, tm.is_web_based_call, tm.enforce_streaming = False, False, True
     tm.kwargs, tm.provider_api_keys, tm.language_switcher = {}, {}, None
-    tm._TaskManager__pool_leg_kwargs = tmmod.TaskManager._TaskManager__pool_leg_kwargs.__get__(tm, tmmod.TaskManager)
+    tm.unhealthy_providers = {}
+    for name in ("pool_leg_kwargs", "start_on_healthy", "build_synthesizer_leg", "synthesizer_fallback_entries"):
+        bound = getattr(tmmod.TaskManager, f"_TaskManager__{name}").__get__(tm, tmmod.TaskManager)
+        setattr(tm, f"_TaskManager__{name}", bound)
+    tm._TaskManager__plays_at_web_rate = MagicMock(return_value=False)
     tm._TaskManager__language_switch_enabled = MagicMock(return_value=False)
     tm.task_config = {
         "tools_config": {

@@ -27,6 +27,8 @@ SESSION_READY = ("transcription_session.updated", "session.updated")
 class RealtimeTranscriber(BaseTranscriber):
     CONNECT_TIMEOUT_S = 10.0
     STUCK_TURN_S = 4.0
+    # The server's end-of-turn silence when a session sets none; STUCK_TURN_S was sized for it.
+    SERVER_SILENCE_MS = 500
     EOS_DRAIN_S = 5.0
     # Read by task_manager: this transcriber starts speculative replies.
     eager_end_of_turn = True
@@ -53,6 +55,11 @@ class RealtimeTranscriber(BaseTranscriber):
         self.sampling_rate = int(sampling_rate)
         self.url = os.getenv("REALTIME_TRANSCRIBER_URL", "").replace("{model}", model)
         self.api_key = kwargs.get("transcriber_key") or os.getenv("REALTIME_TRANSCRIBER_KEY", "")
+        # Only the provider-specific setting: the generic `vad_threshold` defaults to 0.5 for every agent.
+        bolna_config = kwargs.get("bolna_config") or {}
+        self.vad_threshold = bolna_config.get("vad_threshold")
+        # Likewise only `bolna_config`: an agent's generic `endpointing` is tuned for other providers.
+        self.silence_duration_ms = bolna_config.get("silence_duration_ms")
         self.transcriber_output_queue = output_queue
         if telephony_provider in TelephonyProvider.telephony_values():
             self.encoding = "mulaw" if telephony_provider in TelephonyProvider.mulaw_values() else "linear16"
@@ -74,8 +81,13 @@ class RealtimeTranscriber(BaseTranscriber):
 
     def session_update(self) -> dict:
         audio_format = {"type": "audio/pcmu" if self.encoding == "mulaw" else "audio/pcm", "rate": self.sampling_rate}
-        # No silence_duration_ms: the server's evaluated end-of-turn silence applies, never an agent's endpointing.
         turn_detection = {"type": "server_vad", "eager_end_of_turn": self.eager_end_of_turn}
+        # Unset keeps the server's evaluated threshold and end-of-turn silence (500 ms); an agent's generic
+        # `endpointing` never changes them.
+        if self.vad_threshold is not None:
+            turn_detection["threshold"] = self.vad_threshold
+        if self.silence_duration_ms is not None:
+            turn_detection["silence_duration_ms"] = self.silence_duration_ms
         audio_input = {
             "format": audio_format,
             "transcription": {"model": self.model, "language": self.language},
@@ -280,14 +292,21 @@ class RealtimeTranscriber(BaseTranscriber):
             for packet in self.handle_event(event):
                 yield packet
 
+    @property
+    def stuck_turn_s(self) -> float:
+        """How long a stopped turn may wait for the server's final. The clock starts at the eager end of turn, ~100 ms
+        into the silence, so a longer end-of-turn silence than the server's default gets that much more time."""
+        extra_ms = max(0, (self.silence_duration_ms or self.SERVER_SILENCE_MS) - self.SERVER_SILENCE_MS)
+        return self.STUCK_TURN_S + extra_ms / 1000
+
     async def _watch_turns(self):
         """Release a turn the server never settled, so a speculative reply never waits on it."""
         while True:
             await asyncio.sleep(0.25)
             now = time.time()
             for item_id, item in list(self.items.items()):
-                if item["stopped_at"] is not None and now - item["stopped_at"] > self.STUCK_TURN_S:
-                    logger.warning(f"Realtime turn {item['turn_id']} not settled after {self.STUCK_TURN_S}s")
+                if item["stopped_at"] is not None and now - item["stopped_at"] > self.stuck_turn_s:
+                    logger.warning(f"Realtime turn {item['turn_id']} not settled after {self.stuck_turn_s}s")
                     packets = []
                     if item["eager"] is not None:
                         packets.append(create_ws_data_packet({"type": "turn_resumed"}, self.meta_info))

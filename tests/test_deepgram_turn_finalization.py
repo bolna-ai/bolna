@@ -487,3 +487,45 @@ def test_a_final_that_moves_the_first_word_earlier_still_lets_its_utterance_end_
     )
 
     assert _transcripts(packets) == [" ten", " yes"]
+
+
+STREAM_START_MS = 1_000_000.0
+
+
+def nova_with_sent_audio(output_queue, seconds=20.0):
+    """A transcriber that has sent `seconds` of audio in 0.1 s frames, so word times map to wall time."""
+    t = _make_nova(output_queue=output_queue)
+    for index in range(round(seconds / 0.1)):
+        t.record_audio_frame(0.1, STREAM_START_MS + (index + 1) * 100)
+    return t
+
+
+def force_finalized_packet_after_a_finished_turn(stalled_frame):
+    """A turn ends on speech_final, then the next one stalls in `stalled_frame` and is force-finalized."""
+    q = asyncio.Queue()
+    t = nova_with_sent_audio(q)
+
+    async def scenario():
+        await _drain(t, [_spoken("hello who is this", 1.0, 3.0, is_final=True, speech_final=True)])
+        while not q.empty():
+            q.get_nowait()
+        await _drain(t, [stalled_frame])
+        await t._force_finalize_utterance()
+
+    asyncio.run(scenario())
+    return t, q.get_nowait()
+
+
+def test_a_force_finalized_turn_ends_where_its_own_words_end():
+    t, packet = force_finalized_packet_after_a_finished_turn(_spoken("actually never mind", 10.0, 12.0))
+
+    assert packet["data"]["force_finalized"] is True
+    assert packet["meta_info"]["user_stop_ts_wall"] == STREAM_START_MS / 1000 + 12.0
+    assert packet["meta_info"]["user_stop_offset_ms"] == round(t.interim_timeout * 1000)
+
+
+def test_a_force_finalized_turn_without_word_times_does_not_keep_the_previous_turns_end():
+    t, packet = force_finalized_packet_after_a_finished_turn(_results("actually never mind", start=10.0))
+
+    assert packet["data"]["force_finalized"] is True
+    assert packet["meta_info"]["user_stop_ts_wall"] is None

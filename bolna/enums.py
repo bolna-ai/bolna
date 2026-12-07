@@ -135,6 +135,18 @@ class LLMProvider(str, Enum):
         return [provider.value for provider in cls]
 
 
+class DecisionProvider(str, Enum):
+    """Decision-model APIs: they answer a choice question with one of its choices instead of text."""
+
+    TYPESAFE = "typesafe"
+    OPENAI_DECISIONS = "openai-decisions"
+    GEMINI_DECISIONS = "gemini-decisions"
+
+    @classmethod
+    def all_values(cls):
+        return [provider.value for provider in cls]
+
+
 class ReasoningEffort(str, Enum):
     NONE = "none"
     MINIMAL = "minimal"
@@ -231,9 +243,41 @@ class HangupReason(str, Enum):
         return [r.value for r in cls]
 
 
+class ChatFirstTurn(str, Enum):
+    """How a text chat opens: the welcome template, a reply written by the LLM, or nothing until the customer writes."""
+
+    WELCOME = "welcome"
+    LLM = "llm"
+    NONE = "none"
+
+
+class ReplyScript(str, Enum):
+    """How a chat reply writes a non-English language: in its own script, or in English letters (Hinglish and the
+    like). It mirrors the customer's latest message."""
+
+    NATIVE = "native"
+    ROMAN = "roman"
+
+
+class FallbackComponent(str, Enum):
+    """The parts of a call that run on a provider and can move to a fallback."""
+
+    LLM = "llm"
+    TRANSCRIBER = "transcriber"
+    SYNTHESIZER = "synthesizer"
+
+
+class FallbackReason(str, Enum):
+    """Why a component moved off a provider; an LLM failure is named by its HTTP status or error type instead."""
+
+    PROVIDER_UNHEALTHY = "provider_unhealthy"
+    CONNECTION_ERROR = "connection_error"
+
+
 class LogComponent(str, Enum):
     """Enum for CSV trace log component types."""
 
+    CHAT_MESSAGE = "chat_message"
     ERROR = "error"
     FUNCTION_CALL = "function_call"
     GRAPH_ROUTING = "graph_routing"
@@ -266,6 +310,7 @@ _DISPLAY_NAMES = {
     LogComponent.LLM_LANGUAGE_SWITCH: "LLM language switch",
     LogComponent.FUNCTION_CALL: "Function call",
     LogComponent.GRAPH_ROUTING: "Graph routing",
+    LogComponent.CHAT_MESSAGE: "Customer message",
 }
 
 

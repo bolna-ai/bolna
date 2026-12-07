@@ -5,17 +5,18 @@ from typing import Optional
 
 from openai import BadRequestError, APIError
 
-from bolna.constants import IS_USER_ONLINE_MESSAGE, is_reasoning_model
-from bolna.enums import ChatRole, ResponseStreamEvent, ResponseItemType, LogComponent, LogDirection
+from bolna.constants import IS_USER_ONLINE_MESSAGE, ROUTING_REASONING_ALLOWANCE, is_reasoning_model
+from bolna.enums import ChatRole, ReasoningEffort, ResponseStreamEvent, ResponseItemType, LogComponent, LogDirection
 from bolna.helpers.utils import (
     convert_to_request_log,
     compute_function_pre_call_message,
     now_ms,
     SERVER_OWNED_CALL_IDENTIFIERS,
 )
+from .first_chunk_deadline import responses_event_has_output
 from .llm import BaseLLM
 from .message_models import MessageFormatAdapter, strip_internal_keys
-from .routing_stream import read_routing_stream
+from .routing_stream import read_routing_stream, responses_as_chat_chunks
 from .schema_forced_tool_call import force_tools_by_schema
 from .types import APIParams, LLMStreamChunk, LatencyData, FunctionCallPayload
 from bolna.helpers.function_calling_helpers import record_unresolved_tool_call, redacted_url, resolve_tool_name
@@ -87,6 +88,9 @@ class OpenAICompatibleLLM(BaseLLM):
 
     # Set by subclasses whose backend cannot force tool_choice (SCHEMA_FORCED_TOOL_PROVIDERS).
     _forces_tools_by_schema = False
+
+    # Set by subclasses whose router thinks on the Responses API (routes_thinking_on_responses).
+    _routes_on_responses = False
 
     # The system prompt the Responses chain was built on; None until a request records one.
     _chain_system_prompt = None
@@ -301,6 +305,11 @@ class OpenAICompatibleLLM(BaseLLM):
 
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
 
+    def _init_first_chunk_deadline(self):
+        """Reasoning models think before their first chunk, so they never get the deadline."""
+        if not is_reasoning_model(self.model_family):
+            super()._init_first_chunk_deadline()
+
     def _init_responses_api(self, use_responses_api: bool = False, compact_threshold: Optional[int] = None):
         self.use_responses_api = use_responses_api
         self.previous_response_id = None
@@ -308,6 +317,13 @@ class OpenAICompatibleLLM(BaseLLM):
         self._pending_call_ids: set[str] = set()
         self.compact_threshold = compact_threshold
         self._interruption_hint: Optional[str] = None
+
+    def fail_fast(self):
+        super().fail_fast()
+        for name in ("async_client", "_responses_api_client"):
+            client = getattr(self, name, None)
+            if client is not None:
+                setattr(self, name, client.with_options(max_retries=0))
 
     @property
     def _responses_client(self):
@@ -415,15 +431,37 @@ class OpenAICompatibleLLM(BaseLLM):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if self._routes_on_responses and model_args.get("reasoning_effort") not in (None, ReasoningEffort.NONE.value):
+            return await read_routing_stream(await self._route_responses(model_args), parsed_tools)
         if "reasoning_effort" in model_args:  # gpt-5 family fixes temperature, so leave it unset
             model_args.pop("temperature", None)
         else:
             model_args["temperature"] = 0.0
-        forced = force_tools_by_schema(model_args) if self._forces_tools_by_schema else None
+        forced = force_tools_by_schema(model_args, reason_first=True) if self._forces_tools_by_schema else None
         stream, overflowed = await self._route_completion(model_args)
         if forced:
             stream = forced.stream(stream)
         return await read_routing_stream(stream, parsed_tools, overflowed)
+
+    async def _route_responses(self, model_args):
+        """Route on the Responses API: Chat Completions refuses tools beside a reasoning effort."""
+        _, input_items = MessageFormatAdapter.chat_to_responses_input(model_args["messages"])
+        create_kwargs = {
+            "model": model_args["model"],
+            "input": input_items,
+            "tools": MessageFormatAdapter.chat_tools_to_responses_tools(model_args["tools"]),
+            "tool_choice": MessageFormatAdapter.chat_tool_choice_to_responses(model_args["tool_choice"]),
+            "parallel_tool_calls": False,
+            "reasoning": {"effort": model_args["reasoning_effort"]},
+            "store": False,
+            "stream": True,
+        }
+        if model_args.get("service_tier"):
+            create_kwargs["service_tier"] = model_args["service_tier"]
+        cap = model_args.get("max_completion_tokens") or model_args.get("max_tokens")
+        if cap:
+            create_kwargs["max_output_tokens"] = cap + ROUTING_REASONING_ALLOWANCE
+        return responses_as_chat_chunks(await self._responses_client.responses.create(**create_kwargs))
 
     def invalidate_response_chain(self):
         self.previous_response_id = None
@@ -613,8 +651,13 @@ class OpenAICompatibleLLM(BaseLLM):
         incomplete = False
         incomplete_reason = None
 
+        def open_stream():
+            return self._responses_client.responses.create(**create_kwargs)
+
         try:
-            stream = await self._responses_client.responses.create(**create_kwargs)
+            stream = await self._open_stream_with_deadline(
+                open_stream, open_stream, meta_info, responses_event_has_output
+            )
         except Exception as e:
             if self.previous_response_id and self._is_stale_response_error(e):
                 logger.warning(f"Stale previous_response_id, retrying with full history: {e}")

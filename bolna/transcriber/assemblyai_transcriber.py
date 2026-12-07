@@ -582,9 +582,10 @@ class AssemblyAITranscriber(BaseTranscriber):
                     return
 
                 elif message_type == "Error":
-                    error_msg = msg.get("error", "Unknown error")
-                    logger.error(f"AssemblyAI error: {error_msg}")
-                    yield create_ws_data_packet("transcriber_error", self.meta_info)
+                    # AssemblyAI ends the session after an error; its close carries the reason, as a dropped connection does.
+                    self.connection_error = msg.get("error", "Unknown error")
+                    logger.error(f"AssemblyAI error: {self.connection_error}")
+                    return
 
                 else:
                     logger.debug(f"Received unknown message type: {message_type}")
@@ -652,6 +653,7 @@ class AssemblyAITranscriber(BaseTranscriber):
                 assemblyai_ws = await self.assemblyai_connect()
             except (ValueError, ConnectionError) as e:
                 logger.error(f"Failed to establish AssemblyAI connection: {e}")
+                self.connection_error = str(e)
                 await self.toggle_connection()
                 return
 

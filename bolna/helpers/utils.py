@@ -19,7 +19,7 @@ import scipy.signal
 from scipy.io import wavfile
 from botocore.exceptions import BotoCoreError, ClientError
 from aiobotocore.session import AioSession
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from enum import Enum
 from dotenv import load_dotenv
 from pydantic import create_model
@@ -27,6 +27,7 @@ from .logger_config import configure_logger
 from bolna.constants import (
     CARTESIA_PRONUNCIATION_DICT_MODEL_PREFIXES,
     CONTENT_POLICY_ERROR_MARKERS,
+    HAN_CHARACTER_RANGES,
     PREPROCESS_DIR,
     PRE_FUNCTION_CALL_MESSAGE,
     TRANSFERING_CALL_FILLER,
@@ -46,6 +47,26 @@ RECORDING_BUCKET_URL = os.getenv("RECORDING_BUCKET_URL")
 _LOG_DIR = "./logs"
 os.makedirs(_LOG_DIR, exist_ok=True)
 _log_header_written = set()
+# run_id -> the list collect_usage_rows is filling for it.
+_usage_rows = {}
+
+
+HAN_CHARACTERS = "".join(f"{chr(low)}-{chr(high)}" for low, high in HAN_CHARACTER_RANGES)
+HAN_CHARACTER = re.compile(f"[{HAN_CHARACTERS}]")
+WORD_TOKEN = re.compile(f"[{HAN_CHARACTERS}]|[^\\W{HAN_CHARACTERS}]+")
+
+
+def word_tokens(text: str) -> list[str]:
+    """Word tokens (regex \\w runs), with each Chinese character its own token."""
+    return WORD_TOKEN.findall(text or "")
+
+
+def spoken_word_count(text: str) -> int:
+    """Words in a transcript, counting each Chinese character as a word: Chinese has no spaces, so a
+    whole sentence would otherwise read as one word. Text without Chinese counts as it always has."""
+    if not HAN_CHARACTER.search(text or ""):
+        return len(text.split(" "))
+    return len(word_tokens(text))
 
 
 class DictWithMissing(dict):
@@ -897,11 +918,50 @@ Message type
 """
 
 
-async def write_request_logs(message, run_id):
+_LLM_LOG_COMPONENTS = (
+    LogComponent.LLM,
+    LogComponent.LLM_HANGUP,
+    LogComponent.LLM_VOICEMAIL,
+    LogComponent.LLM_LANGUAGE_DETECTION,
+    LogComponent.LLM_LANGUAGE_SWITCH,
+)
+# Components whose rows carry token or character counts.
+_USAGE_LOG_COMPONENTS = frozenset(
+    (*_LLM_LOG_COMPONENTS, LogComponent.GRAPH_ROUTING, LogComponent.S2S, LogComponent.SYNTHESIZER)
+)
+# Metadata keys that hold usage, S2SUsage.modality_split's among them; the rest is trace detail.
+_USAGE_METADATA_KEYS = frozenset(
+    {
+        "reasoning_tokens",
+        "cached_tokens",
+        "usage_source",
+        "input_audio_tokens",
+        "input_text_tokens",
+        "output_audio_tokens",
+        "output_text_tokens",
+    }
+)
+
+
+@contextmanager
+def collect_usage_rows(run_id):
+    """Yield a list that gathers run_id's token- and character-bearing request-log rows until the block exits."""
+    rows = []
+    _usage_rows[run_id] = rows
+    try:
+        yield rows
+    finally:
+        if _usage_rows.get(run_id) is rows:
+            del _usage_rows[run_id]
+
+
+def _request_log_row(message, usage_only=False):
+    """message as a request-log row in CSV column order; usage_only leaves out Data and non-usage metadata."""
     component_details = [None, None, None, None, None]
     message_data = message.get("data", "")
     if message_data is None:
         message_data = ""
+    data = None if usage_only else message_data
 
     row = [
         message["time"],
@@ -912,19 +972,13 @@ async def write_request_logs(message, run_id):
         message["model"],
     ]
     metadata = {}
-    if message["component"] in (
-        LogComponent.LLM,
-        LogComponent.LLM_HANGUP,
-        LogComponent.LLM_VOICEMAIL,
-        LogComponent.LLM_LANGUAGE_DETECTION,
-        LogComponent.LLM_LANGUAGE_SWITCH,
-    ):
+    if message["component"] in _LLM_LOG_COMPONENTS:
         # ensure_ascii=False so non-Latin scripts (Hindi/Telugu/…) stay readable in the trace
         # Data column instead of rendering as \uXXXX escapes.
-        if isinstance(message_data, dict):
-            message_data = json.dumps(message_data, ensure_ascii=False)
+        if not usage_only and isinstance(message_data, dict):
+            data = json.dumps(message_data, ensure_ascii=False)
         component_details = [
-            message_data,
+            data,
             message.get("input_tokens", 0),
             message.get("output_tokens", 0),
             None,
@@ -936,7 +990,7 @@ async def write_request_logs(message, run_id):
         metadata = message.get("llm_metadata", {})
     elif message["component"] == LogComponent.TRANSCRIBER:
         component_details = [
-            message_data,
+            data,
             None,
             None,
             None,
@@ -948,7 +1002,7 @@ async def write_request_logs(message, run_id):
         metadata = message.get("transcriber_metadata", {})
     elif message["component"] == LogComponent.SYNTHESIZER:
         component_details = [
-            message_data,
+            data,
             None,
             None,
             len(message_data),
@@ -958,12 +1012,14 @@ async def write_request_logs(message, run_id):
             message["engine"],
         ]
         metadata = message.get("synthesizer_metadata", {})
+    elif message["component"] == LogComponent.CHAT_MESSAGE:
+        component_details = [data, None, None, None, None, False, None, None]
     elif message["component"] == LogComponent.FUNCTION_CALL:
-        component_details = [message_data, None, None, None, message.get("latency", None), None, None, None]
+        component_details = [data, None, None, None, message.get("latency", None), None, None, None]
         metadata = message.get("function_call_metadata", {})
     elif message["component"] == LogComponent.GRAPH_ROUTING:
         component_details = [
-            message_data,
+            data,
             message.get("input_tokens", 0),
             message.get("output_tokens", 0),
             None,
@@ -975,7 +1031,7 @@ async def write_request_logs(message, run_id):
         metadata = message.get("graph_routing_metadata", {})
     elif message["component"] == LogComponent.S2S:
         component_details = [
-            message_data,
+            data,
             message.get("input_tokens", 0),
             message.get("output_tokens", 0),
             None,
@@ -986,17 +1042,22 @@ async def write_request_logs(message, run_id):
         ]
         metadata = message.get("s2s_metadata", {})
     elif message["component"] == LogComponent.ERROR:
-        component_details = [message_data, None, None, None, message.get("latency", None), False, None, None]
+        component_details = [data, None, None, None, message.get("latency", None), False, None, None]
         metadata = message.get("error_metadata", {})
     elif message["component"] == LogComponent.WARNING:
-        component_details = [message_data, None, None, None, message.get("latency", None), False, None, None]
+        component_details = [data, None, None, None, message.get("latency", None), False, None, None]
         metadata = message.get("warning_metadata", {})
 
+    if usage_only and isinstance(metadata, dict):
+        metadata = {key: value for key, value in metadata.items() if key in _USAGE_METADATA_KEYS}
     metadata_str = None
     if metadata:
         metadata_str = json.dumps(metadata, ensure_ascii=False)
-    row = row + component_details + [metadata_str]
+    return row + component_details + [metadata_str]
 
+
+async def write_request_logs(message, run_id):
+    row = _request_log_row(message)
     header = "Time,Component,Direction,Leg ID,Sequence ID,Model,Data,Input Tokens,Output Tokens,Characters,Latency,Cached,Final Transcript,Engine,Metadata\n"
     log_string = ",".join(['"' + str(item).replace('"', '""') + '"' if item is not None else "" for item in row]) + "\n"
     log_file_path = f"{_LOG_DIR}/{run_id}.csv"
@@ -1203,6 +1264,8 @@ def convert_to_request_log(
             log["latency"] = meta_info.get("transcriber_latency", None) if direction == LogDirection.RESPONSE else None
             if "is_final" in meta_info and meta_info["is_final"]:
                 log["is_final"] = True
+        case LogComponent.CHAT_MESSAGE:
+            log["latency"] = None
         case LogComponent.FUNCTION_CALL:
             log["latency"] = None
             if tool_name:
@@ -1255,6 +1318,10 @@ def convert_to_request_log(
     if latency is not None:
         log["latency"] = latency
     log["engine"] = engine
+    usage_rows = _usage_rows.get(run_id)
+    if usage_rows is not None and log["component"] in _USAGE_LOG_COMPONENTS:
+        # Strings, as a CSV reader returns them, so these rows read exactly like the request-log file's.
+        usage_rows.append(["" if value is None else str(value) for value in _request_log_row(log, usage_only=True)])
     asyncio.create_task(write_request_logs(log, run_id))
 
 

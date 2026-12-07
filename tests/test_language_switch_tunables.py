@@ -47,6 +47,28 @@ def test_settle_is_env_overridable(monkeypatch):
     assert _tm()._TaskManager__switch_settle_ms() == 150
 
 
+def _settling(buffer_age, pending=False):
+    pool = MagicMock()
+    pool.lid_buffer_age.return_value = buffer_age
+    pool.lid_utterance_pending.return_value = pending
+    return TaskManager._TaskManager__detector_still_settling(pool, LANGUAGE_SWITCH_SETTLE_MS / 1000)
+
+
+def test_settle_waits_for_an_utterance_the_detector_has_not_closed():
+    # An old segment used to skip the wait, so the judge read the previous turn's words while the
+    # detector was still closing this one.
+    assert _settling(buffer_age=6.0, pending=True)
+
+
+def test_settle_skips_when_the_detector_is_quiet_and_has_nothing_open():
+    assert not _settling(buffer_age=6.0, pending=False)
+
+
+def test_settle_waits_for_an_empty_or_fresh_buffer():
+    assert _settling(buffer_age=None)
+    assert _settling(buffer_age=0.1)
+
+
 def test_audio_gap_prefers_tools_config_then_env(monkeypatch):
     # Per-agent first (the right gap depends on the carrier's clear semantics), env fallback —
     # same precedence as language_switch_lid_provider.

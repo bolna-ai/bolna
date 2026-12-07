@@ -27,11 +27,13 @@ from bolna.constants import (
     LLM_VENDOR_ENDPOINTS,
     default_reasoning_effort,
     is_reasoning_model,
+    routes_thinking_on_responses,
 )
 from bolna.enums import LLMProvider, ResponseStreamEvent, ResponseItemType, Verbosity
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import compute_function_pre_call_message, now_ms
 from bolna.helpers.function_calling_helpers import guard_llm_base_url, resolve_tool_name, tool_names
+from .first_chunk_deadline import chat_chunk_has_output
 from .openai_base import OpenAICompatibleLLM
 from .schema_forced_tool_call import SCHEMA_FORCED_TOOL_PROVIDERS, force_tools_by_schema
 from .message_models import strip_internal_keys
@@ -248,6 +250,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
             LLMProvider.BOLNA.value,
         )
         self._forces_tools_by_schema = provider in SCHEMA_FORCED_TOOL_PROVIDERS
+        self._routes_on_responses = routes_thinking_on_responses(model, provider)
         is_custom = provider == LLMProvider.CUSTOM.value
         if compatible_endpoint:
             if kwargs.get("extra_body"):
@@ -290,6 +293,9 @@ class OpenAiLLM(OpenAICompatibleLLM):
                 self.tools = [i for i in my_assistant.tools if i.type == "function"]
             # logger.info(f'thread id : {self.thread_id}')
         self.run_id = kwargs.get("run_id", None)
+        # A customer's own endpoint keeps whatever first-token tail it has; every endpoint bolna runs gets the deadline.
+        if not is_custom:
+            self._init_first_chunk_deadline()
 
         # Responses-API chaining is OpenAI-specific.
         use_responses_api = kwargs.get("use_responses_api", False) and not compatible_endpoint
@@ -371,8 +377,14 @@ class OpenAiLLM(OpenAICompatibleLLM):
         finish_reason = None
 
         forced = force_tools_by_schema(model_args) if self._forces_tools_by_schema else None
+
+        def open_stream():
+            return self.async_client.chat.completions.create(**model_args)
+
         try:
-            completion_stream = await self.async_client.chat.completions.create(**model_args)
+            completion_stream = await self._open_stream_with_deadline(
+                open_stream, open_stream, meta_info, chat_chunk_has_output
+            )
         except AuthenticationError as e:
             logger.error(f"OpenAI authentication failed: Invalid or expired API key - {e}")
             raise

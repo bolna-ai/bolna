@@ -16,6 +16,8 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from .providers import *
 from .enums import (
+    ChatFirstTurn,
+    DecisionProvider,
     TelephonyProvider,
     SynthesizerProvider,
     TranscriberProvider,
@@ -68,6 +70,13 @@ def validate_attribute(value, allowed_values, value_type="provider"):
     if value not in allowed_values:
         raise ValueError(f"Invalid value for {value_type}:'{value}' provided. Supported values: {allowed_values}.")
     return value
+
+
+def no_nested_fallbacks(entries):
+    """A fallback entry is a single provider; only the primary carries the list."""
+    if any(entry.fallbacks for entry in entries or []):
+        raise ValueError("A fallback entry cannot have fallbacks of its own.")
+    return entries
 
 
 def validate_reasoning_effort_for_model(model: str, reasoning_effort: str) -> None:
@@ -398,6 +407,20 @@ class AssemblyAITranscriberConfig(BaseModel):
         return self
 
 
+class BolnaTranscriberConfig(BaseModel):
+    """Self-hosted ASR (provider `bolna`) session parameters; an unset field keeps the server's configured value."""
+
+    # Silero speech probability that starts the caller's speech; it ends 0.15 below. syl (bolna-inference qwen-asr)
+    # accepts 0.3 to 0.7 (`vad.threshold_range`) and refuses the session otherwise, so a value outside it is refused
+    # on save, in `multilingual` entries too; accuracy was measured only at 0.5. nemo-asr ignores it.
+    vad_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.7)
+    # Silence after the caller's speech before the turn is final (the server's 500 ms by default). The server starts
+    # its speculative (eager) transcript at the padded end, ~100 ms in, and confirms it only once this silence has
+    # passed, so a shorter wait answers sooner and a longer one cuts in less on pauses. Kept to 200 to 700: syl refuses
+    # a session outside that (`vad.min_silence_range_ms`); accuracy was measured at 500.
+    silence_duration_ms: Optional[int] = Field(default=None, ge=200, le=700)
+
+
 class Transcriber(BaseModel):
     model: Optional[str] = "nova-2"
     language: Optional[str] = None
@@ -429,10 +452,46 @@ class Transcriber(BaseModel):
     vad_threshold: Optional[float] = 0.5
     vad_prefix_padding_ms: Optional[int] = 300
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
+    bolna_config: Optional[BolnaTranscriberConfig] = None
+    # Tried in order when the provider in use fails mid-call.
+    fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
 
     @field_validator("provider")
     def validate_model(cls, value):
         return validate_attribute(value, TranscriberProvider.all_values())
+
+    @model_validator(mode="after")
+    def fallbacks_belong_to_a_language(self):
+        if self.fallbacks and self.multilingual:
+            raise ValueError("A multilingual transcriber sets fallbacks per language, inside multilingual.")
+        return self
+
+    @model_validator(mode="after")
+    def multilingual_bolna_configs_are_valid(self):
+        """`multilingual` entries are free-form dicts, so their `bolna_config` (and their fallbacks') is checked here."""
+        problems = []
+        for label, entry in (self.multilingual or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            fallbacks = entry.get("fallbacks") or []
+            legs = [(f"multilingual.{label}", entry)]
+            if isinstance(fallbacks, list):
+                legs += [(f"multilingual.{label}.fallbacks[{i}]", leg) for i, leg in enumerate(fallbacks)]
+            for path, leg in legs:
+                if isinstance(leg, dict) and leg.get("bolna_config") is not None:
+                    try:
+                        # Kept as validated, so a numeric string reaches the server as a number.
+                        leg["bolna_config"] = BolnaTranscriberConfig.model_validate(leg["bolna_config"]).model_dump(
+                            exclude_none=True
+                        )
+                    except ValidationError as e:
+                        problems += [
+                            ".".join([path, "bolna_config", *map(str, err["loc"])]) + f": {err['msg']}"
+                            for err in e.errors()
+                        ]
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
 
 
 class PronunciationRule(BaseModel):
@@ -474,6 +533,8 @@ class Synthesizer(BaseModel):
     pronunciation_rules: Optional[PronunciationRules] = None
     # Neutral pause, speed, spelling and mood tags in replies, turned into the voice's own SSML or audio tags.
     expressive_tags: Optional[bool] = False
+    # Tried in order when the provider in use fails mid-call.
+    fallbacks: Optional[Annotated[List["Synthesizer"], AfterValidator(no_nested_fallbacks)]] = None
 
     @model_validator(mode="after")
     def expressive_tags_only_where_supported(self):
@@ -495,7 +556,8 @@ class Synthesizer(BaseModel):
 
         config_model = SYNTHESIZER_CONFIG_MODELS.get(provider)
         if config_model:
-            values["provider_config"] = config_model(**config)
+            # A copy, so the dict being validated is left as its caller holds it.
+            values = {**values, "provider_config": config_model(**config)}
 
         return values
 
@@ -632,10 +694,31 @@ class Llm(BaseModel):
         return self
 
 
+class LlmFallback(BaseModel):
+    """Another model to serve the conversation; every other LLM setting stays the agent's own."""
+
+    provider: str
+    model: str
+    reasoning_effort: Optional[ReasoningEffort] = None
+    verbosity: Optional[Verbosity] = None
+
+    @field_validator("provider")
+    def validate_provider(cls, value):
+        return validate_attribute(value, LLMProvider.all_values())
+
+    @model_validator(mode="after")
+    def validate_reasoning_effort_for_model(self):
+        if self.reasoning_effort is not None:
+            validate_reasoning_effort_for_model(self.model, self.reasoning_effort.value)
+        return self
+
+
 class SimpleLlmAgent(Llm):
     agent_flow_type: Optional[str] = "streaming"  # It is used for backwards compatibility
     extraction_details: Optional[str] = None
     summarization_details: Optional[str] = None
+    # Tried in order when a turn fails before any output.
+    fallbacks: Optional[List[LlmFallback]] = None
 
 
 class Node(BaseModel):
@@ -817,6 +900,8 @@ class GraphNode(BaseModel):
 class GraphAgentConfig(Llm):
     agent_information: str
     nodes: List[GraphNode]
+    # Tried in order when a turn fails before any output, on the agent's model or a node's own.
+    fallbacks: Optional[List[LlmFallback]] = None
     current_node_id: str
     context_data: Optional[dict] = None
     # Variable path -> declared type, used to coerce expression-routing comparisons into
@@ -832,6 +917,20 @@ class GraphAgentConfig(Llm):
         None  # GPT-5 reasoning effort: "minimal", "low", "medium", "high"
     )
     routing_max_tokens: Optional[int] = None  # Max tokens for routing response
+
+    @model_validator(mode="after")
+    def validate_decision_routing_without_llm_settings(self):
+        """A decision model routes every node; a routing effort, or a node's routing model, only configures an LLM router."""
+        if self.routing_provider in DecisionProvider.all_values():
+            if self.routing_reasoning_effort is not None:
+                raise ValueError(f"A graph routed on {self.routing_provider} does not take a routing_reasoning_effort.")
+            for node in self.nodes:
+                if node.routing_model or node.routing_reasoning_effort is not None:
+                    raise ValueError(
+                        f"Node '{node.id}' sets its own routing model or effort, which a graph routed on "
+                        f"{self.routing_provider} does not take."
+                    )
+        return self
 
     @model_validator(mode="after")
     def validate_routing_reasoning_effort_for_model(self):
@@ -882,6 +981,8 @@ class GraphAgentConfig(Llm):
 
 class KnowledgeAgentConfig(Llm):
     agent_information: Optional[str] = "Knowledge-based AI assistant"
+    # Tried in order when a turn fails before any output.
+    fallbacks: Optional[List[LlmFallback]] = None
     prompt: Optional[str] = None
     rag_config: Optional[Dict] = None
     llm_provider: Optional[str] = "openai"
@@ -1099,6 +1200,8 @@ class ConversationConfig(BaseModel):
     voicemail_detection_duration: Optional[float] = 30.0  # Time window in seconds
     voicemail_check_interval: Optional[float] = 7.0  # Min time between interim checks
     voicemail_min_transcript_length: Optional[int] = 7  # Min words for interim check
+    # Text chats only; calls always open with the welcome message.
+    chat_first_turn: Optional[ChatFirstTurn] = ChatFirstTurn.WELCOME
 
     @field_validator("hangup_after_silence", mode="before")
     def set_hangup_after_silence(cls, v):

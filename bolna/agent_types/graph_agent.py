@@ -26,6 +26,7 @@ from bolna.helpers.utils import (
 from bolna.helpers.expression_evaluator import evaluate_edge_expression, describe_edge_expression
 from bolna.enums import (
     ChatRole,
+    DecisionProvider,
     EdgeConditionType,
     EdgeOrder,
     ExpressionOperator,
@@ -35,6 +36,9 @@ from bolna.enums import (
 )
 from bolna.llms.types import LLMStreamChunk, LatencyData
 from bolna.llms import AzureLLM, OpenAiLLM, LiteLLM
+from bolna.llms.decision_model import DecisionModel
+from bolna.llms.decision_router import DecisionRouter
+from bolna.llms.routing_stream import STAY_TOOL
 from bolna.providers import SUPPORTED_LLM_PROVIDERS
 from bolna.prompts import VOICEMAIL_DETECTION_PROMPT
 from bolna.constants import (
@@ -44,7 +48,7 @@ from bolna.constants import (
     LLM_VENDOR_ENDPOINTS,
     RESPONSES_API_MODEL_PREFIXES,
     canonical_model,
-    default_reasoning_effort,
+    default_routing_reasoning_effort,
     is_reasoning_model,
 )
 
@@ -100,7 +104,7 @@ _TIME_VAR_KEYS = (
 
 
 class GraphAgent(BaseAgent):
-    def __init__(self, config: GraphAgentConfig):
+    def __init__(self, config: GraphAgentConfig, wrap_llm=None):
         super().__init__()
         self.config = config
         self.agent_information = self.config.get("agent_information")
@@ -160,6 +164,13 @@ class GraphAgent(BaseAgent):
 
         # Initialize main LLM for response generation (supports api_tools/function calling + real streaming)
         self.llm = self._initialize_llm()
+        # Set when the conversation LLM was wrapped in the call's fallback chain, which each node's own LLM joins.
+        self._join_fallback_chain = None
+        if wrap_llm is not None:
+            own = self.llm
+            self.llm = wrap_llm(own)
+            if self.llm is not own:
+                self._join_fallback_chain = self.llm.for_node
         self._active_conversation_llm = self.llm
         self._prewarm_conversation_overrides()
 
@@ -274,6 +285,8 @@ class GraphAgent(BaseAgent):
             return self._activate_conversation_llm(self.llm)
 
         llm, kwargs = built
+        if self._join_fallback_chain is not None:
+            llm = self._join_fallback_chain(llm, kwargs.get("provider"), kwargs.get("model"))
         if len(self._conversation_llm_cache) >= self._conversation_llm_cache_max_size:
             evicted_key, evicted = self._conversation_llm_cache.popitem(last=False)
             self._close_conversation_llm(evicted, evicted_key)
@@ -485,7 +498,11 @@ class GraphAgent(BaseAgent):
         }
 
     def _init_routing_client(self):
-        """Build the routing LLM from the same registry as the conversation model."""
+        """Build the routing LLM from the same registry as the conversation model, behind a decision model if one is set."""
+        decision_provider = self.routing_provider if self.routing_provider in DecisionProvider.all_values() else None
+        if decision_provider:
+            # The LLM router is built as if no routing provider were set, and the decision model goes in front of it.
+            decision_model, self.routing_provider, self.routing_model = self.routing_model, None, None
         conv_provider = self.config.get("provider") or self.config.get("llm_provider") or "openai"
         # Self-hosted OpenAI-compatible endpoints (custom/ola) have no platform router, so they route on
         # their own model and endpoint; everything else defaults to the platform OpenAI router. Either can
@@ -535,9 +552,14 @@ class GraphAgent(BaseAgent):
         routing_kwargs = self._routing_kwargs_for_model(self.routing_model)
         self._routing_reasoning_effort_used = routing_kwargs.get("reasoning_effort")
         self.routing_llm = self._routing_llm_class()(**routing_kwargs)
+        if decision_provider:
+            llm_router_identity = (self.routing_provider, self.routing_model, self._routing_reasoning_effort_used)
+            decision = DecisionModel(decision_provider, decision_model)
+            self.routing_llm = DecisionRouter(decision, self.routing_llm, llm_router_identity)
+            self.routing_provider, self.routing_model = decision_provider, decision.model
+            self._routing_reasoning_effort_used = None
         # What the last routing call actually ran on; a node override moves these for one call.
-        self._last_routing_model = self.routing_model
-        self._last_routing_effort = self._routing_reasoning_effort_used
+        self._reset_routing_identity()
         logger.info(f"Routing initialized with {self.routing_provider} ({self.routing_model})")
 
     def _routing_llm_class(self):
@@ -557,12 +579,13 @@ class GraphAgent(BaseAgent):
             kwargs["reasoning_effort"] = (
                 self.routing_reasoning_effort
                 or os.getenv("GPT5_ROUTING_REASONING_EFFORT")
-                or default_reasoning_effort(family)
+                or default_routing_reasoning_effort(family, self._routing_base_kwargs["provider"])
             )
         return kwargs
 
     def _reset_routing_identity(self) -> None:
         """Back to the agent's routing model, so a turn that makes no LLM call reports it."""
+        self._last_routing_provider = self.routing_provider
         self._last_routing_model = self.routing_model
         self._last_routing_effort = self._routing_reasoning_effort_used
 
@@ -706,7 +729,7 @@ class GraphAgent(BaseAgent):
                 {
                     "type": "function",
                     "function": {
-                        "name": "stay_on_current_node",
+                        "name": STAY_TOOL,
                         "description": "No transition matches. Need more info or clarification.",
                         "parameters": {
                             "type": "object",
@@ -943,7 +966,7 @@ class GraphAgent(BaseAgent):
             "transitioned": True,
             "routing_type": routing_type,
             "routing_model": self._last_routing_model if made_llm_call else None,
-            "routing_provider": self.routing_provider if made_llm_call else None,
+            "routing_provider": self._last_routing_provider if made_llm_call else None,
             "routing_latency_ms": round(latency_ms, 1),
             # Wall clock at hop start — the trace row is written after the hop finished.
             "routing_started_at": started_at,
@@ -1292,12 +1315,16 @@ class GraphAgent(BaseAgent):
 
         try:
             routing_llm, self._last_routing_model, self._last_routing_effort = self._routing_llm_for(node)
+            self._last_routing_provider = self.routing_provider
             result = await routing_llm.route(messages, tools)
             latency_ms = (time.perf_counter() - start_time) * 1000
 
             if result is None:
                 logger.warning("No tool call in response")
                 return None, None, latency_ms, messages, tools, None, None, None
+
+            if result.get("routed_by"):
+                self._last_routing_provider, self._last_routing_model, self._last_routing_effort = result["routed_by"]
 
             function_name = result["function_name"]
             function_args = result["arguments"]
@@ -1319,7 +1346,7 @@ class GraphAgent(BaseAgent):
                 f"Routing decision (LLM): {function_name} | confidence: {confidence} | reasoning: {reasoning} (latency: {latency_ms:.1f}ms)"
             )
 
-            if function_name == "stay_on_current_node":
+            if function_name == STAY_TOOL:
                 return None, None, latency_ms, messages, tools, reasoning, confidence, usage_info
 
             # Find the edge for this function (may be the default)
@@ -1856,7 +1883,7 @@ class GraphAgent(BaseAgent):
                         "routing_type": routing_type,
                         # Reset each turn, so this names the model any routing call this turn ran on.
                         "routing_model": self._last_routing_model,
-                        "routing_provider": getattr(self, "routing_provider", None),
+                        "routing_provider": self._last_routing_provider,
                         "routing_latency_ms": round(routing_latency_ms, 1),
                         "routing_started_at": routing_started_at,
                         "routing_reasoning_effort": self._last_routing_effort,

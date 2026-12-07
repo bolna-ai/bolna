@@ -423,12 +423,17 @@ class DeepgramTranscriber(BaseTranscriber):
 
         logger.info(f"Force-finalized transcript after timeout: {transcript_to_send}")
 
+        # Sent finals leave out the trailing interim, whose words Deepgram must still deliver.
+        sent_until = self.latest_final_word_end if self.final_transcript.strip() else self.latest_word_end
+        # This turn's own speech end; left unset, the packet carries the previous turn's.
+        # Word times only count once this turn has its own words: they are not reset between turns.
+        speech_end = sent_until if self.current_turn_first_word_start is not None else None
+        self.meta_info["user_stop_offset_ms"] = round(self.interim_timeout * 1000)
+        self.meta_info["user_stop_ts_wall"] = self.audio_position_wall_time(speech_end)
+
         # Send to queue (unblocks _listen_transcriber)
         await self.push_to_transcriber_queue(create_ws_data_packet(data, self.meta_info))
-        # Sent finals leave out the trailing interim, whose words Deepgram must still deliver.
-        self.force_finalized_until = (
-            self.latest_final_word_end if self.final_transcript.strip() else self.latest_word_end
-        )
+        self.force_finalized_until = sent_until
 
         # Reset state (same as normal UtteranceEnd)
         self._reset_turn_state()
