@@ -126,6 +126,7 @@ from bolna.helpers.chat_language import (
 from bolna.transcriber.transcriber_pool import TranscriberPool
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 from bolna.helpers.utils import (
+    StreamingPcmResampler,
     spoken_word_count,
     word_tokens,
     structure_system_prompt,
@@ -10124,6 +10125,7 @@ class TaskManager(BaseManager):
 
     async def _s2s_event_loop(self):
         s2s = self.tools["s2s"]
+        resampler = StreamingPcmResampler(s2s.output_sample_rate, self._s2s_output.sample_rate)
         async for event in s2s.receive_events():
             if self.conversation_ended:
                 break
@@ -10132,10 +10134,7 @@ class TaskManager(BaseManager):
                 if not self._s2s_agent_speaking:
                     self._s2s_agent_speaking = True
                     self.interruption_manager.on_agent_speech_started(self._s2s_turn_seq)
-                chunk = self._s2s_encode_output(event.data)
-                self._s2s_extend_playout(chunk)
-                await self.buffered_output_queue.put({"data": chunk, "meta_info": self._s2s_meta()})
-                self.last_transmitted_timestamp = time.time()
+                await self._s2s_queue_output(resampler.process(event.data))
 
             elif isinstance(event, s2s_events.TranscriptDelta):
                 if event.is_final and event.content:
@@ -10171,9 +10170,11 @@ class TaskManager(BaseManager):
                     self.interruption_manager.on_interruption_triggered()
                     self._s2s_agent_speaking = False
                 self._s2s_playout_until = 0.0
+                resampler.reset()
                 await self._s2s_drop_queued_audio()
 
             elif isinstance(event, s2s_events.ResponseDone):
+                await self._s2s_queue_output(resampler.flush())
                 await self._s2s_finish_turn(event)
 
             elif isinstance(event, s2s_events.SessionReady):
@@ -10207,11 +10208,13 @@ class TaskManager(BaseManager):
                     self.hangup_detail = HangupReason.S2S_ERROR
                     raise LLMError(event.message, provider=self.s2s_provider_name, model=self.s2s_model)
 
-    def _s2s_encode_output(self, pcm):
-        s2s = self.tools["s2s"]
-        if self._s2s_output.sample_rate != s2s.output_sample_rate:
-            pcm = resample(pcm, self._s2s_output.sample_rate, format="pcm", original_sample_rate=s2s.output_sample_rate)
-        return pcm_to_ulaw(pcm) if self._s2s_output.encoding is s2s_events.AudioEncoding.MULAW else pcm
+    async def _s2s_queue_output(self, pcm):
+        if not pcm:
+            return
+        chunk = pcm_to_ulaw(pcm) if self._s2s_output.encoding is s2s_events.AudioEncoding.MULAW else pcm
+        self._s2s_extend_playout(chunk)
+        await self.buffered_output_queue.put({"data": chunk, "meta_info": self._s2s_meta()})
+        self.last_transmitted_timestamp = time.time()
 
     def _s2s_meta(self, **extra):
         meta = {

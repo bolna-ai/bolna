@@ -42,6 +42,22 @@ def test_held_back_samples_come_out_with_the_next_piece():
     assert len(first) // 2 < 4000 and (len(first) + len(second)) // 2 > 4000
 
 
+@pytest.mark.parametrize("source_rate", [24000, 22050, 16000, 44100, 8000])
+@pytest.mark.parametrize("length", [1, 7, 481, 9837])
+def test_flush_emits_the_complete_stream_and_resets(source_rate, length):
+    pcm = _signal(source_rate)[:length]
+    resampler = StreamingPcmResampler(source_rate, 8000)
+    emitted = _stream(resampler, pcm, [161, 7, 293])
+    tail = np.frombuffer(resampler.flush(), dtype=np.int16)
+    complete = np.concatenate((emitted, tail))
+    whole = np.frombuffer(resample(pcm.tobytes(), 8000, format="pcm", original_sample_rate=source_rate), np.int16)
+
+    assert len(complete) == len(whole)
+    assert np.abs(complete.astype(int) - whole.astype(int)).max() <= 1
+    assert resampler.flush() == b""
+    assert resampler.process(pcm.tobytes()) == StreamingPcmResampler(source_rate, 8000).process(pcm.tobytes())
+
+
 def test_reset_starts_a_fresh_stream():
     pcm = _signal(24000)
     resampler = StreamingPcmResampler(24000, 8000)
