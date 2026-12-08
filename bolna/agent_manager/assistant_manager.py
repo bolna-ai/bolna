@@ -5,6 +5,7 @@ import uuid
 from .base_manager import BaseManager
 from .task_manager import TaskManager
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.otel_tracing import export_call_trace
 from bolna.models import AGENT_WELCOME_MESSAGE
 from bolna.helpers.utils import collect_usage_rows, graph_opening_message, update_prompt_with_context
 
@@ -82,6 +83,8 @@ class AssistantManager(BaseManager):
                 )
                 task_output = await task_manager.run()
                 task_output["run_id"] = self.run_id
+                # Off unless an OTLP endpoint is configured; copies a few timings into a queue, a thread exports them.
+                export_call_trace(task_output, task_config=task)
                 output = copy.deepcopy(task_output)
                 # The live list, so a row a winding-down task logs after this yield still reaches the consumer.
                 output["usage_rows"] = usage_rows

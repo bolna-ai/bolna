@@ -10799,9 +10799,10 @@ class TaskManager(BaseManager):
                 await self._settle_routing_tails()
                 self._settle_hangup_detail()
 
+                call_ended_at = time.time()
                 output = {
                     "messages": self._prepare_precise_transcript_messages(self.history),
-                    "conversation_time": time.time() - self.start_time,
+                    "conversation_time": call_ended_at - self.start_time,
                     "label_flow": self.label_flow,
                     "function_tool_api_call_details": copy.deepcopy(self.function_tool_api_call_details),
                     "lid_detection_events": list(self.__snapshot_lid_events()),
@@ -10851,6 +10852,8 @@ class TaskManager(BaseManager):
 
                 output["progression_data"] = {
                     "call_start_epoch_ms": self.conversation_start_init_ts,
+                    # When the conversation ended, on the same clock: before recording upload and cleanup.
+                    "call_end_ms": round(call_ended_at * 1000 - self.conversation_start_init_ts, 2),
                     # Ground-truth transcript so the dashboard renders directly, not from latency gaps.
                     "messages": copy.deepcopy(output["messages"]),
                     "llm_latencies": copy.deepcopy(output["latency_dict"]["llm_latencies"]),
