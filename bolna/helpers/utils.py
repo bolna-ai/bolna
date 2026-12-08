@@ -1008,6 +1008,8 @@ def _request_log_row(message, usage_only=False):
             message["engine"],
         ]
         metadata = message.get("synthesizer_metadata", {})
+    elif message["component"] == LogComponent.CHAT_MESSAGE:
+        component_details = [data, None, None, None, None, False, None, None]
     elif message["component"] == LogComponent.FUNCTION_CALL:
         component_details = [data, None, None, None, message.get("latency", None), None, None, None]
         metadata = message.get("function_call_metadata", {})
@@ -1258,6 +1260,8 @@ def convert_to_request_log(
             log["latency"] = meta_info.get("transcriber_latency", None) if direction == LogDirection.RESPONSE else None
             if "is_final" in meta_info and meta_info["is_final"]:
                 log["is_final"] = True
+        case LogComponent.CHAT_MESSAGE:
+            log["latency"] = None
         case LogComponent.FUNCTION_CALL:
             log["latency"] = None
             if tool_name:

@@ -19,6 +19,8 @@ class BaseS2SProvider(ABC):
 
     input_sample_rate: int
     output_sample_rate: int = 24000
+    # Whether trigger_response can run while a tool call awaits its result without cancelling it.
+    can_prompt_during_tool_call: bool = True
 
     def __init__(
         self,
@@ -111,3 +113,6 @@ class BaseS2SProvider(ABC):
     async def send_dtmf(self, digits: str) -> None:
         """Forward telephony keypad digits to the model."""
         raise NotImplementedError(f"{type(self).__name__} does not support DTMF")
+
+    def tool_call_finished(self, call_id: str) -> None:
+        """The tool task for call_id has ended, whether or not its result reached the model."""

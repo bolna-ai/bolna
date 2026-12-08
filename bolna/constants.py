@@ -146,6 +146,8 @@ STUCK_AUDIO_GATE_RELEASE_S = 2.0
 S2S_STREAM_SID_TIMEOUT_S = 12.0
 # How long an armed goodbye gets before the call is closed without it.
 S2S_GOODBYE_TIMEOUT_S = 10.0
+# How long a transfer waits for the model to speak its hold line before handing the call off.
+S2S_HOLD_LINE_TIMEOUT_S = 10.0
 
 # Soniox real-time STT
 SONIOX_WEBSOCKET_HOST = "stt-rt.soniox.com"

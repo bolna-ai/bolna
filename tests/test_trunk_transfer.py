@@ -54,6 +54,7 @@ def _make_tm(mode, *, has_transfer, provider="trunk"):
     tm.transfer_call_params = {"provider": provider}
     tm.s2s_config = None
     tm.is_web_based_call = False
+    tm.max_call_seconds = 0
     tm.start_time = time.time()
     tm.stream_sid_ts = None
     tm.welcome_message_delay = 0

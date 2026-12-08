@@ -8,11 +8,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import WebSocketDisconnect
+from pydantic import ValidationError
 
 import bolna.agent_manager.task_manager as task_manager_module
 from bolna.agent_manager.task_manager import TaskManager
-from bolna.enums import HangupReason
-from bolna.helpers.utils import create_ws_data_packet
+from bolna.enums import ChatFirstTurn, HangupReason, LogComponent, LogDirection
+from bolna.helpers.conversation_history import ConversationHistory
+from bolna.helpers.utils import _request_log_row, create_ws_data_packet, format_messages
+from bolna.llms.message_models import strip_internal_keys
+from bolna.models import ConversationConfig
 from bolna.input_handlers.default import DefaultInputHandler
 from bolna.output_handlers.default import DefaultOutputHandler
 
@@ -37,7 +41,19 @@ def make_chat_tm():
     tm.start_time = time.time()
     tm._TaskManager__get_updated_meta_info = lambda meta_info=None: dict(meta_info or {})
     tm._chat_transfer_declined = False
+    tm.chat_first_turn = ChatFirstTurn.WELCOME
+    tm.chat_language_switcher = None
+    tm._chat_lid_turns = []
+    tm._chat_reply_script = None
+    tm._chat_lid_events = []
     return tm
+
+
+@pytest.fixture(autouse=True)
+def request_log():
+    """The chat loop writes a trace row per customer message; keep it off disk and observable."""
+    with patch(f"{MOD}.convert_to_request_log") as log:
+        yield log
 
 
 def sent_texts(tm):
@@ -451,3 +467,196 @@ def test_committed_tool_call_text_is_the_turn_the_tool_call_attaches_to():
     assert len(assistant) == 1
     assert assistant[0]["content"] == "Thanks for your time, goodbye." and assistant[0]["tool_calls"] == tool_call
     assert tm._pending_assistant_history == {}
+
+
+# --- how the chat opens ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "config, opening",
+    [
+        ({}, ChatFirstTurn.WELCOME),
+        ({"chat_first_turn": None}, ChatFirstTurn.WELCOME),
+        ({"chat_first_turn": "llm"}, ChatFirstTurn.LLM),
+        ({"chat_first_turn": "none"}, ChatFirstTurn.NONE),
+        ({"chat_first_turn": "greeting"}, ChatFirstTurn.WELCOME),
+    ],
+)
+def test_chat_first_turn_reads_the_agent_setting(config, opening):
+    assert task_manager_module.chat_first_turn_of(config) == opening
+
+
+@pytest.mark.parametrize(
+    "agent_type, opening",
+    [
+        ("simple_llm_agent", ChatFirstTurn.LLM),
+        ("graph_agent", ChatFirstTurn.WELCOME),
+        ("knowledgebase_agent", ChatFirstTurn.WELCOME),
+        ("multiagent", ChatFirstTurn.WELCOME),
+    ],
+)
+def test_an_llm_opening_is_for_simple_agents_only(agent_type, opening):
+    """Other agents would read the opening's instruction as the customer's words (graph routing, retrieval)."""
+    assert task_manager_module.chat_first_turn_of({"chat_first_turn": "llm"}, agent_type) == opening
+    assert task_manager_module.chat_first_turn_of({"chat_first_turn": "none"}, agent_type) == ChatFirstTurn.NONE
+
+
+def test_the_agent_model_takes_the_chat_first_turn():
+    assert ConversationConfig().chat_first_turn == ChatFirstTurn.WELCOME
+    assert ConversationConfig(chat_first_turn="llm").chat_first_turn == ChatFirstTurn.LLM
+    with pytest.raises(ValidationError):
+        ConversationConfig(chat_first_turn="greeting")
+
+
+async def test_an_llm_opening_runs_before_the_customer_writes():
+    tm = make_chat_tm()
+    tm.chat_first_turn = ChatFirstTurn.LLM
+    tm._run_llm_task = AsyncMock()
+    tm.queues["llm"].put_nowait(create_ws_data_packet("mera RC kab aayega", {"type": "text"}))
+    tm.queues["llm"].put_nowait(SENTINEL)
+    await asyncio.wait_for(tm._listen_llm_input_queue(), timeout=2)
+    opening, message = (call.args[0] for call in tm._run_llm_task.await_args_list)
+    assert opening["data"] == task_manager_module.CHAT_OPENING_INSTRUCTION
+    assert opening["meta_info"][task_manager_module.CHAT_OPENING_META_KEY] is True
+    assert message["data"] == "mera RC kab aayega"
+    assert task_manager_module.CHAT_OPENING_META_KEY not in message["meta_info"]
+    assert sent_texts(tm) == ["<beginning_of_stream>", "<end_of_stream>"] * 2
+    # The opening is the agent's turn, not the customer's.
+    assert tm._chat_turn_in_flight is False
+
+
+@pytest.mark.parametrize("opening", [ChatFirstTurn.WELCOME, ChatFirstTurn.NONE])
+async def test_other_openings_wait_for_the_customer(opening):
+    tm = make_chat_tm()
+    tm.chat_first_turn = opening
+    tm._run_llm_task = AsyncMock()
+    tm.queues["llm"].put_nowait(create_ws_data_packet("hello", {"type": "text"}))
+    tm.queues["llm"].put_nowait(SENTINEL)
+    await asyncio.wait_for(tm._listen_llm_input_queue(), timeout=2)
+    assert [call.args[0]["data"] for call in tm._run_llm_task.await_args_list] == ["hello"]
+
+
+async def test_a_failed_llm_opening_still_serves_the_customer():
+    tm = make_chat_tm()
+    tm.chat_first_turn = ChatFirstTurn.LLM
+    tm._run_llm_task = AsyncMock(side_effect=[RuntimeError("llm down"), None])
+    tm.queues["llm"].put_nowait(create_ws_data_packet("hello", {"type": "text"}))
+    tm.queues["llm"].put_nowait(SENTINEL)
+    await asyncio.wait_for(tm._listen_llm_input_queue(), timeout=2)
+    assert tm._run_llm_task.await_count == 2
+    assert sent_texts(tm) == ["<beginning_of_stream>", "<end_of_stream>"] * 2
+
+
+async def test_an_opening_that_cannot_be_sent_still_serves_the_customer():
+    tm = make_chat_tm()
+    tm.chat_first_turn = ChatFirstTurn.LLM
+    tm._run_llm_task = AsyncMock()
+    tm.tools["output"].handle = AsyncMock(side_effect=[ConnectionError("socket send failed"), None, None])
+    tm.queues["llm"].put_nowait(create_ws_data_packet("hello", {"type": "text"}))
+    tm.queues["llm"].put_nowait(SENTINEL)
+    await asyncio.wait_for(tm._listen_llm_input_queue(), timeout=2)
+    assert [call.args[0]["data"] for call in tm._run_llm_task.await_args_list] == ["hello"]
+    assert tm._chat_turn_in_flight is False
+
+
+def make_turn_tm():
+    tm = make_chat_tm()
+    tm.task_id = 1
+    tm.task_config = {"task_type": "conversation", "tools_config": {"llm_agent": {"agent_type": "simple_llm_agent"}}}
+    tm.llm_config = {"model": "gpt-4.1-mini"}
+    tm.use_llm_to_determine_hangup = False
+    tm.llm_processed_request_ids = set()
+    tm.current_request_id = None
+    tm.conversation_history = ConversationHistory([{"role": "system", "content": "You are an RC assistant."}])
+    tm._get_next_step = MagicMock(return_value="output")
+    tm._append_eager_llm_stub = MagicMock()
+    tm._TaskManager__do_llm_generation = AsyncMock()
+    return tm
+
+
+async def test_the_opening_instruction_reaches_the_llm_but_never_the_transcript():
+    tm = make_turn_tm()
+    meta_info = {"type": "text", task_manager_module.CHAT_OPENING_META_KEY: True}
+    with patch(f"{MOD}.convert_to_request_log"):
+        await tm._process_conversation_task(
+            create_ws_data_packet(task_manager_module.CHAT_OPENING_INSTRUCTION, meta_info), 0, meta_info
+        )
+    sent = tm._TaskManager__do_llm_generation.await_args.args[0]
+    assert strip_internal_keys(sent)[-1] == {"role": "user", "content": task_manager_module.CHAT_OPENING_INSTRUCTION}
+    assert task_manager_module.CHAT_OPENING_INSTRUCTION not in format_messages(tm.conversation_history.get_copy())
+
+
+async def test_a_tool_call_in_the_opening_keeps_the_instruction_in_its_follow_up():
+    tm = make_turn_tm()
+    meta_info = {"type": "text", task_manager_module.CHAT_OPENING_META_KEY: True}
+    with patch(f"{MOD}.convert_to_request_log"):
+        await tm._process_conversation_task(
+            create_ws_data_packet(task_manager_module.CHAT_OPENING_INSTRUCTION, meta_info), 0, meta_info
+        )
+    tool_call = {"id": "call-1", "type": "function", "function": {"name": "check_rc", "arguments": "{}"}}
+    tm.conversation_history.append_assistant("", tool_calls=[tool_call])
+    tm.conversation_history.append_tool_result("call-1", '{"status": "dispatched"}')
+    # Tool-call follow-ups rebuild their request from the history, not from the opening's first request.
+    follow_up = strip_internal_keys(tm.conversation_history.get_copy())
+    assert [m["role"] for m in follow_up] == ["system", "user", "assistant", "tool"]
+    assert follow_up[1]["content"] == task_manager_module.CHAT_OPENING_INSTRUCTION
+
+
+async def test_a_customer_message_is_stored_as_before():
+    tm = make_turn_tm()
+    with patch(f"{MOD}.convert_to_request_log"):
+        await tm._process_conversation_task(create_ws_data_packet("hello", {"type": "text"}), 0, {"type": "text"})
+    assert tm.conversation_history.get_copy()[-1] == {"role": "user", "content": "hello"}
+
+
+async def test_the_reply_language_is_settled_before_the_reply_is_written():
+    tm = make_chat_tm()
+    order = MagicMock()
+    tm._TaskManager__chat_language_turn = AsyncMock(side_effect=lambda text: order("language", text))
+    tm._run_llm_task = AsyncMock(side_effect=lambda packet: order("reply", packet["data"]))
+    tm.queues["llm"].put_nowait(create_ws_data_packet("en RC eppo varum", {"type": "text"}))
+    tm.queues["llm"].put_nowait(SENTINEL)
+    await asyncio.wait_for(tm._listen_llm_input_queue(), timeout=2)
+    assert [c.args for c in order.call_args_list] == [("language", "en RC eppo varum"), ("reply", "en RC eppo varum")]
+
+
+# --- the customer's turn in the execution trace ----------------------------------------------------------------------
+
+
+async def test_each_customer_message_is_a_trace_row(request_log):
+    tm = make_chat_tm()
+    tm._run_llm_task = AsyncMock()
+    for text in ("mera RC kab aayega", "ok"):
+        tm.queues["llm"].put_nowait(create_ws_data_packet(text, {"type": "text"}))
+    tm.queues["llm"].put_nowait(SENTINEL)
+    await asyncio.wait_for(tm._listen_llm_input_queue(), timeout=2)
+    rows = [c.kwargs for c in request_log.call_args_list if c.kwargs["component"] == LogComponent.CHAT_MESSAGE]
+    assert [row["message"] for row in rows] == ["mera RC kab aayega", "ok"]
+    assert all(row["direction"] == LogDirection.REQUEST and row["run_id"] == "run-1" for row in rows)
+
+
+async def test_the_llm_openings_instruction_is_not_a_customer_row(request_log):
+    tm = make_chat_tm()
+    tm.chat_first_turn = ChatFirstTurn.LLM
+    tm._run_llm_task = AsyncMock()
+    tm.queues["llm"].put_nowait(SENTINEL)
+    await asyncio.wait_for(tm._listen_llm_input_queue(), timeout=2)
+    assert not [c for c in request_log.call_args_list if c.kwargs["component"] == LogComponent.CHAT_MESSAGE]
+
+
+def test_a_customer_row_keeps_its_text_in_the_trace_columns():
+    log = {
+        "time": "t",
+        "direction": "request",
+        "leg_id": "-",
+        "sequence_id": 3,
+        "model": None,
+        "cached": False,
+        "is_final": False,
+        "engine": None,
+    }
+    chat_row = _request_log_row({**log, "component": LogComponent.CHAT_MESSAGE, "data": "mera RC kab aayega"})
+    transcriber_row = _request_log_row({**log, "component": LogComponent.TRANSCRIBER, "data": "x"})
+    assert chat_row[6] == "mera RC kab aayega"
+    assert len(chat_row) == len(transcriber_row)
+    assert LogComponent.CHAT_MESSAGE.display_name == "Customer message"
