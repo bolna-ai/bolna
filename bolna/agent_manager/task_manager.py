@@ -4133,9 +4133,12 @@ class TaskManager(BaseManager):
         turn_id = meta_info.get("turn_id")
         response_uid = meta_info.get("response_uid")
 
-        if "execution_id" in resp and resp["execution_id"] != self.run_id:
+        # execution_id is a documented system variable, so %(execution_id)s in a custom function's
+        # param must always resolve. The LLM never sends it on its own (it isn't in the tool schema),
+        # so fill it server-side, and overwrite any value the model made up.
+        if resp.get("execution_id") not in (None, self.run_id):
             logger.warning(f"Correcting LLM-generated execution_id: '{resp['execution_id']}' -> '{self.run_id}'")
-            resp["execution_id"] = self.run_id
+        resp["execution_id"] = self.run_id
 
         if called_fun.startswith(END_CALL_FUNCTION_PREFIX):
             # Lock out barge-in before the goodbye is generated, otherwise an interruption

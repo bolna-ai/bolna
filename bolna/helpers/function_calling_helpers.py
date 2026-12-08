@@ -424,7 +424,14 @@ def prepare_api_request(param, api_token, headers_data, **kwargs):
             # but JSON requires double quotes for valid JSON output
             json_kwargs = {k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in kwargs.items()}
 
-            request_body = param % json_kwargs
+            try:
+                request_body = param % json_kwargs
+            except KeyError as e:
+                # Name the variable: a bare KeyError surfaces in the call log as just 'execution_id'.
+                raise KeyError(
+                    f"Variable %({e.args[0]})s in the tool's param has no value on this call. "
+                    f"Available: {', '.join(sorted(json_kwargs)) or 'none'}"
+                ) from e
             api_params = json.loads(request_body)
 
     headers = {"Content-Type": "application/json"}
