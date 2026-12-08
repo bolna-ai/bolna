@@ -214,6 +214,7 @@ async def test_decide_chat_skips_an_empty_message(monkeypatch):
 
 def make_chat_tm(switcher=None, language="hi", multilingual_prompts=None):
     tm = TaskManager.__new__(TaskManager)
+    tm.call_memory = None
     tm.language_detector = None
     tm._language = language
     tm.tools = {}
@@ -352,6 +353,7 @@ async def test_a_chat_without_a_judge_does_nothing():
 def test_text_chat_setup_builds_the_chat_judge(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test")
     tm = TaskManager.__new__(TaskManager)
+    tm.call_memory = None
     tm.run_id = "run-1"
     tm.tools = {}
     tm.task_config = {"tools_config": {"llm_agent": None, **_tools_config()}}
