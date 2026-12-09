@@ -219,7 +219,7 @@ class GeminiLiveS2S(BaseS2SProvider):
         await self._release_held_input()
         await self._send_audio_frame(pcm_bytes)
 
-    async def _send_audio_frame(self, pcm_bytes: bytes) -> None:
+    async def _send_audio_frame(self, pcm_bytes: bytes, spoken_at: Optional[float] = None) -> None:
         await self._send(
             {
                 "realtimeInput": {
@@ -232,26 +232,26 @@ class GeminiLiveS2S(BaseS2SProvider):
         )
         # Transcript offsets count every frame Gemini received, held-input silence and replayed audio included.
         if self._ws:
-            self.record_audio_frame(pcm_bytes)
+            self.record_audio_frame(pcm_bytes, spoken_at)
 
     def _holding_input(self) -> bool:
         """A tool call is pending, or the answer to its result has no audio yet."""
         return bool(self._pending_tool_calls) or time.time() < self._answer_hold_until
 
     def _hold_audio(self, pcm_bytes: bytes) -> None:
-        """Keep the most recent HELD_AUDIO_MAX_S of caller audio."""
-        self._held_audio.append(pcm_bytes)
+        """Keep the most recent HELD_AUDIO_MAX_S of caller audio, each frame with the time it arrived."""
+        self._held_audio.append((pcm_bytes, time.time()))
         self._held_audio_bytes += len(pcm_bytes)
         max_bytes = HELD_AUDIO_MAX_S * self.input_sample_rate * 2
         while self._held_audio_bytes > max_bytes:
-            self._held_audio_bytes -= len(self._held_audio.popleft())
+            self._held_audio_bytes -= len(self._held_audio.popleft()[0])
 
     async def _release_held_input(self) -> None:
         """Replay held caller audio as one burst, then held keypad digits, in the order they arrived."""
         while self._held_audio and not self._holding_input():
-            chunk = self._held_audio.popleft()
+            chunk, arrived_at = self._held_audio.popleft()
             self._held_audio_bytes -= len(chunk)
-            await self._send_audio_frame(chunk)
+            await self._send_audio_frame(chunk, spoken_at=arrived_at)
         while self._held_dtmf and not self._holding_input():
             await self._send_dtmf_turn(self._held_dtmf.pop(0))
 

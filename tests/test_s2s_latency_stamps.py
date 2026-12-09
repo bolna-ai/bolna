@@ -193,6 +193,24 @@ async def test_gemini_records_a_response_the_caller_cut_off():
     assert "total_stream_duration_ms" not in row
 
 
+@pytest.mark.asyncio
+async def test_gemini_caller_audio_held_through_a_tool_call_reads_as_when_the_caller_spoke():
+    clock = Clock()
+    provider = make_gemini()
+    provider._ws = FakeWS()
+    provider._pending_tool_calls.add("c1")
+    with patch("time.time", clock):
+        # One second of speech during the tool call goes out as silence and is held, then replayed at T0 + 3.
+        await send_frames(provider, clock, TENTH_OF_A_SECOND_AT_16K, [T0 + 0.1 * k for k in range(1, 11)])
+        clock.now = T0 + 3.0
+        provider.tool_call_finished("c1")
+        await provider.send_audio(TENTH_OF_A_SECOND_AT_16K)
+
+    assert provider.offset_wall_time("1.500s") == pytest.approx(T0 + 0.5)
+    assert provider.offset_wall_time("2.000s") == pytest.approx(T0 + 1.0)
+    assert provider.offset_wall_time("2.100s") == pytest.approx(T0 + 3.0)
+
+
 def test_a_new_session_restarts_the_audio_positions():
     provider = make_gemini()
     provider.record_audio_frame(TENTH_OF_A_SECOND_AT_16K)

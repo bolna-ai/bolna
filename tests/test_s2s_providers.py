@@ -787,7 +787,7 @@ class TestGeminiToolCallInputGate:
         await provider.send_audio(b"\x01\x02" * 160)
 
         assert self._audio_sent(provider._ws) == [b"\x00" * 320]
-        assert list(provider._held_audio) == [b"\x01\x02" * 160]
+        assert [chunk for chunk, _ in provider._held_audio] == [b"\x01\x02" * 160]
 
     async def test_held_audio_follows_the_result_in_order(self):
         provider = await self._with_pending_call()

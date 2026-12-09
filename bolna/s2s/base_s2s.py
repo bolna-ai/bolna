@@ -64,23 +64,26 @@ class BaseS2SProvider(ABC):
         self.audio_cursor_s = 0.0
         self.audio_frame_timestamps: deque = deque()
 
-    def record_audio_frame(self, pcm_bytes: bytes) -> None:
-        """Book PCM-16 audio just sent against the stream cursor, keyed to its send time. Only the last
-        S2S_AUDIO_FRAMES_KEPT_S of audio stay mapped; a position before them reads as unknown."""
+    def record_audio_frame(self, pcm_bytes: bytes, spoken_at: Optional[float] = None) -> None:
+        """Book PCM-16 audio just sent against the stream cursor, keyed to when the caller spoke it: its send time,
+        or spoken_at for audio held back and sent later. Only the last S2S_AUDIO_FRAMES_KEPT_S of audio stay mapped;
+        a position before them reads as unknown."""
         frame_seconds = len(pcm_bytes) / (2 * self.input_sample_rate)
         if frame_seconds <= 0.0:
             return
         frame_start = self.audio_cursor_s
         self.audio_cursor_s += frame_seconds
-        self.audio_frame_timestamps.append((frame_start, self.audio_cursor_s, time.time()))
+        self.audio_frame_timestamps.append(
+            (frame_start, self.audio_cursor_s, time.time() if spoken_at is None else spoken_at)
+        )
         while self.audio_frame_timestamps[0][1] < self.audio_cursor_s - S2S_AUDIO_FRAMES_KEPT_S:
             self.audio_frame_timestamps.popleft()
 
     def audio_position_wall_time(self, audio_position_s: Optional[float]) -> Optional[float]:
         """Wall-clock seconds the caller spoke this position of the audio sent this session, None if unknown.
 
-        Frames are sent as the caller's audio arrives, so a frame's last sample was spoken at its send time.
-        Mapping through the frames keeps audio held back (welcome gate, reconnects) out of the result."""
+        A frame's last sample was spoken when the frame arrived: its send time, or the time recorded for audio sent
+        later. Mapping through the frames keeps audio held back (welcome gate, reconnects) out of the result."""
         if audio_position_s is None or not self.audio_frame_timestamps:
             return None
         index = bisect.bisect_left(self.audio_frame_timestamps, audio_position_s, key=lambda frame: frame[1])

@@ -987,6 +987,48 @@ async def test_an_openai_transcript_after_a_later_commit_keeps_its_own_commits_s
     assert speech_ends(t) == {"yes": 105_000, "no": 107_000}
 
 
+class AcknowledgedDuringTheSend(Socket):
+    """The server's acknowledgement of a commit is handled while the commit's send still waits on the socket."""
+
+    def __init__(self, t, item_id):
+        super().__init__()
+        self.t, self.item_id = t, item_id
+
+    async def send(self, data):
+        await drain(self.t, [committed(self.item_id)])
+
+
+class RefusesSends(Socket):
+    async def send(self, data):
+        raise ConnectionError("socket closed")
+
+
+@pytest.mark.asyncio
+async def test_an_openai_commit_acknowledged_during_its_send_keeps_its_own_speech_end(openai_on_the_clock, clock):
+    t = openai_on_the_clock
+    clock.now, t.current_turn_id = 105.0, "turn_1"
+    await t._commit_turn(AcknowledgedDuringTheSend(t, "item-a"))
+    await commit_at(t, clock, 107.0, "turn_2")
+    clock.now = 108.0
+
+    await drain(t, [committed("item-b"), completed("item-a", "yes"), completed("item-b", "no")])
+
+    assert speech_ends(t) == {"yes": 105_000, "no": 107_000}
+
+
+@pytest.mark.asyncio
+async def test_an_openai_commit_that_was_never_sent_leaves_no_speech_end_for_the_next_item(openai_on_the_clock, clock):
+    t = openai_on_the_clock
+    clock.now, t.current_turn_id = 105.0, "turn_1"
+    await t._commit_turn(RefusesSends())
+    await commit_at(t, clock, 107.0, "turn_2")
+    clock.now = 108.0
+
+    await drain(t, [committed("item-b"), completed("item-b", "no")])
+
+    assert speech_ends(t) == {"no": 107_000}
+
+
 @pytest.mark.asyncio
 async def test_an_openai_final_after_a_later_commit_carries_its_own_utterances_timing(openai_on_the_clock, clock):
     # The reply's end-to-end row reads the final packet's times, so they must match that final's own ASR row.

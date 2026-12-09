@@ -176,21 +176,32 @@ class OpenAITranscriber(BaseTranscriber):
             self.current_turn_id = f"turn_{self.turn_counter}"
             logger.warning(f"_commit_turn: assigned fallback turn_id {self.current_turn_id}")
         self._last_committed_turn_id = self.current_turn_id
+        commit_time = time.time()
         try:
-            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+            # Our own loudness gate committed it, so its time is only the estimate.
+            await self.send_commit(
+                ws, self.stamp_caller_speech_end(self._turn_start_epoch_ms, estimated_end_wall=commit_time)
+            )
             self._audio_appended_since_commit = False
             self._turn_committed = True
-            self._commit_time = time.time()
+            self._commit_time = commit_time
             self.meta_info["last_vocal_frame_timestamp"] = self._commit_time
             self.meta_info["user_stop_offset_ms"] = self.endpointing_ms
-            # Our own loudness gate committed it, so its time is only the estimate.
-            self.pending_commit_stamps.append(
-                self.stamp_caller_speech_end(self._turn_start_epoch_ms, estimated_end_wall=self._commit_time)
-            )
             await self.push_to_transcriber_queue(create_ws_data_packet({"type": "speech_ended"}, self.meta_info))
             logger.info(f"Committed turn {self.current_turn_id} after {self.endpointing_ms}ms silence")
         except Exception as e:
             logger.error(f"Error committing turn: {e}")
+
+    async def send_commit(self, ws: ClientConnection, speech_end_stamp: dict) -> None:
+        """Commit the audio buffer with its utterance's stamp already queued, since the server's acknowledgement can
+        arrive while the send waits on the socket. A commit that was not sent makes no item, so its stamp is dropped."""
+        self.pending_commit_stamps.append(speech_end_stamp)
+        try:
+            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+        except BaseException:
+            if speech_end_stamp in self.pending_commit_stamps:
+                self.pending_commit_stamps.remove(speech_end_stamp)
+            raise
 
     async def openai_connect(self) -> ClientConnection:
         url = f"wss://{self.api_host}/v1/realtime?intent=transcription"
@@ -560,13 +571,13 @@ class OpenAITranscriber(BaseTranscriber):
             # commit already drained the buffer and reset _audio_appended_since_commit.
             if ws is not None and self._audio_appended_since_commit:
                 try:
-                    await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                    commit_time = time.time()
+                    await self.send_commit(
+                        ws, self.stamp_caller_speech_end(self._turn_start_epoch_ms, estimated_end_wall=commit_time)
+                    )
                     self._audio_appended_since_commit = False
                     self._turn_committed = True
-                    self._commit_time = time.time()
-                    self.pending_commit_stamps.append(
-                        self.stamp_caller_speech_end(self._turn_start_epoch_ms, estimated_end_wall=self._commit_time)
-                    )
+                    self._commit_time = commit_time
                 except Exception:
                     pass
             return True
