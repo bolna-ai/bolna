@@ -8,6 +8,8 @@ downstream and not close the next one.
 """
 
 import asyncio
+import base64
+import json
 from collections import deque
 from unittest.mock import MagicMock
 
@@ -21,6 +23,11 @@ from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 EOS = b"\x00"
 AUDIO = b"\x01\x02"
 FINAL_FRAME = '{"data": {"event_type": "final"}}'
+
+
+def audio_frame(samples=4410):
+    pcm = b"\x10\x00" * samples
+    return json.dumps({"type": "audio", "data": {"audio": base64.b64encode(pcm).decode()}})
 
 
 def sequence_checker(retired):
@@ -256,3 +263,44 @@ def test_a_final_with_no_recorded_flush_ends_the_open_turn():
 
     assert received == [EOS]
     assert synth.last_text_sent is False
+
+
+def test_audio_a_cut_off_turn_still_owes_does_not_play_as_the_next_turn():
+    """Sarvam renders a flushed turn up to its final even after the caller cuts in. A frame landing after
+    the next push but before that final is the cut turn's tail, not the opening of the next reply."""
+
+    async def scenario():
+        retired = set()
+        synth = sarvam(retired)
+        synth.websocket = FinalsSocket([audio_frame(), FINAL_FRAME, audio_frame(), FINAL_FRAME])
+        await push(synth, 3, tts_start_ms=1.0)
+        retired.add(3)  # barge-in
+        synth.abandon_open_turn()
+        await synth.handle_interruption()
+        await push(synth, 4, tts_start_ms=2.0)
+        packets = synth.generate()
+        return [await packets.__anext__() for _ in range(3)]
+
+    packets = asyncio.run(scenario())
+
+    assert [(p["data"] == EOS, p["meta_info"]["sequence_id"]) for p in packets] == [(True, 3), (False, 4), (True, 4)]
+
+
+def test_a_turn_retired_while_the_socket_reconnects_leaves_no_flush_to_mute_the_next():
+    async def scenario():
+        retired = set()
+        synth = sarvam(retired)
+        synth.websocket = None  # dropped; monitor_connection is redialing
+        bare_end = asyncio.create_task(synth.sender("", 4, end_of_llm_stream=True))
+        await asyncio.sleep(0)  # parked in _wait_for_ws
+        retired.add(4)  # settled by the socket-loss eos meanwhile
+        synth.websocket = FinalsSocket([audio_frame(), FINAL_FRAME])
+        synth.websocket_ready.set()
+        await bare_end
+        await push(synth, 5, tts_start_ms=1.0)
+        packets = synth.generate()
+        return [await packets.__anext__() for _ in range(2)]
+
+    packets = asyncio.run(scenario())
+
+    assert [(p["data"] == EOS, p["meta_info"]["sequence_id"]) for p in packets] == [(False, 5), (True, 5)]

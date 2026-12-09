@@ -8909,7 +8909,7 @@ class TaskManager(BaseManager):
                 self.synthesizer_voice = active_synthesizer_info["voice"]
 
     async def __listen_synthesizer(self):
-        all_text_to_be_synthesized = []
+        logged_responses = set()
         try:
             while not self.conversation_ended:
                 logger.info("Listening to synthesizer")
@@ -8917,10 +8917,6 @@ class TaskManager(BaseManager):
                     async for message in self.tools["synthesizer"].generate():
                         meta_info = message.get("meta_info", {})
                         current_text = meta_info.get("text", "")
-                        write_to_log = False
-                        if current_text not in all_text_to_be_synthesized:
-                            all_text_to_be_synthesized.append(current_text)
-                            write_to_log = True
 
                         is_first_message = meta_info.get("is_first_message", False)
                         sequence_id = meta_info.get("sequence_id", None)
@@ -8959,7 +8955,10 @@ class TaskManager(BaseManager):
                                 if meta_info.get("end_of_synthesizer_stream", False):
                                     self._turn_audio_flushed.set()
 
-                            if write_to_log:
+                            # Every chunk of a reply carries its text; a later turn can repeat a reply word for word.
+                            response_key = (sequence_id, current_text)
+                            if current_text and response_key not in logged_responses:
+                                logged_responses.add(response_key)
                                 logger.info(f"Writing response to log {meta_info.get('text')}")
                                 convert_to_request_log(
                                     message=current_text,
