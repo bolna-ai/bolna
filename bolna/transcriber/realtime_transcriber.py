@@ -28,6 +28,8 @@ class RealtimeTranscriber(BaseTranscriber):
     CONNECT_TIMEOUT_S = 10.0
     STUCK_TURN_S = 4.0
     EOS_DRAIN_S = 5.0
+    SUBPROTOCOLS = None
+    SESSION_READY_EVENTS = SESSION_READY
     # Read by task_manager: this transcriber starts speculative replies.
     eager_end_of_turn = True
 
@@ -83,6 +85,9 @@ class RealtimeTranscriber(BaseTranscriber):
         }
         return {"type": "session.update", "session": {"type": "transcription", "audio": {"input": audio_input}}}
 
+    def validate_session(self, event):
+        pass
+
     async def connect(self):
         """Open the session; a refusal surfaces here, before any audio is sent."""
         if not self.url:
@@ -93,6 +98,7 @@ class RealtimeTranscriber(BaseTranscriber):
                 websockets.connect(
                     self.url,
                     additional_headers=headers,
+                    subprotocols=self.SUBPROTOCOLS,
                     ssl=get_ssl_context(self.url),
                     max_size=None,
                     compression=None,
@@ -108,7 +114,8 @@ class RealtimeTranscriber(BaseTranscriber):
                 pass  # a refusing server closes at once; its error event is still read below
             while True:
                 event = json.loads(await asyncio.wait_for(ws.recv(), self.CONNECT_TIMEOUT_S))
-                if event.get("type") in SESSION_READY:
+                if event.get("type") in self.SESSION_READY_EVENTS:
+                    self.validate_session(event)
                     return ws
                 if event.get("type") == "error":
                     error = event.get("error") or {}
