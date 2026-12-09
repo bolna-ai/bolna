@@ -64,6 +64,29 @@ def _primary_language(language):
     return code if code and _LANGUAGE_CODE.fullmatch(code) else None
 
 
+# Every model OpenAI's /v1/audio/speech serves, all snapshots included, shuts down on January 6, 2027
+# (https://developers.openai.com/api/docs/deprecations). The listed replacement runs on the Realtime API only.
+_RETIRING_SPEECH_MODELS = frozenset({"tts-1", "tts-1-hd", "gpt-4o-mini-tts"})
+_OPENAI_API_HOST = "api.openai.com"
+# A synthesizer is built per call, so each retiring model is named once per process, not once per call.
+_warned_retiring_models = set()
+
+
+def _warn_if_model_is_retiring(model, host):
+    """Name a retiring model once, when OpenAI's own API serves it; another server keeps its own model names."""
+    if host != _OPENAI_API_HOST and not host.endswith(f".{_OPENAI_API_HOST}"):
+        return
+    retiring = model in _RETIRING_SPEECH_MODELS or str(model).startswith("gpt-4o-mini-tts-")
+    if not retiring or model in _warned_retiring_models:
+        return
+    _warned_retiring_models.add(model)
+    logger.warning(
+        f"OpenAI shuts down the TTS model {model} on January 6, 2027, and its speech endpoint has no replacement "
+        "model. Move agents that use it to another TTS provider before then: "
+        "https://developers.openai.com/api/docs/deprecations"
+    )
+
+
 class OPENAISynthesizer(BaseSynthesizer):
     def __init__(
         self,
@@ -111,6 +134,8 @@ class OPENAISynthesizer(BaseSynthesizer):
         self.async_client = AsyncOpenAI(
             api_key=api_key, base_url=endpoint, http_client=http_client, timeout=timeout, max_retries=max_retries
         )
+        # The client's host, not `endpoint`: OPENAI_BASE_URL can point an endpoint-less agent at another server.
+        _warn_if_model_is_retiring(self.model, self.async_client.base_url.host)
         self._timed_turn_key = None
         self._timed_turn = None
         self._timed_turn_started = None
