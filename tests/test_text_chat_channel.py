@@ -391,6 +391,7 @@ async def _generation_with_tool_call(textual_response, turn_based):
     tm.tools["input"] = MagicMock(reset_response_heard_by_user=MagicMock())
     tm._inject_language_instruction = lambda messages: messages
     tm.prompt_transcript_due = lambda speculative=False: False
+    tm.language_lock_reminder_due = lambda: False
     tm._TaskManager__store_into_history = MagicMock()
     tm._commit_staged_assistant_history = MagicMock()
     tm._TaskManager__execute_function_call = AsyncMock()
