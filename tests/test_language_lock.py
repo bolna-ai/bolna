@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import bolna.agent_manager.task_manager as tmmod
-from bolna.agent_manager.task_manager import TaskManager
+from bolna.agent_manager.task_manager import TaskManager, with_language_lock_reminder
+from tests.test_prompt_transcript import generate_once, generation_tm
 
 VOICE = {
     "provider": "elevenlabs",
@@ -170,6 +171,14 @@ async def test_a_locked_call_tells_the_llm_to_reply_only_in_its_language(build, 
     assert "now speaking" not in note
 
 
+async def test_the_lock_note_outranks_a_prompt_that_lists_other_languages(build):
+    prompt = await system_prompt_after_setup(build(language_lock=True))
+    note = prompt[prompt.index("## Language note:") :]
+    assert "speak only Hindi, whatever other languages these instructions say you can speak" in note
+    assert "stay in Hindi however often the caller asks" in note
+    assert "say briefly in Hindi that this call continues in Hindi" in note
+
+
 async def test_the_lock_note_keeps_the_rules_of_the_switch_note(build):
     locked = await system_prompt_after_setup(build(language_lock=True))
     switched = await system_prompt_after_setup(build(llm_language_switch=True))
@@ -198,3 +207,87 @@ async def test_a_locked_chat_has_no_language_judge_and_carries_the_lock_note(bui
 async def test_an_unlocked_chat_still_gets_its_language_judge(build):
     tm = build(llm_language_switch=True, turn_based_conversation=True)
     assert tm.chat_language_switcher is not None
+
+
+# --- the lock repeated after the caller's latest turn ----------------------------------------------------------------
+
+REMINDER = "[Not said by the caller: this call is locked to Marathi. Reply only in Marathi, even if the caller asks for another language.]"
+
+
+def turns():
+    return [
+        {"role": "system", "content": "Be helpful."},
+        {"role": "assistant", "content": "नमस्कार, मी रोहन बोलतोय."},
+        {"role": "user", "content": "हिंदी में बात कर सकते हो आप?"},
+        {"role": "assistant", "content": "मी मराठीतच बोलतो."},
+        {"role": "user", "content": "हिंदी बोलिए।"},
+    ]
+
+
+def test_only_the_callers_latest_turn_carries_the_reminder():
+    messages = turns()
+    sent = with_language_lock_reminder(messages, "mr")
+    assert sent[-1]["content"] == "हिंदी बोलिए।\n\n" + REMINDER
+    assert sent[:-1] == turns()[:-1]
+    assert messages == turns()
+
+
+def test_tool_turns_after_the_callers_turn_stay_after_it():
+    tool_turns = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "1", "function": {"name": "lookup"}}]},
+        {"role": "tool", "tool_call_id": "1", "content": "ok"},
+    ]
+    sent = with_language_lock_reminder([*turns(), *tool_turns], "mr")
+    assert sent[4]["content"].endswith(REMINDER)
+    assert sent[5:] == tool_turns
+
+
+def test_a_request_without_a_text_caller_turn_is_left_alone():
+    no_caller = turns()[:2]
+    assert with_language_lock_reminder(no_caller, "mr") == no_caller
+    non_text = [*turns()[:4], {"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    assert with_language_lock_reminder(non_text, "mr") == non_text
+
+
+def locked_generation_tm(agent, agent_type="simple_llm_agent", locked=True):
+    tm = generation_tm(agent, agent_type)
+    tm.task_config = {"task_type": "conversation", "tools_config": {"llm_agent": {"agent_type": agent_type}}}
+    if locked:
+        tm.task_config["tools_config"]["language_lock"] = True
+    tm.language_switcher = None
+    tm.language_switch_events = []
+    tm.language = "mr"
+    return tm
+
+
+def capturing_agent(captured):
+    async def generate(messages, **kwargs):
+        captured["messages"] = messages
+        yield {"static_message": "मी मराठीतच बोलतो.", "static_audio_hash": "hash"}
+
+    agent = MagicMock()
+    agent.generate = generate
+    return agent
+
+
+async def test_a_locked_reply_is_asked_with_the_reminder_and_history_keeps_the_callers_words():
+    captured = {}
+    messages = turns()
+
+    await generate_once(locked_generation_tm(capturing_agent(captured)), messages)
+
+    assert captured["messages"][-1]["content"].endswith(REMINDER)
+    assert messages[: len(turns())] == turns()
+
+
+@pytest.mark.parametrize(
+    "agent_type, locked",
+    [("simple_llm_agent", False), ("knowledgebase_agent", True), ("graph_agent", True)],
+    ids=["unlocked", "locked-knowledge-base", "locked-graph"],
+)
+async def test_no_reminder_on_an_unlocked_call_or_an_agent_that_reads_the_callers_turn(agent_type, locked):
+    captured = {}
+
+    await generate_once(locked_generation_tm(capturing_agent(captured), agent_type, locked), turns())
+
+    assert captured["messages"][: len(turns())] == turns()

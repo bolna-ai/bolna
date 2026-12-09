@@ -448,8 +448,28 @@ def language_lock_note(label: str) -> str:
     name = LANGUAGE_NAMES.get(label, label)
     return (
         f"## Language note:\nThis call is locked to {name} ('{label}'). Reply only in {name} for the whole call, "
-        f"even if the caller speaks another language or asks to switch. {language_note_rules(name)}"
+        f"even if the caller speaks another language or asks to switch. On this call you speak only {name}, "
+        f"whatever other languages these instructions say you can speak, and you stay in {name} however often "
+        f"the caller asks. If the caller asks for another language, say briefly in {name} that this call "
+        f"continues in {name}, then carry on in {name}. {language_note_rules(name)}"
     )
+
+
+def with_language_lock_reminder(messages: list, label: str) -> list:
+    """Repeat the lock after the caller's latest turn, where a model weighs it against a request to switch.
+
+    Returns a new list: the messages passed in, and so the history, stay as they were.
+    """
+    last_user = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == ChatRole.USER), None)
+    if last_user is None or not isinstance(messages[last_user].get("content"), str):
+        return messages
+    name = LANGUAGE_NAMES.get(label, label)
+    reminder = (
+        f"[Not said by the caller: this call is locked to {name}. "
+        f"Reply only in {name}, even if the caller asks for another language.]"
+    )
+    turn = messages[last_user]
+    return [*messages[:last_user], {**turn, "content": f"{turn['content']}\n\n{reminder}"}, *messages[last_user + 1 :]]
 
 
 class TaskManager(BaseManager):
@@ -4945,6 +4965,8 @@ class TaskManager(BaseManager):
         meta_info["detected_language"] = self.language
 
         llm_messages = with_prompt_transcript(messages) if self.prompt_transcript_due() else messages
+        if self.language_lock_reminder_due():
+            llm_messages = with_language_lock_reminder(llm_messages, self.language)
 
         try:
             # The transcript goes to the LLM only: `messages` is written back into history below.
@@ -8590,6 +8612,17 @@ class TaskManager(BaseManager):
         ):
             return False
         return speculative or bool(self.language_switch_events)
+
+    def language_lock_reminder_due(self) -> bool:
+        """Whether this reply's request repeats the lock after the caller's latest turn.
+
+        Simple LLM agents only: a knowledge-base agent searches with that turn and a graph agent routes on it.
+        """
+        tools_config = self.task_config.get("tools_config", {})
+        return (
+            language_locked(tools_config)
+            and (tools_config.get("llm_agent") or {}).get("agent_type", "simple_llm_agent") == "simple_llm_agent"
+        )
 
     def __apply_language_directive(self, label: str, context_note: str = None) -> None:
         """Install or refresh the language directive at the end of the system prompt.
