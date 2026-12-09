@@ -260,7 +260,16 @@ These are the current supported ASRs Providers:
 | Provider     | Environment variable to be added in `.env` file |
 |--------------|-------------------------------------------------|
 | Deepgram     | `DEEPGRAM_AUTH_TOKEN`                           |
+| Zoom Scribe Live | `ZOOM_AI_API_KEY` |
 | Bolna (self-hosted, OpenAI Realtime transcription protocol) | `REALTIME_TRANSCRIBER_URL` (`{model}` is replaced by the model), `REALTIME_TRANSCRIBER_KEY` |
+
+Set `tools_config.transcriber` to use Zoom Scribe Live. For English Pro, use a Zoom AI Services key with premium model access.
+
+```json
+{"provider": "zoom_scribe", "model": "zoom-scribe-en-pro", "language": "en"}
+```
+
+For automatic language detection, set `model` to `zoom-scribe-multilingual` and `language` to `auto`. For Korean, use that same model with `language` set to `ko`. The other language-specific models are `zoom-scribe-en`, `zoom-scribe-zh`, `zoom-scribe-fr`, `zoom-scribe-it`, `zoom-scribe-pt`, `zoom-scribe-ja`, `zoom-scribe-ar`, `zoom-scribe-de` and `zoom-scribe-es`.
 
 </details>
 &nbsp;<br>
