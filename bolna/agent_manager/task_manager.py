@@ -424,6 +424,34 @@ def streams_pipeline(turn_based_conversation, enforce_streaming):
     return enforce_streaming or not turn_based_conversation
 
 
+def language_locked(tools_config: dict) -> bool:
+    """A language-locked call stays in its starting language: no detector, switch judge or switch tool may move it."""
+    return bool(tools_config.get("language_lock"))
+
+
+def language_note_rules(name: str) -> str:
+    """The rules a call's switch note and lock note both carry after naming the reply language."""
+    return (
+        f"This instruction overrides all other language preferences, "
+        f"language-selection rules, and multilingual script variants. "
+        f"For the remainder of the call, use only the {name} version of every question, FAQ, "
+        f"sample response, objection-handling response, and closing line. If a {name} version "
+        f"is not provided, translate the available version into clear, natural {name} while "
+        f"preserving its exact meaning. Never translate or alter proper nouns, brand names, "
+        f"alphanumeric identifiers, digits, codes, or lines these instructions mark as "
+        f"verbatim/legal — read those exactly as written; they are language-neutral."
+    )
+
+
+def language_lock_note(label: str) -> str:
+    """The standing language note of a language-locked call."""
+    name = LANGUAGE_NAMES.get(label, label)
+    return (
+        f"## Language note:\nThis call is locked to {name} ('{label}'). Reply only in {name} for the whole call, "
+        f"even if the caller speaks another language or asks to switch. {language_note_rules(name)}"
+    )
+
+
 class TaskManager(BaseManager):
     # Class-level default on purpose: __process_output_loop reads this for EVERY call (including
     # single-language ones), so an instance-only assignment that ever landed in a conditional
@@ -1922,7 +1950,9 @@ class TaskManager(BaseManager):
 
         LEGACY flow only (call site gates on __language_switch_enabled): it is the sole
         switch mechanism there. In the LLM-driven flow the judge is the single switching
-        authority and the main LLM carries no switch tool."""
+        authority and the main LLM carries no switch tool. A language-locked call never gets it."""
+        if language_locked(self.task_config.get("tools_config", {})):
+            return
         has_pool = isinstance(self.tools.get("transcriber"), TranscriberPool) or isinstance(
             self.tools.get("synthesizer"), SynthesizerPool
         )
@@ -2076,11 +2106,17 @@ class TaskManager(BaseManager):
                         self.transcriber_provider = serving.get("provider", serving.get("model"))
 
                     # Detector tap: enabled → per-turn buffer feeds the Switch LLM; disabled → legacy heuristic.
-                    LID_PROVIDER = self.task_config.get("tools_config", {}).get(
-                        "language_switch_lid_provider"
-                    ) or os.getenv("LID_PROVIDER", "sarvam")
+                    # A language-locked call gets no tap: the pool starts one only for a named provider.
+                    locked = language_locked(self.task_config["tools_config"])
+                    LID_PROVIDER = (
+                        None
+                        if locked
+                        else self.task_config.get("tools_config", {}).get("language_switch_lid_provider")
+                        or os.getenv("LID_PROVIDER", "sarvam")
+                    )
                     lid_config = {"telephony_provider": provider, "labels": list(transcribers.keys())}
                     switch_enabled = self.__language_switch_enabled()
+                    legacy_lid_heuristic = not switch_enabled and not locked
                     if switch_enabled:
                         # language_switch_llm (azure or jev flag) overrides the model; absent → default.
                         self.language_switcher = build_language_switcher(
@@ -2102,7 +2138,7 @@ class TaskManager(BaseManager):
                         multilingual_config=multilingual,
                         lid_provider=LID_PROVIDER,
                         lid_config=lid_config,
-                        on_lid_switch=None if switch_enabled else self.switch_language,
+                        on_lid_switch=self.switch_language if legacy_lid_heuristic else None,
                         lazy_legs=True,
                         fallbacks=fallbacks,
                         on_fallback=self.__on_transcriber_fallback,
@@ -2110,8 +2146,8 @@ class TaskManager(BaseManager):
                     logger.info(
                         f"TranscriberPool created with labels={list(transcribers.keys())}, "
                         f"active='{active_label}', language_switch_enabled={switch_enabled}, "
-                        f"lid_provider={LID_PROVIDER!r}, "
-                        f"legacy_lid_heuristic={not switch_enabled}, lazy_legs={self.tools['transcriber'].lazy_legs}"
+                        f"language_lock={locked}, lid_provider={LID_PROVIDER!r}, "
+                        f"legacy_lid_heuristic={legacy_lid_heuristic}, lazy_legs={self.tools['transcriber'].lazy_legs}"
                     )
                     if switch_enabled:
                         # Idle-flush fallback: recovers the stuck-language deadlock where
@@ -2867,8 +2903,12 @@ class TaskManager(BaseManager):
         # the main LLM opening partly in Hindi before any switch ever happened (7c7d4b00) and
         # closing in English after a clean all-Telugu run (a39f691c) — a switch-time-only note
         # cannot cover either. Multilingual path only; single-language agents are untouched.
-        if self.language_switcher is not None and self.system_prompt.get("content"):
-            self.__apply_language_directive(self.language)
+        # A language-locked call gets its lock note instead, the only language order it ever carries.
+        if self.system_prompt.get("content"):
+            if language_locked(self.task_config["tools_config"]):
+                self.__apply_language_directive(self.language, language_lock_note(self.language))
+            elif self.language_switcher is not None:
+                self.__apply_language_directive(self.language)
 
         # If using knowledge_agent, inject the prompt into agent config so agent can read it
         try:
@@ -6616,9 +6656,10 @@ class TaskManager(BaseManager):
             )
 
     async def _maybe_update_tts_language(self, meta_info):
-        """Point a single-connection Sarvam TTS at the language ASR auto-detected; no-op otherwise."""
+        """Point a single-connection Sarvam TTS at the language ASR auto-detected; no-op otherwise and on a
+        language-locked call."""
         detected = (meta_info or {}).get("detected_language_code")
-        if not detected:
+        if not detected or language_locked(self.task_config["tools_config"]):
             return
         set_language = getattr(self.tools.get("synthesizer"), "set_target_language", None)
         if set_language is None:
@@ -7115,8 +7156,10 @@ class TaskManager(BaseManager):
         by dashboard-backend from the LANGUAGE_SWITCH/llm_language_switch feature
         flag (user- or org-level grant). Truthy → new flow (unbiased detector +
         Switch LLM); false/absent → legacy flow (switch tool + LID heuristic).
+        A language-locked call runs neither flow, whatever the flag says.
         """
-        return bool(self.task_config.get("tools_config", {}).get("llm_language_switch"))
+        tools_config = self.task_config.get("tools_config", {})
+        return bool(tools_config.get("llm_language_switch")) and not language_locked(tools_config)
 
     def __open_detected_language(self, holder, label=None) -> None:
         """Start connecting the voice of the language the detector hears, so a switch to it finds the voice ready.
@@ -8528,14 +8571,7 @@ class TaskManager(BaseManager):
         return (
             f"## Language note:\nThe user is now speaking {name} ('{label}'). From this point onward, "
             f"respond only in {name}, regardless of the language used earlier in the conversation or "
-            f"elsewhere in this prompt. This instruction overrides all other language preferences, "
-            f"language-selection rules, and multilingual script variants. "
-            f"For the remainder of the call, use only the {name} version of every question, FAQ, "
-            f"sample response, objection-handling response, and closing line. If a {name} version "
-            f"is not provided, translate the available version into clear, natural {name} while "
-            f"preserving its exact meaning. Never translate or alter proper nouns, brand names, "
-            f"alphanumeric identifiers, digits, codes, or lines these instructions mark as "
-            f"verbatim/legal — read those exactly as written; they are language-neutral."
+            f"elsewhere in this prompt. {language_note_rules(name)}"
         )
 
     def prompt_transcript_due(self, speculative: bool = False) -> bool:

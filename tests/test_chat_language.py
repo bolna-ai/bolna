@@ -160,6 +160,7 @@ def test_a_multilingual_jev_agent_gets_a_chat_judge(monkeypatch):
     "overrides",
     [
         {"llm_language_switch": False},
+        {"language_lock": True},
         {"transcriber": {"language": "hi"}},
         {"transcriber": {"multilingual": {"hi": {}}, "active": "hi"}},
         # Chats run on Jev only: an agent on the LLM judge gets no chat LID.

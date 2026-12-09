@@ -50,10 +50,15 @@ def script_decision(message: str, labels: list, active_label: str) -> dict | Non
 
 def build_chat_language_switcher(tools_config: dict, run_id: str | None = None) -> JevLanguageSwitcher | None:
     """The chat's Jev judge, or None when chat LID is off: the agent needs two or more languages, the LLM language
-    switch, and a Jev model. There is no LLM-judge fallback for chats."""
+    switch, no language lock, and a Jev model. There is no LLM-judge fallback for chats."""
     labels = list(((tools_config.get("transcriber") or {}).get("multilingual") or {}).keys())
     model = tools_config.get("language_switch_llm") or ""
-    if not tools_config.get("llm_language_switch") or len(labels) < 2 or not model.startswith(JEV_MODEL_PREFIX):
+    if (
+        not tools_config.get("llm_language_switch")
+        or tools_config.get("language_lock")
+        or len(labels) < 2
+        or not model.startswith(JEV_MODEL_PREFIX)
+    ):
         return None
     if not os.getenv("TYPESAFE_API_KEY", "").strip():
         logger.warning("Chat language detection off: TYPESAFE_API_KEY not set")
