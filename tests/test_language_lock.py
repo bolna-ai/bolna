@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import bolna.agent_manager.task_manager as tmmod
-from bolna.agent_manager.task_manager import TaskManager, with_language_lock_reminder
+from bolna.agent_manager.task_manager import TaskManager
+from bolna.helpers.language_lock import with_language_lock_reminder
 from tests.test_prompt_transcript import generate_once, generation_tm
 
 VOICE = {
