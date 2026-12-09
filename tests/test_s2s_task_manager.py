@@ -7,6 +7,7 @@ and DTMF forwarding.
 
 import asyncio
 import audioop
+import base64
 import json
 import time
 from types import SimpleNamespace
@@ -77,6 +78,8 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
         trigger_response=AsyncMock(),
         can_prompt_during_tool_call=True,
         tool_call_finished=MagicMock(),
+        take_unfinished_turn=MagicMock(return_value=("", None)),
+        has_open_turn=MagicMock(return_value=False),
     )
     output = SimpleNamespace(
         handle=AsyncMock(), handle_interruption=AsyncMock(), get_provider=MagicMock(return_value=io_provider)
@@ -219,6 +222,186 @@ class TestLoopTermination:
                 pytest.fail("run loop did not tear down after the caller hung up")
 
         provider.disconnect.assert_awaited_once()
+
+
+class _GoesQuietAfter:
+    """A Gemini socket that sends its frames, then goes silent the way it does once the caller is gone.
+    A callable among the frames runs at that point instead of being sent, and is awaited if async."""
+
+    def __init__(self, frames, on_quiet):
+        self.frames = list(frames)
+        self.on_quiet = on_quiet
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        while self.frames:
+            frame = self.frames.pop(0)
+            if callable(frame):
+                result = frame()
+                if asyncio.iscoroutine(result):
+                    await result
+                continue
+            return json.dumps(frame)
+        self.on_quiet()
+        await asyncio.Event().wait()
+
+    async def send(self, payload):
+        pass
+
+    async def close(self):
+        pass
+
+
+class TestHangupMidTurn:
+    """A caller who hangs up before the model finishes its turn (often mid-welcome) never gets
+    a turnComplete, which is where the turn's words and tokens are recorded."""
+
+    async def _run_call(self, frames_for):
+        """Run a Gemini call whose socket sends frames_for(tm), then goes quiet as the caller hangs up."""
+        tm = make_tm(io_provider="default", web=True, in_rate=16000)
+        tm.conversation_config = {}
+        tm.s2s = SimpleNamespace(welcome_audio_gate_ms=0)
+        tm.kwargs["agent_welcome_message"] = ""
+        tm.on_turn_usage = AsyncMock()
+        gemini = GeminiLiveS2S(system_prompt="p", voice="Kore", model="gemini-3.1-flash-live-preview", api_key="k")
+        gemini.connect = AsyncMock()
+        gemini._ws = _GoesQuietAfter(
+            frames_for(tm),
+            on_quiet=lambda: tm.audio_queue.put_nowait({"data": None, "meta_info": {"eos": True}}),
+        )
+
+        with (
+            patch.object(TaskManager, "_build_s2s_provider", return_value=gemini),
+            patch.object(TaskManager, "_s2s_output_loop", AsyncMock()),
+            patch.object(TaskManager, "_TaskManager__check_for_completion", AsyncMock()),
+            patch("bolna.agent_manager.task_manager.convert_to_request_log") as request_log,
+            patch("bolna.agent_manager.task_manager.S2S_TURN_CLOSE_GRACE_S", 0.3),
+        ):
+            runner = asyncio.create_task(tm._run_s2s_conversation())
+            done, _ = await asyncio.wait({runner}, timeout=5)
+            if runner not in done:
+                runner.cancel()
+                pytest.fail("run loop did not tear down after the caller hung up")
+        return tm, request_log
+
+    async def test_the_cut_off_turn_still_reaches_the_transcript_and_billing(self):
+        tm, request_log = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Hi, this is Surya "}}},
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                {"serverContent": {"outputTranscription": {"text": "from Comet."}}},
+            ]
+        )
+
+        tm.conversation_history.append_assistant.assert_called_once_with("Hi, this is Surya from Comet.")
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+        assert request_log.call_args.kwargs["output_tokens"] == 45
+        tm.on_turn_usage.assert_called_once_with(120, 45, 0)
+
+    async def test_a_turn_completing_as_the_call_ends_is_still_billed(self):
+        # Gemini lets go of a completed turn before handing it over, so teardown cannot find it.
+        _, request_log = await self._run_call(
+            lambda tm: [
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                lambda: setattr(tm, "conversation_ended", True),  # the hangup lands just before turnComplete
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+        assert request_log.call_args.kwargs["output_tokens"] == 45
+
+    async def test_a_turn_gemini_closes_after_the_hangup_is_billed_from_its_real_usage(self):
+        # Gemini can report a turn's usage only as it closes the turn, after the caller has gone.
+        tm, request_log = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Hi, this is Surya "}}},
+                lambda: _hang_up(tm),
+                {"serverContent": {"outputTranscription": {"text": "from Comet."}}},
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        tm.conversation_history.append_assistant.assert_called_once_with("Hi, this is Surya from Comet.")
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+        assert request_log.call_args.kwargs["output_tokens"] == 45
+
+    async def test_teardown_waits_out_the_welcome_audio_gemini_still_thinks_is_playing(self):
+        # Gemini holds turnComplete until its audio would have played out, well past the grace on its own.
+        one_second = base64.b64encode(_silence_pcm(24000)).decode()
+        tm, request_log = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Hi, this is Surya."}}},
+                lambda: _hang_up(tm),
+                {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": one_second}}]}}},
+                lambda: asyncio.sleep(0.6),
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+        # The call's billed length must not include this wait.
+        assert tm._s2s_hangup_wait_s >= 0.5
+
+    async def test_a_tool_still_running_at_hangup_never_reaches_the_model(self):
+        # Its result would have Gemini answer, and bill, a caller who has gone.
+        delivered = []
+
+        async def slow_tool():
+            await asyncio.sleep(0.1)
+            delivered.append(True)
+
+        await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Let me check."}}},
+                lambda: tm._s2s_track_task(asyncio.create_task(slow_tool()), call_id="c1"),
+                lambda: _hang_up(tm),
+            ]
+        )
+
+        assert delivered == []
+
+    async def test_the_callers_last_words_are_kept_with_the_answer_after_hangup(self):
+        # Gemini finalises the caller's words only once it starts answering, which can be after the hangup.
+        tm, _ = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"inputTranscription": {"text": "Okay, bye."}}},
+                lambda: _hang_up(tm),
+                {"serverContent": {"outputTranscription": {"text": "Goodbye!"}}},
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        tm.conversation_history.append_user.assert_called_once_with("Okay, bye.")
+        tm.conversation_history.append_assistant.assert_called_once_with("Goodbye!")
+
+    async def test_the_wait_for_a_long_answer_is_capped(self):
+        five_seconds = base64.b64encode(_silence_pcm(24000 * 5)).decode()
+        with patch("bolna.agent_manager.task_manager.S2S_TURN_CLOSE_MAX_WAIT_S", 0.3):
+            started = time.time()
+            await self._run_call(
+                lambda tm: [
+                    {"serverContent": {"outputTranscription": {"text": "Let me explain."}}},
+                    lambda: _hang_up(tm),
+                    {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": five_seconds}}]}}},
+                ]
+            )
+
+        assert time.time() - started < 2
+
+
+async def _hang_up(tm):
+    tm.audio_queue.put_nowait({"data": None, "meta_info": {"eos": True}})
+    while not tm.conversation_ended:
+        await asyncio.sleep(0.01)
 
 
 class TestAudioIngest:

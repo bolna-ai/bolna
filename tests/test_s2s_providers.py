@@ -491,6 +491,38 @@ class TestGeminiTranscriptBoundaries:
         finals = [e.content for e in await drain(provider) if isinstance(e, TranscriptDelta) and e.is_final]
         assert finals == ["first", "second"]
 
+    async def test_a_turn_the_caller_hung_up_on_is_handed_back_once(self):
+        # turnComplete never arrives once the caller is gone, so teardown asks for the turn instead.
+        provider = make_gemini()
+        attach_ws(
+            provider,
+            [
+                {"serverContent": {"outputTranscription": {"text": "Hi, this is Surya "}}},
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                {"serverContent": {"outputTranscription": {"text": "from Comet."}}},
+            ],
+        )
+        assert not [e for e in await drain(provider) if isinstance(e, ResponseDone)]
+        assert provider.take_unfinished_turn() == (
+            "Hi, this is Surya from Comet.",
+            S2SUsage(input_tokens=120, output_tokens=45),
+        )
+        assert provider.take_unfinished_turn() == ("", None)
+
+    async def test_a_completed_turn_leaves_nothing_to_hand_back(self):
+        # Teardown runs on every call; a turn already billed at turnComplete must not be billed again.
+        provider = make_gemini()
+        attach_ws(
+            provider,
+            [
+                {"serverContent": {"outputTranscription": {"text": "Hello"}}},
+                {"usageMetadata": {"promptTokenCount": 3, "responseTokenCount": 4}},
+                {"serverContent": {"turnComplete": True}},
+            ],
+        )
+        await drain(provider)
+        assert provider.take_unfinished_turn() == ("", None)
+
 
 class TestGeminiEventMapping:
     async def test_maps_server_content(self):

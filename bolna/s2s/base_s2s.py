@@ -82,6 +82,14 @@ class BaseS2SProvider(ABC):
         self.turn_latencies.append(entry)
         self.cancel_turn()
 
+    def take_unfinished_turn(self) -> tuple[str, Optional[S2SUsage]]:
+        """The open turn's agent text and usage, for a call that ends before the provider closes the turn."""
+        return "", None
+
+    def has_open_turn(self) -> bool:
+        """Whether a turn is under way whose usage arrives only when the provider closes it."""
+        return False
+
     @abstractmethod
     async def connect(self) -> None:
         """Open the session and block until the provider accepts the config."""
