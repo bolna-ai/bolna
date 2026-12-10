@@ -210,12 +210,12 @@ class ElevenlabsBase(StreamSynthesizer):
         return resample(chunk, int(self.sampling_rate), format="pcm", original_sample_rate=self.wire_pcm_rate)
 
     def _unpack_receiver_message(self, item):
-        """ElevenLabs receivers yield (audio, text_synthesized); an end of turn may add whether ElevenLabs itself
-        reported the turn's audio finished."""
-        audio, text_synthesized, *finished = item
+        """ElevenLabs receivers yield (audio, text_synthesized); an end of turn may add the sequence whose flush
+        ElevenLabs reported finished."""
+        audio, text_synthesized, *finished_for = item
         meta = {"text_synthesized": text_synthesized}
         if audio == b"\x00":
-            meta["turn_audio_complete"] = bool(finished and finished[0])
+            meta["turn_audio_complete_for"] = finished_for[0] if finished_for else None
         return audio, meta
 
     def _get_output_format(self):
@@ -664,6 +664,8 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
         # last_text_sent stays true between turns, so it cannot say whether a turn is still
         # open. This does, and keeps a dropped socket from ending an already-ended turn twice.
         self._turn_eos_emitted = True
+        # Sequences flushed on the current socket that ElevenLabs has yet to report finished, oldest first.
+        self._flushed_sequences = deque()
         self._connect_lock = asyncio.Lock()
         self._keep_alive_task = None
         self._reconnect_task = None
@@ -755,6 +757,8 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
             await websocket.send(json.dumps(self._session_message()))
             self._last_send_time = time.perf_counter()
             self._new_turn_pending = True
+            # A new socket never answers the old one's flushes.
+            self._flushed_sequences.clear()
             # Teardown is over once a replacement is up.
             self._interrupted = False
             if not self.connection_time:
@@ -907,6 +911,7 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                     if ws is None:
                         self._classify_lost_socket("before flush")
                         return
+                    self._flushed_sequences.append(sequence_id)
                     await ws.send(json.dumps({"flush": True}))
                     self._last_send_time = time.perf_counter()
                     self._new_turn_pending = True
@@ -922,7 +927,8 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
             logger.error(f"Unexpected error in sender: {e}")
 
     async def receiver(self):
-        """Yields (audio_chunk, text_spoken) tuples, or (b'\\x00', '') for end-of-stream."""
+        """Yields (audio_chunk, text_spoken) tuples; a turn ends with (b'\\x00', '', sequence_id) when ElevenLabs
+        reports that sequence's flush finished, or (b'\\x00', '') when it ends any other way."""
         audio_chunk_count = 0
         not_connected_since = None
         consecutive_errors = 0
@@ -991,7 +997,7 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                     logger.info(f"WS recv is_final_audio_for_turn trace_id={self.ws_trace_id}")
                     audio_chunk_count = 0
                     self._turn_eos_emitted = True
-                    yield b"\x00", "", True
+                    yield b"\x00", "", self._flushed_sequences.popleft() if self._flushed_sequences else None
 
             except websockets.exceptions.ConnectionClosed:
                 # Keep looping rather than breaking as v1 does: barge-in closes the socket

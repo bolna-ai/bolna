@@ -277,16 +277,48 @@ def test_sender_opens_a_turn_then_flushes_it():
     assert not any(i["inputs"][0].get("new_turn") for i in inputs[1:]), "new_turn only on the first"
     assert v3.websocket.sent[-1] == {"flush": True}
     assert not any("close_socket" in m for m in v3.websocket.sent), "close_socket would end the session"
+    assert list(v3._flushed_sequences) == [1]
 
 
 def test_turn_end_marker_yields_the_sentinel():
     v3 = _make()
     v3.websocket = FakeWS([_audio_msg("hi"), _turn_end_msg()])
+    v3._flushed_sequences.append(4)
     v3.ws_send_time = 1.0
     got = asyncio.run(_drain(v3))
     assert got[0][1] == "hi", "alignment chars carry the spoken text"
-    assert (b"\x00", "", True) in got, "is_final_audio_for_turn ends the turn, reported finished"
-    assert v3._unpack_receiver_message(got[-1])[1]["turn_audio_complete"] is True
+    assert (b"\x00", "", 4) in got, "is_final_audio_for_turn ends the turn, reported finished for its flush"
+    assert v3._unpack_receiver_message(got[-1])[1]["turn_audio_complete_for"] == 4
+
+
+def test_each_turn_end_marker_answers_the_oldest_open_flush():
+    """With no contexts, a turn still speaking when the next is flushed ends under the next turn's meta."""
+    v3 = _make()
+    v3.websocket = FakeWS([_audio_msg("first"), _turn_end_msg(), _audio_msg("second"), _turn_end_msg()])
+    v3._flushed_sequences.extend([5, 6])
+    v3.ws_send_time = 1.0
+    ends = []
+
+    async def two_turn_ends():
+        async for item in v3.receiver():
+            if item[0] == b"\x00":
+                ends.append(item)
+                if len(ends) == 2:
+                    return
+
+    asyncio.run(asyncio.wait_for(two_turn_ends(), timeout=2.0))
+    assert ends == [(b"\x00", "", 5), (b"\x00", "", 6)]
+
+
+async def test_a_new_socket_forgets_the_old_ones_flushes(monkeypatch):
+    async def connect(url, **_):
+        return FakeWS()
+
+    monkeypatch.setattr(elevenlabs_synthesizer.websockets, "connect", connect)
+    v3 = _make()
+    v3._flushed_sequences.append(5)
+    await v3.establish_connection()
+    assert not v3._flushed_sequences
 
 
 # ---------------------------------------------------------------------------
@@ -349,7 +381,7 @@ def test_a_drop_mid_turn_still_ends_it():
     v3.websocket = FakeWS()
     got = asyncio.run(_drain(v3, timeout=1.0))
     assert (b"\x00", "") in got, "otherwise playback stays marked in progress"
-    assert v3._unpack_receiver_message((b"\x00", ""))[1]["turn_audio_complete"] is False, "a drop is not a finish"
+    assert v3._unpack_receiver_message((b"\x00", ""))[1]["turn_audio_complete_for"] is None, "a drop is not a finish"
 
 
 def test_monitor_stops_once_the_call_is_over():

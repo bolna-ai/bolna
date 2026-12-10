@@ -279,7 +279,9 @@ async def test_unstored_reply_is_captured_and_handed_over_at_its_end():
 
 
 @pytest.mark.asyncio
-async def test_provider_reported_finish_reaches_the_cache():
+@pytest.mark.parametrize("finished_for,provider_finished", [(3, True), (2, False), (None, False)])
+async def test_only_the_reply_s_own_reported_finish_reaches_the_cache(finished_for, provider_finished):
+    """An earlier turn's end can arrive under this reply's sequence; it must not vouch for this reply's audio."""
     cache = _cache()
     cache.finish_capture = MagicMock()
     tm = _tm(cache)
@@ -288,7 +290,7 @@ async def test_provider_reported_finish_reaches_the_cache():
     tm._TaskManager__capture_reply_audio(
         {
             "data": b"\x00",
-            "meta_info": {"sequence_id": 3, "end_of_synthesizer_stream": True, "turn_audio_complete": True},
+            "meta_info": {"sequence_id": 3, "end_of_synthesizer_stream": True, "turn_audio_complete_for": finished_for},
         }
     )
-    assert cache.finish_capture.call_args.args[2] is True
+    assert cache.finish_capture.call_args.args[2] is provider_finished
