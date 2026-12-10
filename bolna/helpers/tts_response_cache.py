@@ -7,12 +7,18 @@ import struct
 import time
 from dataclasses import dataclass, field
 
-from botocore.exceptions import ClientError
-
 from bolna.constants import PREPROCESS_DIR
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.tts_clips import plausible_length, recall_clip, remember_clip
-from bolna.helpers.utils import BUCKET_NAME, get_md5_hash, get_s3_file, list_s3_objects, s3_client, store_file
+from bolna.helpers.tts_clips import forget_clip, plausible_length, recall_clip, remember_clip
+from bolna.helpers.utils import (
+    BUCKET_NAME,
+    get_md5_hash,
+    get_s3_file,
+    list_s3_objects,
+    put_s3_file_if,
+    s3_file_version,
+    store_file,
+)
 
 logger = configure_logger(__name__)
 
@@ -20,13 +26,13 @@ CACHE_ROOT = "tts_cache"
 CLIP_SUFFIX = ".clip"
 # How long a pod trusts its list of stored clips before listing the store again.
 MANIFEST_REFRESH_S = 300
-# S3 answers a conditional write that another write beat with one of these.
-LOST_WRITE_RACE = ("PreconditionFailed", "ConditionalRequestConflict")
+UNLISTED = object()
 
 
 @dataclass
 class Manifest:
-    keys: set = field(default_factory=set)
+    # Each stored clip's last-modified time as listed, or None for a clip this process stored or found stored since.
+    keys: dict = field(default_factory=dict)
     loaded_at: float = 0.0
     loading: asyncio.Task | None = None
 
@@ -152,9 +158,15 @@ class TtsResponseCache:
                 return
             blob = encode_clip(capture.audio_format, capture.chunks)
             stored = await self._write(capture.object_key, blob)
-            _manifests.setdefault(capture.prefix, Manifest()).keys.add(capture.object_key)
+            if stored is None:
+                logger.info(
+                    f"Reply clip {capture.object_key} is still being stored by another process, not recording it yet"
+                )
+                return
+            _manifests.setdefault(capture.prefix, Manifest()).keys[capture.object_key] = None
             if not stored:
                 # Every process plays the take stored first, loading it on its next play of the line.
+                forget_clip(capture.object_key)
                 logger.info(f"Reply clip {capture.object_key} was stored by another process first, keeping that take")
                 return
             remember_clip(capture.object_key, blob)
@@ -167,7 +179,18 @@ class TtsResponseCache:
             cutoff = self._cutoff()
             started = time.perf_counter()
             listed = await self._list(prefix)
-            manifest.keys = {key for key, modified in listed if modified >= cutoff}
+            keys = {key: modified for key, modified in listed if modified >= cutoff}
+            listed_keys = {key for key, _ in listed}
+            # A clip this process stored or found stored after the listing began stays until a listing shows it.
+            keys |= {
+                key: None for key, modified in manifest.keys.items() if modified is None and key not in listed_keys
+            }
+            for key in manifest.keys.keys() | keys.keys():
+                before, after = manifest.keys.get(key, UNLISTED), keys.get(key, UNLISTED)
+                # A held take that was replaced or expired is dropped, so the next play loads the stored one.
+                if after is UNLISTED or (before is not None and before != after):
+                    forget_clip(key)
+            manifest.keys = keys
             elapsed_ms = (time.perf_counter() - started) * 1000
             logger.info(
                 f"Loaded {len(manifest.keys)} of {len(listed)} reply clips under {prefix} in {elapsed_ms:.0f} ms"
@@ -192,7 +215,7 @@ class TtsResponseCache:
 
     async def _write(self, object_key, blob):
         """Store blob unless a take of the line within max age is already stored: True when this take is stored,
-        False when the stored one is kept."""
+        False when the stored one is kept, None while another process's write of the line is still landing."""
         if self.local:
             path = os.path.join(PREPROCESS_DIR, object_key)
             if os.path.isfile(path) and os.path.getmtime(path) >= self._cutoff():
@@ -200,24 +223,14 @@ class TtsResponseCache:
             if not await store_file(file_key=object_key, file_data=blob, content_type="clip", local=True):
                 raise OSError(f"could not write {path}")
             return True
-        s3 = await s3_client()
-        try:
-            await s3.put_object(Bucket=BUCKET_NAME, Key=object_key, Body=blob, IfNoneMatch="*")
-            return True
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") not in LOST_WRITE_RACE:
-                raise
-        stored = await s3.head_object(Bucket=BUCKET_NAME, Key=object_key)
-        if stored["LastModified"].timestamp() >= self._cutoff():
+        stored = await put_s3_file_if(BUCKET_NAME, object_key, blob, IfNoneMatch="*")
+        if stored is not False:
+            return stored
+        modified, etag = await s3_file_version(BUCKET_NAME, object_key)
+        if modified >= self._cutoff():
             return False
-        try:
-            # Replaces the expired take only while it is still the one stored.
-            await s3.put_object(Bucket=BUCKET_NAME, Key=object_key, Body=blob, IfMatch=stored["ETag"])
-            return True
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") not in LOST_WRITE_RACE:
-                raise
-            return False
+        # Replaces the expired take only while it is still the one stored.
+        return await put_s3_file_if(BUCKET_NAME, object_key, blob, IfMatch=etag)
 
     async def _read(self, object_key):
         if not self.local:

@@ -368,6 +368,29 @@ async def list_s3_objects(bucket_name, prefix):
     return objects
 
 
+async def put_s3_file_if(bucket_name, file_key, file_data, **condition):
+    """Write file_data only under condition (IfNoneMatch="*" or IfMatch=<ETag>): True when written, False when the
+    condition failed, None while a conflicting conditional write of the key is still in progress."""
+    s3 = await s3_client()
+    try:
+        await s3.put_object(Bucket=bucket_name, Key=file_key, Body=file_data, **condition)
+        return True
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code == "PreconditionFailed":
+            return False
+        if code == "ConditionalRequestConflict":
+            return None
+        raise
+
+
+async def s3_file_version(bucket_name, file_key):
+    """(last-modified epoch seconds, ETag) of a stored object."""
+    s3 = await s3_client()
+    stored = await s3.head_object(Bucket=bucket_name, Key=file_key)
+    return stored["LastModified"].timestamp(), stored["ETag"]
+
+
 async def store_file(
     bucket_name=None, file_key=None, file_data=None, content_type="json", local=False, preprocess_dir=None
 ):
@@ -443,11 +466,13 @@ async def get_raw_audio_bytes(
 
 
 async def store_raw_audio_bytes(audio, filename, agent_name=None, audio_format="mp3", assistant_id=None, local=False):
-    """Store a clip where get_raw_audio_bytes reads it back."""
+    """Store a clip where get_raw_audio_bytes reads it back unless one is already there: True when this one is stored."""
     file_key = agent_audio_key(filename, audio_format, agent_name=agent_name, assistant_id=assistant_id, local=local)
-    await store_file(
-        bucket_name=BUCKET_NAME, file_key=file_key, file_data=audio, content_type=audio_format, local=local
-    )
+    if not local:
+        return await put_s3_file_if(BUCKET_NAME, file_key, audio, IfNoneMatch="*") is True
+    if os.path.isfile(os.path.join(PREPROCESS_DIR, file_key)):
+        return False
+    return await store_file(file_key=file_key, file_data=audio, content_type=audio_format, local=True)
 
 
 def scalar_fields(data, max_len=120):

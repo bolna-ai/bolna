@@ -33,16 +33,22 @@ def recall_clip(key):
 
 
 def remember_clip(key, clip):
+    """Hold clip for key, replacing any clip held for it."""
     global _clip_bytes
-    if key in _clips:
-        _clips.move_to_end(key)
-        return
+    forget_clip(key)
     _clips[key] = clip
     _clip_bytes += len(clip)
     while _clip_bytes > CLIP_MEMORY_BYTES and len(_clips) > 1:
         evicted_key, evicted = _clips.popitem(last=False)
         _clip_bytes -= len(evicted)
         logger.info(f"Evicted clip {evicted_key} ({len(evicted)} bytes) to keep clip memory under {CLIP_MEMORY_BYTES}")
+
+
+def forget_clip(key):
+    global _clip_bytes
+    clip = _clips.pop(key, None)
+    if clip is not None:
+        _clip_bytes -= len(clip)
 
 
 def wire_seconds(audio, mulaw_wire):
@@ -128,8 +134,16 @@ async def _load_or_render(synth, text, key, mulaw_wire, storage):
             if not plausible_length(seconds, text):
                 logger.error(f"Fixed-line clip {key} is {seconds:.2f}s for {len(text)} chars, not storing it")
                 return
-            await store_raw_audio_bytes(clip, key, **storage)
-            logger.info(f"Stored fixed-line clip {key} ({len(clip)} bytes)")
+            try:
+                stored = await store_raw_audio_bytes(clip, key, **storage)
+            except Exception as e:
+                logger.error(f"Could not store fixed-line clip {key}, playing it from this process only: {e}")
+            else:
+                if not stored:
+                    # Every process plays the take stored first, reading it on its next play of the line.
+                    logger.info(f"Fixed-line clip {key} was stored by another process first, keeping that take")
+                    return
+                logger.info(f"Stored fixed-line clip {key} ({len(clip)} bytes)")
         remember_clip(key, clip)
     except Exception as e:
         logger.error(f"Could not load or render fixed-line clip {key}: {e}")
