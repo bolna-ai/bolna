@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import time
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field
@@ -11,6 +12,15 @@ from bolna.helpers.logger_config import configure_logger
 logger = configure_logger(__name__)
 
 HIGH_DELAY_THRESHOLD = 2.0
+
+
+@dataclass(frozen=True)
+class PlaybackChunk:
+    """A stretch of sent audio and the text it speaks, as the playback estimate reads it."""
+
+    text: str
+    duration: float
+    sent_ts: float = 0
 
 
 class SequenceStats(BaseModel):
@@ -98,9 +108,11 @@ class MarkEventMetaData:
         if value.get("type") != "pre_mark_message":
             self._mark_history[mark_id] = value
         logger.info(
-            "BOLNA_TRACE_MARK update mark_id=%s type=%s seq=%s turn=%s response_uid=%s group_uid=%s counter=%s dur=%.3f text_len=%s",
+            "BOLNA_TRACE_MARK send mark_id=%s type=%s category=%s seq=%s turn=%s response_uid=%s "
+            "group_uid=%s counter=%s dur=%.3f text_len=%s final=%s",
             mark_id,
             value.get("type"),
+            value.get("message_category") or value.get("type"),
             value.get("sequence_id"),
             value.get("turn_id"),
             value.get("response_uid"),
@@ -108,6 +120,7 @@ class MarkEventMetaData:
             value.get("counter"),
             duration,
             len(value.get("text_synthesized", "") or ""),
+            value.get("is_final_chunk"),
         )
         self.mark_changed.set()
         if value.get("type") != "pre_mark_message":
@@ -168,6 +181,14 @@ class MarkEventMetaData:
             return ""
         return (self.heard_text_by_response.get(response_uid) or "").strip()
 
+    def drop_data(self, mark_id):
+        """Remove a mark that was never played (cleared echo): no ack stamp, so last-ack
+        playback crediting and chunk-mark analytics can't count it as heard."""
+        entry = self.mark_event_meta_data.pop(mark_id, {})
+        if entry:
+            entry["cleared"] = True
+        return entry
+
     def fetch_data(self, mark_id):
         entry = self.mark_event_meta_data.get(mark_id)
         if entry is not None and entry.get("type") != "pre_mark_message":
@@ -175,16 +196,6 @@ class MarkEventMetaData:
             entry["ack_ts"] = time.time()
         result = self.mark_event_meta_data.pop(mark_id, {})
         if result:
-            logger.info(
-                "BOLNA_TRACE_MARK fetch mark_id=%s type=%s seq=%s turn=%s response_uid=%s group_uid=%s counter=%s",
-                mark_id,
-                result.get("type"),
-                result.get("sequence_id"),
-                result.get("turn_id"),
-                result.get("response_uid"),
-                result.get("response_group_uid"),
-                result.get("counter"),
-            )
             self.mark_changed.set()
         return result
 
@@ -247,7 +258,28 @@ class MarkEventMetaData:
         return summary.model_dump()
 
     def fetch_cleared_mark_event_data(self):
-        return self.previous_mark_event_meta_data
+        """Consumed once: a clear skipped by a failed send must not hand back the previous barge-in's marks."""
+        cleared = self.previous_mark_event_meta_data
+        self.previous_mark_event_meta_data = {}
+        return cleared
+
+    def get_last_acked_mark_for_turn(self, turn_id) -> Optional[Dict]:
+        """The turn's most recently ACKed chunk; its ack_ts is the playback clock's last confirmed point."""
+        if turn_id is None:
+            return None
+        acked = [
+            data
+            for data in self._mark_history.values()
+            if data.get("acked") and data.get("turn_id") == turn_id and data.get("ack_ts")
+        ]
+        return max(acked, key=lambda data: data["ack_ts"]) if acked else None
+
+    def get_last_ack_ts_for_turn(self, turn_id) -> Optional[float]:
+        """Wall-clock of the turn's last ACKed chunk — the playback clock's last confirmed point.
+        audio_playing_until can't serve here: it is a send-time estimate, not per-turn, and is
+        zeroed by drop_playout_estimate; crediting needs the turn's last confirmed instant."""
+        last_acked = self.get_last_acked_mark_for_turn(turn_id)
+        return last_acked["ack_ts"] if last_acked else None
 
     def get_chunk_marks(self) -> List[Dict]:
         """Per-mark wall-clock detail for post-call audio analysis.

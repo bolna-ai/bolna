@@ -89,6 +89,8 @@ class OpenAITranscriber(BaseTranscriber):
         # Saved at commit time so the receiver can still identify the turn after
         # _reset_turn_state() clears current_turn_id (e.g. utterance timeout race).
         self._last_committed_turn_id: Optional[str] = None
+        # turn_id of the last entry written to turn_latencies, to keep those keys unique
+        self._last_latency_turn_id = None
 
         self._speech_active = False
         self._silence_start_time: Optional[float] = None
@@ -292,6 +294,7 @@ class OpenAITranscriber(BaseTranscriber):
                                 }
                             )
                         )
+                        self.count_audio_sent(len(silent_pcm), 24000)
                     continue
 
                 if not self.audio_submitted:
@@ -333,6 +336,8 @@ class OpenAITranscriber(BaseTranscriber):
                         self._turn_start_epoch_ms = timestamp_ms()
                         self.current_turn_interim_details = []
                         self.is_transcript_sent_for_processing = False
+                        # Speech onset on the same clock as the commit time used for the speech end.
+                        self.meta_info["user_start_ts_wall"] = self.audio_submission_time
                         logger.info(f"Speech detected, starting turn {self.current_turn_id}")
                         await self.push_to_transcriber_queue(create_ws_data_packet("speech_started", self.meta_info))
                 else:
@@ -355,6 +360,7 @@ class OpenAITranscriber(BaseTranscriber):
                             }
                         )
                     )
+                    self.count_audio_sent(len(pcm_24k), 24000)
 
         except asyncio.CancelledError:
             logger.info("OpenAI sender_stream task cancelled")
@@ -410,6 +416,13 @@ class OpenAITranscriber(BaseTranscriber):
                             # most reliable identifier — current_turn_id may already point
                             # to the next turn if the sender started speaking immediately.
                             turn_id = self._last_committed_turn_id or self.current_turn_id or item_id
+                            # OpenAI emits several items per committed turn; reusing one id made
+                            # turn_latencies upserts clobber each other, so extras get a fresh id.
+                            if turn_id is not None and turn_id == self._last_latency_turn_id:
+                                self.turn_counter += 1
+                                turn_id = f"turn_{self.turn_counter}"
+                            self._last_latency_turn_id = turn_id
+                            self.meta_info["asr_turn_id"] = turn_id  # appends, so no base-class stamp
                             logger.info(f"Transcript completed for turn {turn_id}: {transcript[:80]}")
                             if self.current_turn_start_time:
                                 total_ms = round((time.perf_counter() - self.current_turn_start_time) * 1000)
@@ -466,6 +479,7 @@ class OpenAITranscriber(BaseTranscriber):
                         self._final_transcript_event.clear()
                         self._audio_appended_since_commit = False
                         self.audio_submission_time = time.time()
+                        self.meta_info["user_start_ts_wall"] = self.audio_submission_time
                         logger.info(f"Speech detected (server VAD), starting turn {self.current_turn_id}")
                         yield create_ws_data_packet("speech_started", self.meta_info)
 
@@ -588,6 +602,7 @@ class OpenAITranscriber(BaseTranscriber):
 
     async def transcribe(self):
         ws = None
+        self.reset_billed_audio()
         try:
             start_time = time.perf_counter()
             try:
@@ -595,9 +610,6 @@ class OpenAITranscriber(BaseTranscriber):
             except (ValueError, ConnectionError) as e:
                 self.connection_error = str(e)
                 await self.toggle_connection()
-                meta = dict(self.meta_info or {})
-                meta["connection_error"] = self.connection_error
-                await self.push_to_transcriber_queue(create_ws_data_packet("transcriber_connection_closed", meta))
                 return
 
             if not self.connection_time:
@@ -642,7 +654,6 @@ class OpenAITranscriber(BaseTranscriber):
                 if task is not None:
                     task.cancel()
 
-            meta = dict(self.meta_info or {})
-            if self.connection_error:
-                meta["connection_error"] = self.connection_error
-            await self.push_to_transcriber_queue(create_ws_data_packet("transcriber_connection_closed", meta))
+            await self.push_to_transcriber_queue(
+                create_ws_data_packet("transcriber_connection_closed", self.closing_meta())
+            )

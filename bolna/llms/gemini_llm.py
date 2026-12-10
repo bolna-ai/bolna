@@ -5,8 +5,16 @@ import base64
 from typing import AsyncIterable
 from google import genai
 from google.genai import types
+from bolna.constants import default_thinking_level
+from bolna.helpers.function_calling_helpers import resolve_tool_name
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.utils import now_ms, compute_function_pre_call_message, convert_to_request_log
+from bolna.helpers.utils import (
+    now_ms,
+    compute_function_pre_call_message,
+    convert_to_request_log,
+    clean_gemini_schema,
+)
+from .first_chunk_deadline import gemini_chunk_has_output
 from .llm import BaseLLM
 from .types import LLMStreamChunk, LatencyData, FunctionCallPayload
 
@@ -28,18 +36,6 @@ def _usage_kwargs(usage) -> dict:
 
 
 class GeminiLLM(BaseLLM):
-    def _clean_schema(self, schema):
-        """Gemini Protos don't support additionalProperties."""
-        if not isinstance(schema, dict):
-            return schema
-        cleaned = {k: v for k, v in schema.items() if k != "additionalProperties"}
-        for k, v in cleaned.items():
-            if isinstance(v, dict):
-                cleaned[k] = self._clean_schema(v)
-            elif isinstance(v, list):
-                cleaned[k] = [self._clean_schema(i) if isinstance(i, dict) else i for i in v]
-        return cleaned
-
     def __init__(self, max_tokens=100, buffer_size=40, model="gemini-2.5-flash", temperature=0.1, **kwargs):
         super().__init__(max_tokens, buffer_size)
 
@@ -73,7 +69,7 @@ class GeminiLLM(BaseLLM):
                         types.FunctionDeclaration(
                             name=func["name"],
                             description=func["description"],
-                            parameters=self._clean_schema(func["parameters"]),
+                            parameters=clean_gemini_schema(func["parameters"]),
                         )
                     )
                 elif "name" in tool and "parameters" in tool:
@@ -81,7 +77,7 @@ class GeminiLLM(BaseLLM):
                         types.FunctionDeclaration(
                             name=tool["name"],
                             description=tool.get("description", ""),
-                            parameters=self._clean_schema(tool["parameters"]),
+                            parameters=clean_gemini_schema(tool["parameters"]),
                         )
                     )
 
@@ -90,6 +86,12 @@ class GeminiLLM(BaseLLM):
         self.bolna_tools_raw = bolna_tools if isinstance(bolna_tools, list) else []
         self.thinking_budget = kwargs.get("thinking_budget", 0)
         self.run_id = kwargs.get("run_id", None)
+        # A model that thinks before its first chunk never gets the deadline.
+        thinking = self._get_thinking_config()
+        if thinking is None or (
+            not thinking.thinking_budget and thinking.thinking_level in (None, types.ThinkingLevel.MINIMAL)
+        ):
+            self._init_first_chunk_deadline()
         self.language = kwargs.get("language", "en")
         # Cache of original types.Part objects keyed by function call id.
         # Gemini 3 thought_signatures cannot survive bytes serialisation — the only
@@ -192,44 +194,24 @@ class GeminiLLM(BaseLLM):
         return system_instruction, history
 
     def _get_thinking_config(self) -> "types.ThinkingConfig | None":
-        """
-        Return the correct ThinkingConfig per model family based on Google docs:
+        """Thinking knob per family: 3.x takes thinking_level, 2.5 takes thinking_budget.
 
-        Gemini 3.x  → use thinking_level (NOT thinking_budget)
-          - Pro    : level="low"     (minimum; "minimal" not supported for Pro)
-          - Flash/Lite: level="minimal" (near-off; avoids thought_signature overhead)
-
-        Gemini 2.5  → use thinking_budget
-          - Pro    : budget=128      (minimum; cannot disable)
-          - Flash  : budget=0        (fully off; range 0-24576)
-          - Flash-Lite: budget=0     (fully off; range 512-24576 but 0 disables)
-
-        If the user explicitly passed a thinking_budget > 0, honour it (2.5 models).
+        Sending either one to the other family is a 400, so an explicit budget only
+        applies to 2.5.
         """
         m = self.model
 
-        # User explicitly set a budget — honour it for 2.5 models only.
-        # Gemini 3.x uses thinking_level, not thinking_budget; passing budget to 3.x causes 400s.
         if self.thinking_budget and self.thinking_budget > 0 and "2.5" in m:
             return types.ThinkingConfig(thinking_budget=self.thinking_budget, include_thoughts=True)
 
-        # --- Gemini 3.x family: use thinking_level ---
         if m.startswith("gemini-3"):
-            if "pro" in m:
-                # Pro cannot disable thinking; "minimal" is not supported — use "low"
-                return types.ThinkingConfig(thinking_level="low", include_thoughts=True)
-            else:
-                # Flash / Flash-Lite: "minimal" is closest to off, avoids thought_signature cost
-                return types.ThinkingConfig(thinking_level="minimal", include_thoughts=True)
+            return types.ThinkingConfig(thinking_level=default_thinking_level(m), include_thoughts=True)
 
-        # --- Gemini 2.5 family: use thinking_budget ---
         if "2.5" in m:
             if "pro" in m:
-                # Pro cannot disable thinking; minimum budget is 128
+                # Pro cannot disable thinking; 128 is its floor.
                 return types.ThinkingConfig(thinking_budget=128, include_thoughts=True)
-            else:
-                # Flash / Flash-Lite: disable with 0
-                return types.ThinkingConfig(thinking_budget=0)
+            return types.ThinkingConfig(thinking_budget=0)
 
         return None
 
@@ -251,6 +233,70 @@ class GeminiLLM(BaseLLM):
             config.automatic_function_calling = types.AutomaticFunctionCallingConfig(disable=True)
         return config
 
+    @staticmethod
+    def _flatten_tool_history_for_routing(messages):
+        """Render tool calls and results as plain text for the routing hop, so no function-call Part
+        (and its thought_signature, which the routing model never produced) has to be reconstructed."""
+        flat = []
+        for msg in messages:
+            role = msg.get("role")
+            if role == "assistant" and msg.get("tool_calls"):
+                parts = [msg["content"]] if msg.get("content") else []
+                for tc in msg["tool_calls"]:
+                    fn = tc.get("function", {})
+                    parts.append(f"[called {fn.get('name')}({fn.get('arguments', '')})]")
+                flat.append({"role": "assistant", "content": " ".join(parts)})
+            elif role == "tool":
+                flat.append({"role": "user", "content": f"[tool result: {msg.get('content', '')}]"})
+            else:
+                flat.append(msg)
+        return flat
+
+    async def route(self, messages, tools, tool_choice="required", meta_info=None):
+        parsed_tools = json.loads(tools) if isinstance(tools, str) else tools
+        declarations = []
+        for tool in parsed_tools:
+            func = tool["function"] if tool.get("type") == "function" else tool
+            declarations.append(
+                types.FunctionDeclaration(
+                    name=func["name"],
+                    description=func.get("description", ""),
+                    parameters=clean_gemini_schema(func["parameters"]),
+                )
+            )
+        system_instruction, history = self._prepare_history(self._flatten_tool_history_for_routing(messages))
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction or None,
+            max_output_tokens=self.max_tokens,
+            temperature=self.temperature,
+            tools=[types.Tool(function_declarations=declarations)],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            tool_config=types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="ANY")),
+        )
+        thinking_config = self._get_thinking_config()
+        if thinking_config is not None:
+            config.thinking_config = thinking_config
+
+        response = await self.client.aio.models.generate_content(model=self.model, contents=history, config=config)
+        fn = None
+        for candidate in response.candidates or []:
+            if candidate.content and candidate.content.parts:
+                for part in candidate.content.parts:
+                    if getattr(part, "function_call", None):
+                        fn = part.function_call
+                        break
+            if fn:
+                break
+        if fn is None:
+            return None
+        return {
+            "function_name": fn.name,
+            "arguments": dict(fn.args) if fn.args else {},
+            "usage": _usage_kwargs(getattr(response, "usage_metadata", None)),
+            "service_tier": None,
+            "overflowed": False,
+        }
+
     async def generate_stream(
         self, messages, synthesize=True, meta_info=None, tool_choice=None, tools=None
     ) -> AsyncIterable[LLMStreamChunk]:
@@ -264,7 +310,7 @@ class GeminiLLM(BaseLLM):
 
         answer, buffer = "", ""
         self.started_streaming = False
-        self.gave_out_prefunction_call_message = False
+        gave_pre_call_msg = False
         accumulated_thought_parts: list[str] = []
         # Gemini 3 streams thought_signature as a standalone Part before the functionCall Part.
         pending_thought_signature: bytes | None = None
@@ -275,11 +321,12 @@ class GeminiLLM(BaseLLM):
         _pending_dispatch: dict[str, dict] = {}
         _tool_dispatched = False
 
+        def open_stream():
+            return self.client.aio.models.generate_content_stream(model=self.model, contents=history, config=config)
+
         try:
-            response_stream = await self.client.aio.models.generate_content_stream(
-                model=self.model,
-                contents=history,
-                config=config,
+            response_stream = await self._open_stream_with_deadline(
+                open_stream, open_stream, meta_info, gemini_chunk_has_output
             )
             async for chunk in response_stream:
                 now = now_ms()
@@ -290,6 +337,7 @@ class GeminiLLM(BaseLLM):
                         sequence_id=meta_info.get("sequence_id") if meta_info else None,
                         first_token_latency_ms=first_token_time - start_time,
                     )
+                    self._log_llm_request_id(response_id=getattr(chunk, "response_id", None))
 
                 # Read before the parts below, so a function_call yield carries this chunk's usage
                 if chunk.usage_metadata:
@@ -316,6 +364,7 @@ class GeminiLLM(BaseLLM):
 
                         if part.function_call:
                             fn_name = part.function_call.name
+                            tool_name = resolve_tool_name(fn_name, self.api_params)
                             raw_id = part.function_call.id
                             call_id = raw_id or ("call_" + str(uuid.uuid4())[:8])
                             chunk_args = dict(part.function_call.args) if part.function_call.args else {}
@@ -343,18 +392,19 @@ class GeminiLLM(BaseLLM):
                                 yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                                 buffer = ""
 
-                            if not self.gave_out_prefunction_call_message:
-                                pre_msg_config = self.api_params.get(fn_name, {}).get("pre_call_message")
+                            # Text spoken before the call already covers the wait; a filler after it would play over it.
+                            if not gave_pre_call_msg and not answer.strip():
+                                pre_msg_config = self.api_params.get(tool_name, {}).get("pre_call_message")
                                 detected_lang = meta_info.get("detected_language") if meta_info else None
                                 active_lang = detected_lang or self.language
-                                pre_msg = compute_function_pre_call_message(active_lang, fn_name, pre_msg_config)
-                                self.gave_out_prefunction_call_message = True
+                                pre_msg = compute_function_pre_call_message(active_lang, tool_name, pre_msg_config)
+                                gave_pre_call_msg = True
                                 if pre_msg:
                                     yield LLMStreamChunk(
                                         data=pre_msg,
                                         end_of_stream=True,
                                         latency=latency_data,
-                                        function_name=fn_name,
+                                        function_name=tool_name,
                                         function_message=pre_msg_config,
                                     )
 
@@ -367,7 +417,8 @@ class GeminiLLM(BaseLLM):
                                 pending_thought_signature = None
                                 _pending_dispatch[call_id] = {
                                     "fn_name": fn_name,
-                                    "func_conf": self.api_params.get(fn_name, {}),
+                                    "tool_name": tool_name,
+                                    "func_conf": self.api_params.get(tool_name, {}),
                                     "model_resp_prefix": model_resp_prefix,
                                     "sig_bytes": sig_bytes,
                                 }
@@ -400,6 +451,7 @@ class GeminiLLM(BaseLLM):
 
         for call_id, ctx in _pending_dispatch.items():
             fn_name = ctx["fn_name"]
+            tool_name = ctx["tool_name"]
             fn_args = _pending_fn_args.get(call_id, {})
             func_conf = ctx["func_conf"]
 
@@ -407,7 +459,8 @@ class GeminiLLM(BaseLLM):
                 (
                     t
                     for t in self.bolna_tools_raw
-                    if (t.get("type") == "function" and t["function"]["name"] == fn_name) or (t.get("name") == fn_name)
+                    if (t.get("type") == "function" and t["function"]["name"] == tool_name)
+                    or (t.get("name") == tool_name)
                 ),
                 None,
             )
@@ -421,7 +474,7 @@ class GeminiLLM(BaseLLM):
                 if not all(k in fn_args for k in required_keys):
                     missing = [k for k in required_keys if k not in fn_args]
                     logger.warning(
-                        f"[GeminiLLM] Tool call {fn_name} still missing params after full stream: "
+                        f"[GeminiLLM] Tool call {tool_name} still missing params after full stream: "
                         f"missing={missing}, got={list(fn_args.keys())} — "
                         f"dispatching anyway (OpenAI-parity; downstream will validate)"
                     )
@@ -448,7 +501,7 @@ class GeminiLLM(BaseLLM):
                 headers=func_conf.get("headers"),
                 model_args={"model": self.model},
                 meta_info=meta_info or {},
-                called_fun=fn_name,
+                called_fun=tool_name,
                 model_response=model_resp,
                 tool_call_id=call_id,
                 textual_response=answer.strip() if answer else None,

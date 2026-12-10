@@ -11,6 +11,16 @@ class ConversationHistory:
     def __init__(self, initial_history: list[dict] | None = None):
         self._messages: list[dict] = initial_history or []
         self._interim: list[dict] = copy.deepcopy(self._messages)
+        # A graph agent's: returns the node it's on, stamped on each assistant message (see with_node).
+        self.current_node = None
+
+    def with_node(self, message: dict) -> dict:
+        """The assistant message with the node the agent is on, unless it already names the node that spoke it."""
+        if self.current_node is not None and not message.get("node"):
+            node = self.current_node()
+            if node:
+                message["node"] = node
+        return message
 
     def setup_system_prompt(self, system_prompt: dict):
         if system_prompt.get("content", ""):
@@ -23,12 +33,14 @@ class ConversationHistory:
 
     def append_welcome_message(self, content: str):
         if content:
-            self._messages.append({"role": ChatRole.ASSISTANT, "content": content})
+            self._messages.append(self.with_node({"role": ChatRole.ASSISTANT, "content": content}))
 
         self._interim = copy.deepcopy(self._messages)
 
-    def append_user(self, content: str):
-        self._messages.append({"role": ChatRole.USER, "content": content})
+    def append_user(self, content: str, **kwargs):
+        """kwargs (asr_turn_id) correlate a user turn to its ASR turn by id rather than by text.
+        LLM adapters call strip_internal_keys() before sending, so extras never reach a provider."""
+        self._messages.append({"role": ChatRole.USER, "content": content, **kwargs})
 
     def replace_last_user(self, expected_content: str, new_content: str) -> bool:
         """Replace the most recent user message's content, but only if it still matches
@@ -60,7 +72,7 @@ class ConversationHistory:
                 if tool_calls is not None:
                     last["tool_calls"] = tool_calls
                 return
-        msg = {"role": ChatRole.ASSISTANT, "content": content, **kwargs}
+        msg = self.with_node({"role": ChatRole.ASSISTANT, "content": content, **kwargs})
         if tool_calls is not None:
             msg["tool_calls"] = tool_calls
         self._messages.append(msg)
@@ -75,8 +87,14 @@ class ConversationHistory:
         msgs.append({"role": ChatRole.ASSISTANT, "content": content, "turn_id": turn_id})
 
     def upsert_assistant_for_response(
-        self, response_uid: str | None, content: str, interim: bool = False, turn_id: int | None = None
+        self,
+        response_uid: str | None,
+        content: str,
+        interim: bool = False,
+        turn_id: int | None = None,
+        **stamps,
     ):
+        """stamps (node, sequence_id): what a message it adopts or adds is stamped with, as a commit stamps one."""
         msgs = self._interim if interim else self._messages
         if response_uid is not None:
             for i in range(len(msgs) - 1, -1, -1):
@@ -85,7 +103,26 @@ class ConversationHistory:
                     if turn_id is not None and msgs[i].get("turn_id") is None:
                         msgs[i]["turn_id"] = turn_id
                     return
-        msgs.append({"role": ChatRole.ASSISTANT, "content": content, "turn_id": turn_id, "response_uid": response_uid})
+        # Not found by response_uid: adopt a uid-less placeholder for the same turn_id (e.g. the
+        # tool_calls one attach_tool_calls_to_turn leaves) instead of appending a duplicate, which
+        # would split the tool-call turn from its result and get the tool_calls stripped (BLT-018).
+        if turn_id is not None:
+            for i in range(len(msgs) - 1, -1, -1):
+                if (
+                    msgs[i].get("role") == ChatRole.ASSISTANT
+                    and msgs[i].get("turn_id") == turn_id
+                    and msgs[i].get("response_uid") is None
+                ):
+                    msgs[i]["content"] = content
+                    msgs[i]["response_uid"] = response_uid
+                    msgs[i].update(stamps)
+                    return
+        msgs.append(
+            self.with_node(
+                {"role": ChatRole.ASSISTANT, "content": content, "turn_id": turn_id, "response_uid": response_uid}
+                | stamps
+            )
+        )
 
     def append_tool_result(self, tool_call_id: str, content: str):
         self._messages.append(
@@ -118,6 +155,52 @@ class ConversationHistory:
         )
         self.append_assistant(None, tool_calls=tool_calls, turn_id=turn_id)
 
+    def fill_tool_call_placeholder(self, turn_id: int | None, content: str, **kwargs) -> dict | None:
+        """Put the turn's spoken text into the placeholder attach_tool_calls_to_turn left, so it stays
+        ahead of its tool results. Returns the filled message, or None when there is no placeholder."""
+        if turn_id is None:
+            return None
+        for msg in reversed(self._messages):
+            if msg.get("role") == ChatRole.ASSISTANT and msg.get("turn_id") == turn_id:
+                if msg.get("content") is not None or not msg.get("tool_calls"):
+                    return None
+                msg["content"] = content
+                msg.update(kwargs)
+                return msg
+        return None
+
+    def drop_tool_call(self, tool_call_id: str) -> bool:
+        """Erase a tool call and its result, keeping anything the agent actually said.
+
+        A cancelled end_call otherwise leaves "Call is ending now" in history, and the model reads
+        that as already having hung up: it repeats the goodbye and never re-invokes the tool.
+        """
+        if not tool_call_id:
+            return False
+
+        def call_id(call):
+            return call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+
+        removed = False
+        for messages in (self._messages, self._interim):
+            messages[:] = [m for m in messages if m.get("tool_call_id") != tool_call_id]
+            for index in range(len(messages) - 1, -1, -1):
+                message = messages[index]
+                calls = message.get("tool_calls")
+                if not calls:
+                    continue
+                kept = [c for c in calls if call_id(c) != tool_call_id]
+                if len(kept) == len(calls):
+                    continue
+                removed = True
+                if kept:
+                    message["tool_calls"] = kept
+                elif message.get("content"):
+                    message.pop("tool_calls", None)
+                else:
+                    messages.pop(index)
+        return removed
+
     def update_system_prompt(self, content: str):
         if self._messages and self._messages[0].get("role") == ChatRole.SYSTEM:
             self._messages[0]["content"] = content
@@ -133,8 +216,17 @@ class ConversationHistory:
         return popped
 
     def pop_and_merge_user(self, new_content: str) -> str:
+        """Fold a split-utterance tail back into the caller turn it belongs to.
+
+        A row flagged exclude_from_transcript is an engine control token (the silence nudge), not
+        caller speech. Merging it would paste the marker into a real utterance, where it surfaces
+        in the transcript and reads to the LLM as something the caller said, so its content is
+        dropped instead. The row still goes: the turn it was driving is being superseded.
+        """
         if self._messages and self._messages[-1].get("role") == ChatRole.USER:
             prev_user = self._messages.pop()
+            if prev_user.get("exclude_from_transcript"):
+                return new_content
             return prev_user["content"] + " " + new_content
         return new_content
 
@@ -231,6 +323,13 @@ class ConversationHistory:
     def last_content(self) -> str | None:
         return self._messages[-1].get("content") if self._messages else None
 
+    def last_assistant_content(self) -> str | None:
+        """The agent's most recent spoken line (skips tool rows and tool-call-only stubs)."""
+        for message in reversed(self._messages):
+            if message.get("role") == ChatRole.ASSISTANT and message.get("content"):
+                return message["content"]
+        return None
+
     def get_copy(self) -> list[dict]:
         self._sanitize_tool_messages(self._messages)
         return copy.deepcopy([m for m in self._messages if not m.get("exclude_from_llm")])
@@ -311,11 +410,23 @@ class ConversationHistory:
 
         msgs[:] = sanitized
 
+    def user_turn_signature(self) -> tuple:
+        """(user count, last user content) — changes iff a user turn arrives, never on assistant commits."""
+        users = [m for m in self._messages if m.get("role") == ChatRole.USER]
+        return (len(users), users[-1].get("content") if users else None)
+
     def is_duplicate_user(self, content: str) -> bool:
         if not self._messages:
             return False
         last = self._messages[-1]
         return last.get("role") == ChatRole.USER and last.get("content", "").strip() == content.strip()
+
+    def repeats_last_user_turn(self, content: str) -> bool:
+        """True when content equals the most recent user turn, even once the agent's reply follows it."""
+        for message in reversed(self._messages):
+            if message.get("role") == ChatRole.USER:
+                return (message.get("content") or "").strip() == content.strip()
+        return False
 
     def __len__(self) -> int:
         return len(self._messages)

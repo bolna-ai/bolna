@@ -9,9 +9,13 @@ from dotenv import load_dotenv
 from bolna.constants import DEFAULT_LANGUAGE_CODE
 from bolna.enums import LogComponent, LogDirection
 from bolna.helpers.utils import convert_to_request_log, compute_function_pre_call_message, now_ms
+from .aws_credentials import bedrock_credentials
 from .llm import BaseLLM
 from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
+from .message_models import strip_internal_keys
+from .routing_stream import read_routing_stream
+from bolna.helpers.function_calling_helpers import tool_names
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -47,17 +51,30 @@ class LiteLLM(BaseLLM):
                 self.model_args["api_key"] = kwargs["llm_key"]
             if kwargs.get("api_version", None):
                 self.model_args["api_version"] = kwargs["api_version"]
+            if kwargs.get("aws_region_name", None):
+                # Bedrock models: region for boto3 under litellm (no per-box aws config needed).
+                self.model_args["aws_region_name"] = kwargs["aws_region_name"]
 
         self.custom_tools = kwargs.get("api_tools", None)
-        logger.info(f"API Tools {self.custom_tools}")
+        logger.info("API Tools %s", tool_names(self.custom_tools))
         if self.custom_tools is not None:
             self.trigger_function_call = True
             self.api_params = self.custom_tools["tools_params"]
-            logger.info(f"Function dict {self.api_params}")
             self.tools = self.custom_tools["tools"]
         else:
             self.trigger_function_call = False
         self.run_id = kwargs.get("run_id", None)
+
+    async def _acompletion(self, model_args):
+        # Bedrock on IAM auth: litellm would otherwise refresh expiring credentials with a blocking STS call.
+        # Passed to acompletion only, so they never ride along in model_args (e.g. into tool-call payloads).
+        aws_credentials = {}
+        if self.model.startswith("bedrock/") and "api_key" not in model_args:
+            aws_credentials = await bedrock_credentials()
+        return await acompletion(**model_args, **aws_credentials)
+
+    def fail_fast(self):
+        self.model_args["max_retries"] = 0
 
     async def generate_stream(self, messages, synthesize=True, meta_info=None, tool_choice=None, tools=None):
         if not messages or len(messages) == 0:
@@ -65,9 +82,10 @@ class LiteLLM(BaseLLM):
 
         answer, buffer = "", ""
         first_token_time = None
+        finish_reason = None
 
         model_args = self.model_args.copy()
-        model_args["messages"] = messages
+        model_args["messages"] = strip_internal_keys(messages)
         model_args["stream"] = True
         model_args["stop"] = ["User:"]
 
@@ -90,27 +108,10 @@ class LiteLLM(BaseLLM):
         )
 
         try:
-            completion_stream = await acompletion(**model_args)
+            completion_stream = await self._acompletion(model_args)
         except ContentPolicyViolationError as e:
-            error_message = str(e)
-            logger.error(f"Content policy violation in stream: {error_message}")
-
-            # Log to CSV trace as warning (non-call-breaking)
-            if meta_info and self.run_id:
-                convert_to_request_log(
-                    f"Content Policy Violation: {error_message}",
-                    meta_info,
-                    self.model,
-                    component=LogComponent.WARNING,
-                    direction=LogDirection.WARNING,
-                    is_cached=False,
-                    run_id=self.run_id,
-                )
-            if isinstance(meta_info, dict):
-                meta_info.setdefault("_non_fatal_errors", []).append(
-                    {"error_type": "content_policy_violation", "error": error_message, "model": self.model}
-                )
-            return
+            logger.error(f"LiteLLM content policy violation: {e}")
+            raise
         except AuthenticationError as e:
             logger.error(f"LiteLLM authentication failed: Invalid or expired API key - {e}")
             raise
@@ -136,9 +137,11 @@ class LiteLLM(BaseLLM):
                     sequence_id=meta_info.get("sequence_id"),
                     first_token_latency_ms=first_token_time - start_time,
                 )
+                self._log_llm_request_id(completion_stream, getattr(chunk, "id", None))
 
             choice = chunk["choices"][0]
             delta = choice.get("delta", {})
+            finish_reason = choice.get("finish_reason") or finish_reason
 
             if hasattr(delta, "tool_calls") and delta.tool_calls and accumulator:
                 if buffer:
@@ -159,7 +162,7 @@ class LiteLLM(BaseLLM):
 
             elif hasattr(delta, "content") and delta.content:
                 if accumulator:
-                    accumulator.received_textual = True
+                    accumulator.note_content(delta.content)
                 answer += delta.content
                 buffer += delta.content
                 if synthesize and len(buffer) >= self.buffer_size:
@@ -169,6 +172,8 @@ class LiteLLM(BaseLLM):
 
         if latency_data:
             latency_data.total_stream_duration_ms = now_ms() - start_time
+        if isinstance(meta_info, dict):
+            meta_info["llm_finish_reason"] = finish_reason
 
         if accumulator and accumulator.final_tool_calls:
             api_call_payload = accumulator.build_api_payload(model_args, meta_info, answer)
@@ -184,39 +189,50 @@ class LiteLLM(BaseLLM):
 
         self.started_streaming = False
 
+    async def route(self, messages, tools, tool_choice="required", meta_info=None):
+        parsed_tools = json.loads(tools) if isinstance(tools, str) else tools
+        model_args = self.model_args.copy()
+        model_args.update(
+            {
+                "model": self.model,
+                "messages": strip_internal_keys(messages),
+                "tools": parsed_tools,
+                "tool_choice": tool_choice,
+                "parallel_tool_calls": False,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "temperature": 0.0,
+            }
+        )
+        stream = await self._acompletion(model_args)
+        return await read_routing_stream(stream, parsed_tools)
+
     async def generate(self, messages, stream=False, request_json=False, meta_info=None, ret_metadata=False):
         text = ""
+        completion = None
         model_args = self.model_args.copy()
         model_args["model"] = self.model
-        model_args["messages"] = messages
+        model_args["messages"] = strip_internal_keys(messages)
         model_args["stream"] = stream
 
         if request_json:
             model_args["response_format"] = {"type": "json_object"}
-        logger.info(f"Request to litellm {model_args}")
+        # model_args holds the BYOK api_key. The conversation path's prompt is persisted by
+        # convert_to_request_log; extraction and summarization keep only this shape.
+        sent_messages = model_args["messages"] or []
+        logger.info(
+            "Request to litellm model=%s messages=%s chars=%s stream=%s",
+            model_args.get("model"),
+            len(sent_messages),
+            sum(len(str(m.get("content") or "")) for m in sent_messages if isinstance(m, dict)),
+            stream,
+        )
         try:
-            completion = await acompletion(**model_args)
+            completion = await self._acompletion(model_args)
             text = completion.choices[0].message.content
         except ContentPolicyViolationError as e:
-            error_message = str(e)
-            logger.error(f"Content policy violation: {error_message}")
-
-            # Log to CSV trace as warning (non-call-breaking)
-            if meta_info and self.run_id:
-                convert_to_request_log(
-                    f"Content Policy Violation: {error_message}",
-                    meta_info,
-                    self.model,
-                    component=LogComponent.WARNING,
-                    direction=LogDirection.WARNING,
-                    is_cached=False,
-                    run_id=self.run_id,
-                )
-            if isinstance(meta_info, dict):
-                meta_info.setdefault("_non_fatal_errors", []).append(
-                    {"error_type": "content_policy_violation", "error": error_message, "model": self.model}
-                )
-            # Don't re-raise - allow graceful degradation for content policy violations
+            logger.error(f"LiteLLM content policy violation: {e}")
+            raise
         except AuthenticationError as e:
             logger.error(f"LiteLLM authentication failed: Invalid or expired API key - {e}")
             raise
@@ -234,6 +250,17 @@ class LiteLLM(BaseLLM):
             logger.error(f"LiteLLM unexpected error generating response: {error_message}")
             raise
         if ret_metadata:
-            return text, {}
+            metadata = {}
+            usage = getattr(completion, "usage", None)
+            if usage is not None:
+                metadata = {
+                    "input_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+                    "output_tokens": getattr(usage, "completion_tokens", 0) or 0,
+                }
+                details = getattr(usage, "prompt_tokens_details", None)
+                cached = getattr(details, "cached_tokens", 0) if details is not None else 0
+                if cached:
+                    metadata["cached_tokens"] = cached
+            return text, metadata
         else:
             return text

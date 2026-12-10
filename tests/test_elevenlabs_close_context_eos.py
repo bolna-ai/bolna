@@ -48,12 +48,17 @@ def _make_synth():
     )
 
 
-async def _collect(gen, limit=50):
+async def _collect(gen, limit=50, idle_s=0.3):
+    """Items yielded until the receiver goes idle; it waits for a reconnect once the fake runs dry."""
     out = []
-    async for item in gen:
-        out.append(item)
-        if len(out) >= limit:
-            break
+    try:
+        while len(out) < limit:
+            try:
+                out.append(await asyncio.wait_for(gen.__anext__(), timeout=idle_s))
+            except (asyncio.TimeoutError, StopAsyncIteration):
+                break
+    finally:
+        await gen.aclose()
     return out
 
 
@@ -130,19 +135,19 @@ def test_sender_does_not_close_when_not_end_of_stream():
     synth.context_id = "ctx-live"
     synth.websocket = FakeWS([])
 
-    asyncio.run(synth.sender("some words", sequence_id=1, end_of_llm_stream=False))
+    asyncio.run(synth.sender("Some words that finish a sentence. And more", sequence_id=1, end_of_llm_stream=False))
 
+    assert synth.websocket.sent
     assert not any(m.get("close_context") for m in synth.websocket.sent)
     assert synth.context_id == "ctx-live"
 
 
 def test_stale_context_text_match_suppressed():
-    """A draining previous-turn chunk whose tail matches the new turn's text must not
-    emit end-of-stream (call 8909c48c: two turns ending in the same phrase)."""
+    """When consecutive turns end in the same phrase, only the live context may end the stream."""
     synth = _make_synth()
     synth.ws_send_time = 1.0
     synth.last_text_sent = True
-    synth.current_text = "क्या आपके पास एक और hold है जिसके बारे में आप बात करना चाहेंगे?"
+    synth.current_text = "बात करना चाहेंगे?"
     synth.current_turn_context_id = "ctx-new"
     synth.websocket = FakeWS(
         [

@@ -19,7 +19,7 @@ logger = configure_logger(__name__)
 
 class SarvamLID(LIDBackend):
     """
-    LID via Sarvam saaras:v3 with language_code=unknown.
+    LID via Sarvam saaras:v4 with language_code=unknown.
 
     Streams audio over a persistent WebSocket; Sarvam returns language_code
     inline per utterance. Zero added latency to the ASR path.
@@ -50,14 +50,14 @@ class SarvamLID(LIDBackend):
             self._encoding = "linear16"
             self._input_sr = self._sr
         self._resample_state = None
+        self.set_input_audio_format(self._encoding, self._input_sr)
 
     def _on_reconnect_reset(self):
         self._resample_state = None
 
     def _build_url(self) -> str:
         params = {
-            "model": "saaras:v3",
-            "mode": "transcribe",
+            "model": "saaras:v4",
             "language-code": "unknown",
             "high_vad_sensitivity": "true",
             # Matches the working sarvam_transcriber config. We read transcripts from
@@ -116,7 +116,17 @@ class SarvamLID(LIDBackend):
             async for raw in self._ws:
                 try:
                     data = json.loads(raw) if isinstance(raw, str) else {}
+                    if data.get("type") not in ("data", "events"):
+                        # "events" = requested VAD signals (per-utterance, benign — 174 spurious
+                        # warns before this exclusion). Anything else is counted and logged once
+                        # per type; detector_health emits the total at cleanup.
+                        self.unknown_frames += 1
+                        frame_type = str(data.get("type"))
+                        if frame_type not in self.unknown_frame_types_logged:
+                            self.unknown_frame_types_logged.add(frame_type)
+                            logger.warning(f"SarvamLID: non-data frame type={frame_type!r} {str(raw)[:200]}")
                     if data.get("type") == "data":
+                        self.segments_received += 1
                         payload = data.get("data", {})
                         transcript = (payload.get("transcript") or "").strip()
                         lang = payload.get("language_code", "")

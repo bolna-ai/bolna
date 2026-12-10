@@ -32,8 +32,10 @@ class TelephonyInputHandler(DefaultInputHandler):
             is_welcome_message_played=is_welcome_message_played,
             observable_variables=observable_variables,
         )
-        self.stream_sid = None
+        self._stream_sid = None
+        self.stream_sid_ready.clear()
         self.call_sid = None
+        self._fallback_call_sid = None
         self.buffer = []
         self.message_count = 0
         # self.mark_event_meta_data = mark_event_meta_data
@@ -41,11 +43,25 @@ class TelephonyInputHandler(DefaultInputHandler):
         self.io_provider = None
         self.websocket_listen_task = None
 
+    @property
+    def stream_sid(self):
+        return self._stream_sid
+
+    @stream_sid.setter
+    def stream_sid(self, value):
+        self._stream_sid = value
+        if value is not None:
+            self.stream_sid_ready.set()
+
     def get_stream_sid(self):
-        return self.stream_sid
+        return self._stream_sid
 
     def get_call_sid(self):
-        return self.call_sid
+        return self.call_sid or self._fallback_call_sid
+
+    def set_fallback_call_sid(self, call_sid):
+        """Carrier sid from the call record, for a stream that reconnects with no start event."""
+        self._fallback_call_sid = call_sid
 
     async def call_start(self, packet):
         pass
@@ -154,8 +170,7 @@ class TelephonyInputHandler(DefaultInputHandler):
 
                 elif packet["event"] == "stop":
                     logger.info("call stopping")
-                    ws_data_packet = create_ws_data_packet(data=None, meta_info={"io": "default", "eos": True})
-                    self.queues["transcriber"].put_nowait(ws_data_packet)
+                    self._end_input_stream("default")
                     break
 
             except WebSocketDisconnect as e:
@@ -171,8 +186,7 @@ class TelephonyInputHandler(DefaultInputHandler):
 
             except Exception as e:
                 traceback.print_exc()
-                ws_data_packet = create_ws_data_packet(data=None, meta_info={"io": "default", "eos": True})
-                self.queues["transcriber"].put_nowait(ws_data_packet)
+                self._end_input_stream("default")
                 logger.info(f"Exception in {self.io_provider} receiver reading events: {str(e)}")
                 break
 

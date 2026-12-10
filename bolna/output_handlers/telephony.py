@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -14,6 +15,12 @@ from bolna.helpers.utils import calculate_audio_duration
 logger = configure_logger(__name__)
 load_dotenv()
 
+# A carrier media socket can go half-dead (TCP stops delivering ACKs, no close
+# frame ever arrives) without raising — a bare `websocket.send_text()` then
+# never returns. Bound every send so a dead socket fails fast instead of
+# freezing the caller (e.g. __cleanup_downstream_tasks) forever.
+OUTPUT_SEND_TIMEOUT_S = float(os.getenv("OUTPUT_SEND_TIMEOUT_S", "5"))
+
 
 class TelephonyOutputHandler(DefaultOutputHandler):
     def __init__(self, io_provider, websocket=None, mark_event_meta_data=None, log_dir_name=None):
@@ -23,6 +30,10 @@ class TelephonyOutputHandler(DefaultOutputHandler):
         self.stream_sid = None
         self.current_request_id = None
         self.rejected_request_ids = set()
+
+    async def _send_text(self, message):
+        """Guarded send_text: raises asyncio.TimeoutError instead of hanging on a dead socket."""
+        await asyncio.wait_for(self.websocket.send_text(message), timeout=OUTPUT_SEND_TIMEOUT_S)
 
     async def handle_interruption(self):
         pass
@@ -39,6 +50,7 @@ class TelephonyOutputHandler(DefaultOutputHandler):
     async def handle(self, ws_data_packet):
         if self._closed:
             return
+        sent = False
         try:
             audio_chunk = ws_data_packet.get("data")
             meta_info = ws_data_packet.get("meta_info")
@@ -51,7 +63,9 @@ class TelephonyOutputHandler(DefaultOutputHandler):
 
             try:
                 if len(audio_chunk) == 1:
-                    audio_chunk += b"\x00"
+                    # A lone mu-law sample is repeated: a 0x00 pad decodes to full-scale negative, a click.
+                    is_mulaw_sample = audio_chunk != b"\x00" and meta_info.get("format") == "mulaw"
+                    audio_chunk += audio_chunk if is_mulaw_sample else b"\x00"
 
                 if audio_chunk and self.stream_sid and len(audio_chunk) != 1:
                     if audio_chunk != b"\x00\x00":
@@ -64,6 +78,7 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                             "turn_id": meta_info.get("turn_id"),
                             "response_uid": meta_info.get("response_uid"),
                             "response_group_uid": meta_info.get("response_group_uid"),
+                            "message_category": meta_info.get("message_category", ""),
                         }
                         mark_id = str(uuid.uuid4())
                         self.mark_event_meta_data.update_data(mark_id, pre_mark_event_meta_data)
@@ -72,17 +87,8 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                             and self.mark_event_meta_data.welcome_pre_mark_id is None
                         ):
                             self.mark_event_meta_data.welcome_pre_mark_id = mark_id
-                        logger.info(
-                            "BOLNA_TRACE_TEL send_pre_mark mark_id=%s seq=%s turn=%s response_uid=%s group_uid=%s category=%s",
-                            mark_id,
-                            meta_info.get("sequence_id"),
-                            meta_info.get("turn_id"),
-                            meta_info.get("response_uid"),
-                            meta_info.get("response_group_uid"),
-                            meta_info.get("message_category", ""),
-                        )
                         mark_message = await self.form_mark_message(mark_id)
-                        await self.websocket.send_text(json.dumps(mark_message))
+                        await self._send_text(json.dumps(mark_message))
 
                         # sending of audio chunk
                         if (
@@ -93,7 +99,8 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                         ):
                             audio_format = "wav"
                         media_message = await self.form_media_message(audio_chunk, audio_format)
-                        await self.websocket.send_text(json.dumps(media_message))
+                        await self._send_text(json.dumps(media_message))
+                        sent = True
                         if (
                             meta_info.get("message_category", "") == "agent_welcome_message"
                             and not self.welcome_message_sent_ts
@@ -121,6 +128,7 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                         "response_uid": meta_info.get("response_uid"),
                         "response_group_uid": meta_info.get("response_group_uid"),
                         "duration": duration,
+                        "closing_pause_ms": meta_info.get("closing_pause_ms"),
                         "sent_ts": time.time(),  # Track when audio was actually sent to telephony provider
                     }
                     mark_id = (
@@ -130,19 +138,8 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                     )
                     # sending of post-mark message
                     self.mark_event_meta_data.update_data(mark_id, mark_event_meta_data)
-                    logger.info(
-                        "BOLNA_TRACE_TEL send_post_mark mark_id=%s seq=%s turn=%s response_uid=%s group_uid=%s final=%s category=%s text_len=%s",
-                        mark_id,
-                        meta_info.get("sequence_id"),
-                        meta_info.get("turn_id"),
-                        meta_info.get("response_uid"),
-                        meta_info.get("response_group_uid"),
-                        mark_event_meta_data.get("is_final_chunk"),
-                        meta_info.get("message_category", ""),
-                        len(mark_event_meta_data.get("text_synthesized", "") or ""),
-                    )
                     mark_message = await self.form_mark_message(mark_id)
-                    await self.websocket.send_text(json.dumps(mark_message))
+                    await self._send_text(json.dumps(mark_message))
                 else:
                     logger.info("Not sending")
             except Exception as e:
@@ -152,3 +149,4 @@ class TelephonyOutputHandler(DefaultOutputHandler):
         except Exception as e:
             self._closed = True
             logger.debug(f"WebSocket handling failed (client disconnected): {e}")
+        return sent

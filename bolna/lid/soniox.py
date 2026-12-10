@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from bolna.constants import (
     SONIOX_DEFAULT_MULTILINGUAL_HINTS,
     SONIOX_ENDPOINT_TOKEN,
+    SONIOX_HINT_LANGUAGES,
     SONIOX_WEBSOCKET_HOST,
 )
 from bolna.enums import TelephonyProvider
@@ -21,7 +22,8 @@ logger = configure_logger(__name__)
 
 
 class SonioxLID(LIDBackend):
-    """LID via Soniox stt-rt-v5, unbiased (multilingual hints, no language lock).
+    """LID via Soniox stt-rt-v5, no language lock. Hinted with the agent's languages when one is outside the
+    default set and Soniox accepts them all (e.g. English + Mandarin), otherwise with the default multilingual set.
 
     Finalized tokens accumulate into one segment per utterance (flushed on <end>) so
     segment cadence matches SarvamLID. Soniox returns no language probability → prob None.
@@ -41,7 +43,22 @@ class SonioxLID(LIDBackend):
         else:
             self._audio_format = "pcm_s16le"
             self._input_sr = int(config.get("sampling_rate", 16000))
+        self.set_input_audio_format(self._audio_format, self._input_sr)
+        self.language_hints = self.hints_for(config.get("labels"))
         self._pending = self._empty_pending()
+        # Soniox's latest message still held unconfirmed words: the caller is mid-utterance.
+        self.hearing_speech = False
+
+    @staticmethod
+    def hints_for(labels) -> list:
+        """The agent's own languages when one is outside the default set (e.g. Mandarin), so Soniox isn't
+        steered toward languages the agent doesn't speak; otherwise the default set, as before. A label Soniox
+        rejects as a hint (od, as, multi, ...) keeps the default set, since one bad hint fails the whole stream."""
+        languages = list(dict.fromkeys((label or "").split("-")[0].lower() for label in labels or [] if label))
+        outside_default = any(language not in SONIOX_DEFAULT_MULTILINGUAL_HINTS for language in languages)
+        if outside_default and all(language in SONIOX_HINT_LANGUAGES for language in languages):
+            return languages
+        return list(SONIOX_DEFAULT_MULTILINGUAL_HINTS)
 
     @staticmethod
     def _empty_pending() -> dict:
@@ -49,11 +66,10 @@ class SonioxLID(LIDBackend):
 
     def _build_config(self) -> dict:
         return build_soniox_config(
-            self._api_key,
             self._MODEL,
             self._audio_format,
             self._input_sr,
-            language_hints=list(SONIOX_DEFAULT_MULTILINGUAL_HINTS),
+            language_hints=self.language_hints,
         )
 
     def _flush_pending_segment(self):
@@ -63,6 +79,14 @@ class SonioxLID(LIDBackend):
         text = pending["text"].strip()
         if not text:
             return
+        # prob stays None on purpose: Soniox returns no language score, and the winner's
+        # token-share proxy we tried instead reads exactly 1.0 on essentially every segment
+        # (Soniox tags an utterance's tokens uniformly — verified across all prod QA calls,
+        # including a full English→Telugu-script transliteration). A constant 1.0 carries no
+        # information but trivially passes the detector-corroboration threshold, silently
+        # LOWERING the switch confidence gate on the exact segments least worth trusting.
+        # None keeps corroboration Sarvam-only, where the probability is a real model score.
+        prob = None
         if pending["lang_counts"]:
             # Dominant token language; tie → latest seen.
             best = max(pending["lang_counts"].values())
@@ -73,17 +97,38 @@ class SonioxLID(LIDBackend):
         if pending["start_ms"] is not None and pending["end_ms"] is not None:
             audio_s = max(0.0, (pending["end_ms"] - pending["start_ms"]) / 1000.0)
         else:
+            # Every substance gate keys on segment duration, so a systematic 0.0 here silently
+            # disables switching (every turn reads as short audio) — warn rather than fail quietly.
             audio_s = 0.0
-        logger.info(f"SonioxLID segment: lang={lang!r} transcript={text[:60]!r} audio_s={audio_s:.3f}")
-        self._accumulate(text, lang, audio_s, prob=None)
+            logger.warning(
+                f"SonioxLID: segment has no token timestamps (start_ms={pending['start_ms']}, "
+                f"end_ms={pending['end_ms']}) — audio_s=0 will read as short audio and block switching"
+            )
+        logger.info(f"SonioxLID segment: lang={lang!r} prob={prob} transcript={text[:60]!r} audio_s={audio_s:.3f}")
+        self.segments_received += 1
+        self._accumulate(text, lang, audio_s, prob=prob)
         if self.on_language is not None and lang:
             asyncio.create_task(self.on_language(lang, None))  # legacy per-segment signal
+
+    def _on_reconnect_reset(self):
+        # The unconfirmed words were the dead socket's; the new one has heard nothing yet.
+        self.hearing_speech = False
+
+    def utterance_pending(self) -> bool:
+        """An utterance is buffered only on <end>, which lands tens of ms after the main recognizer's final for
+        the same words; until then they are here, confirmed or not."""
+        return bool(self._pending["text"].strip()) or self.hearing_speech
 
     def _handle_message(self, data: dict):
         if data.get("error_code") is not None:
             raise ConnectionError(f"{data.get('error_code')}: {data.get('error_message')}")
+        tokens = data.get("tokens", [])
+        self.hearing_speech = any(
+            token.get("text") and token.get("text") != SONIOX_ENDPOINT_TOKEN and not token.get("is_final")
+            for token in tokens
+        )
         pending = self._pending
-        for token in data.get("tokens", []):
+        for token in tokens:
             text = token.get("text", "")
             if not text:
                 continue
@@ -112,7 +157,11 @@ class SonioxLID(LIDBackend):
 
         url = soniox_ws_url(self._host)
         logger.info(f"SonioxLID: connecting to {url}")
-        self._ws = await ws_lib.connect(url, ssl=get_ssl_context(url))
+        self._ws = await ws_lib.connect(
+            url,
+            additional_headers={"Authorization": f"Bearer {self._api_key}"},
+            ssl=get_ssl_context(url),
+        )
         await self._ws.send(json.dumps(self._build_config()))
         self._sender_task = asyncio.create_task(self._sender_loop())
         self._receiver_task = asyncio.create_task(self._receiver_loop())

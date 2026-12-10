@@ -19,6 +19,9 @@ class TelephonyProvider(str, Enum):
     VOBIZ = "vobiz"
     SIP_TRUNK = "sip-trunk"
     FREESWITCH = "freeswitch"  # linear16 16k in / 24k out (not ulaw/8k) — deliberately not a telephony_provider
+    # Agent/execution label for calls on client or platform SIP trunks. Their audio is the 16 kHz
+    # freeswitch fork, so it stays out of the lists below, which switch ASR to 8 kHz carrier audio.
+    TRUNK = "trunk"
     DEFAULT = "default"
     DATABASE = "database"
 
@@ -63,6 +66,14 @@ class SynthesizerProvider(str, Enum):
     RIME = "rime"
     PIXA = "pixa"
     MAYA = "maya"
+    KALPA = "kalpa"
+    GEMINI = "gemini"
+    SONIOX = "soniox"
+    NAVANA = "navana"
+    # A customer's own TTS server, over the OpenAI speech API.
+    CUSTOM = "custom"
+    # Our own TTS servers, over the same API, at the endpoint in the server's environment.
+    BOLNA = "bolna"
 
     @classmethod
     def all_values(cls):
@@ -84,6 +95,9 @@ class TranscriberProvider(str, Enum):
     SMALLEST = "smallest"
     OPENAI = "openai"
     SONIOX = "soniox"
+    GEMINI = "gemini"
+    # Our self-hosted ASR, over the OpenAI Realtime transcription protocol.
+    BOLNA = "bolna"
 
     @classmethod
     def all_values(cls):
@@ -112,10 +126,25 @@ class LLMProvider(str, Enum):
     OPENROUTER = "openrouter"
     AZURE = "azure"
     GOOGLE = "google"
+    BOLNA = "bolna"
+    SARVAM = "sarvam"
+    BEDROCK = "bedrock"
 
     @classmethod
     def all_values(cls):
         """Return all provider values as a list of strings."""
+        return [provider.value for provider in cls]
+
+
+class DecisionProvider(str, Enum):
+    """Decision-model APIs: they answer a choice question with one of its choices instead of text."""
+
+    TYPESAFE = "typesafe"
+    OPENAI_DECISIONS = "openai-decisions"
+    GEMINI_DECISIONS = "gemini-decisions"
+
+    @classmethod
+    def all_values(cls):
         return [provider.value for provider in cls]
 
 
@@ -126,6 +155,7 @@ class ReasoningEffort(str, Enum):
     MEDIUM = "medium"
     HIGH = "high"
     XHIGH = "xhigh"
+    MAX = "max"
 
     @classmethod
     def all_values(cls):
@@ -163,12 +193,17 @@ class ResponseStreamEvent(str, Enum):
 
     # WebSocket client commands
     CREATE = "response.create"
-    CANCEL = "response.cancel"
 
     @classmethod
     def terminal_events(cls):
         """Events that signal the end of a response stream."""
         return frozenset({cls.COMPLETED, cls.FAILED, cls.INCOMPLETE, cls.ERROR})
+
+    @classmethod
+    def response_terminal_events(cls):
+        """Terminals that settle the response itself. `error` is excluded: it can be raised
+        against the session and still be followed by the response's own terminal event."""
+        return frozenset({cls.COMPLETED, cls.FAILED, cls.INCOMPLETE})
 
     @classmethod
     def all_values(cls):
@@ -194,21 +229,56 @@ class HangupReason(str, Enum):
     LLM_PROMPTED_HANGUP = "llm_prompted_hangup"
     VOICEMAIL_DETECTED = "voicemail_detected"
     WEB_CALL_MAX_DURATION_REACHED = "web_call_max_duration_reached"
+    MAX_DURATION_REACHED = "max_duration_reached"
     INACTIVITY_TIMEOUT = "inactivity_timeout"
     TRANSCRIBER_ERROR = "transcriber_error"
     TRANSCRIBER_CONNECTION_ERROR = "transcriber_connection_error"
     SYNTHESIZER_ERROR = "synthesizer_error"
     LLM_ERROR = "llm_error"
     END_CALL_TOOL = "end_call_tool"
+    S2S_ERROR = "s2s_error"
+    CLIENT_DISCONNECTED = "client_disconnected"
 
     @classmethod
     def all_values(cls):
         return [r.value for r in cls]
 
 
+class ChatFirstTurn(str, Enum):
+    """How a text chat opens: the welcome template, a reply written by the LLM, or nothing until the customer writes."""
+
+    WELCOME = "welcome"
+    LLM = "llm"
+    NONE = "none"
+
+
+class ReplyScript(str, Enum):
+    """How a chat reply writes a non-English language: in its own script, or in English letters (Hinglish and the
+    like). It mirrors the customer's latest message."""
+
+    NATIVE = "native"
+    ROMAN = "roman"
+
+
+class FallbackComponent(str, Enum):
+    """The parts of a call that run on a provider and can move to a fallback."""
+
+    LLM = "llm"
+    TRANSCRIBER = "transcriber"
+    SYNTHESIZER = "synthesizer"
+
+
+class FallbackReason(str, Enum):
+    """Why a component moved off a provider; an LLM failure is named by its HTTP status or error type instead."""
+
+    PROVIDER_UNHEALTHY = "provider_unhealthy"
+    CONNECTION_ERROR = "connection_error"
+
+
 class LogComponent(str, Enum):
     """Enum for CSV trace log component types."""
 
+    CHAT_MESSAGE = "chat_message"
     ERROR = "error"
     FUNCTION_CALL = "function_call"
     GRAPH_ROUTING = "graph_routing"
@@ -217,6 +287,7 @@ class LogComponent(str, Enum):
     LLM_LANGUAGE_DETECTION = "llm_language_detection"
     LLM_LANGUAGE_SWITCH = "llm_language_switch"
     LLM_VOICEMAIL = "llm_voicemail"
+    S2S = "s2s"
     SYNTHESIZER = "synthesizer"
     TRANSCRIBER = "transcriber"
     WARNING = "warning"
@@ -240,7 +311,32 @@ _DISPLAY_NAMES = {
     LogComponent.LLM_LANGUAGE_SWITCH: "LLM language switch",
     LogComponent.FUNCTION_CALL: "Function call",
     LogComponent.GRAPH_ROUTING: "Graph routing",
+    LogComponent.CHAT_MESSAGE: "Customer message",
 }
+
+
+class AudioPlaybackReason(str, Enum):
+    """Why the agent's audio-playing state flipped. Grepped in the logs to attribute a stuck flag."""
+
+    # Enum.__str__ would render the member name, and these are logged with lazy %s args.
+    __str__ = str.__str__
+
+    AUDIO_SENT = "audio_sent"
+    BARGE_IN = "barge_in"
+    DOWNSTREAM_CLEANUP = "downstream_cleanup"
+    FINAL_CHUNK_ACK = "final_chunk_ack"
+    FREESWITCH_PLAYOUT_DONE_EVENT = "freeswitch_playout_done_event"
+    FREESWITCH_PLAYOUT_TIMER = "freeswitch_playout_timer"
+    FREESWITCH_SOCKET_CLOSED = "freeswitch_socket_closed"
+    LID_SWITCH_TRUNCATE = "lid_switch_truncate"
+    PRE_MARK_ACK = "pre_mark_ack"
+    S2S_AUDIO_SENT = "s2s_audio_sent"
+    S2S_DROP_QUEUED = "s2s_drop_queued"
+    SILENCE_HANGUP_INTERRUPT = "silence_hangup_interrupt"
+    SIP_INTERRUPTION = "sip_interruption"
+    SIP_PLAYBACK_FINISHED = "sip_playback_finished"
+    SYNTHESIZER_STREAM_END = "synthesizer_stream_end"
+    WELCOME_MESSAGE_SENT = "welcome_message_sent"
 
 
 class LogDirection(str, Enum):
@@ -292,6 +388,24 @@ class NodeType(str, Enum):
     LLM = "llm"
     STATIC = "static"
     ROUTER = "router"
+
+
+class EdgeOrder(str, Enum):
+    """TIERED ranks edges by type, then priority; PRIORITY lets an intent edge outrank an expression."""
+
+    TIERED = "tiered"
+    PRIORITY = "priority"
+
+
+class S2SProvider(str, Enum):
+    """Enum for speech-to-speech providers."""
+
+    OPENAI_REALTIME = "openai_realtime"
+    GEMINI_LIVE = "gemini_live"
+
+    @classmethod
+    def all_values(cls):
+        return [p.value for p in cls]
 
 
 class ToolScope(str, Enum):

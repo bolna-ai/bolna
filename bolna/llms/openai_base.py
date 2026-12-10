@@ -5,17 +5,21 @@ from typing import Optional
 
 from openai import BadRequestError, APIError
 
-from bolna.constants import GPT5_MODEL_PREFIX
-from bolna.enums import ChatRole, ResponseStreamEvent, ResponseItemType, LogComponent, LogDirection
+from bolna.constants import IS_USER_ONLINE_MESSAGE, ROUTING_REASONING_ALLOWANCE, is_reasoning_model
+from bolna.enums import ChatRole, ReasoningEffort, ResponseStreamEvent, ResponseItemType, LogComponent, LogDirection
 from bolna.helpers.utils import (
     convert_to_request_log,
     compute_function_pre_call_message,
     now_ms,
     SERVER_OWNED_CALL_IDENTIFIERS,
 )
+from .first_chunk_deadline import responses_event_has_output
 from .llm import BaseLLM
-from .message_models import MessageFormatAdapter
+from .message_models import MessageFormatAdapter, strip_internal_keys
+from .routing_stream import read_routing_stream, responses_as_chat_chunks
+from .schema_forced_tool_call import force_tools_by_schema
 from .types import APIParams, LLMStreamChunk, LatencyData, FunctionCallPayload
+from bolna.helpers.function_calling_helpers import record_unresolved_tool_call, redacted_url, resolve_tool_name
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -46,6 +50,30 @@ def _strip_server_injected_params(tools):
     return cleaned
 
 
+def _new_items_start(messages):
+    """Index of the first message after the last assistant message, where a chained request begins."""
+    for i in range(len(messages) - 1, -1, -1):
+        # The "are you still there" nudge never went through the model, so it is not on the chain.
+        if (
+            messages[i].get("role") == ChatRole.ASSISTANT
+            and messages[i].get("message_category") != IS_USER_ONLINE_MESSAGE
+        ):
+            return i + 1
+    return 0
+
+
+def _system_prompt(messages):
+    return messages[0].get("content") if messages and messages[0].get("role") == ChatRole.SYSTEM else None
+
+
+def _last_assistant_turn_end(messages):
+    """Index past the last assistant message and the tool outputs answering it."""
+    i = _new_items_start(messages)
+    while i < len(messages) and messages[i].get("role") == ChatRole.TOOL:
+        i += 1
+    return i
+
+
 class OpenAICompatibleLLM(BaseLLM):
     """Base class for OpenAI-API-compatible LLM providers.
 
@@ -57,6 +85,15 @@ class OpenAICompatibleLLM(BaseLLM):
     # Both are set by subclasses whose self.model is a deployment name rather than the model itself.
     _request_log_model = None
     _model_family = None
+
+    # Set by subclasses whose backend cannot force tool_choice (SCHEMA_FORCED_TOOL_PROVIDERS).
+    _forces_tools_by_schema = False
+
+    # Set by subclasses whose router thinks on the Responses API (routes_thinking_on_responses).
+    _routes_on_responses = False
+
+    # The system prompt the Responses chain was built on; None until a request records one.
+    _chain_system_prompt = None
 
     # A reasoning summary streams ahead of the answer text, so it is opt-in: requesting one costs
     # time to first spoken token on a live call. Set from config by subclasses; None omits it.
@@ -207,6 +244,7 @@ class OpenAICompatibleLLM(BaseLLM):
                 return None
             args_str, args_recovered = "{}", True
 
+        func_name = resolve_tool_name(func_name, self.api_params)
         if func_name not in self.api_params:
             logger.warning(f"Text tool call rescue: '{func_name}' not in api_params, falling back to TTS")
             return None
@@ -267,12 +305,25 @@ class OpenAICompatibleLLM(BaseLLM):
 
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
 
+    def _init_first_chunk_deadline(self):
+        """Reasoning models think before their first chunk, so they never get the deadline."""
+        if not is_reasoning_model(self.model_family):
+            super()._init_first_chunk_deadline()
+
     def _init_responses_api(self, use_responses_api: bool = False, compact_threshold: Optional[int] = None):
         self.use_responses_api = use_responses_api
         self.previous_response_id = None
+        self._in_flight_response_id: Optional[str] = None
         self._pending_call_ids: set[str] = set()
         self.compact_threshold = compact_threshold
         self._interruption_hint: Optional[str] = None
+
+    def fail_fast(self):
+        super().fail_fast()
+        for name in ("async_client", "_responses_api_client"):
+            client = getattr(self, name, None)
+            if client is not None:
+                setattr(self, name, client.with_options(max_retries=0))
 
     @property
     def _responses_client(self):
@@ -284,28 +335,42 @@ class OpenAICompatibleLLM(BaseLLM):
         return self.async_client
 
     def _build_responses_input(self, messages):
-        """Build (instructions, input_items) for Responses API.
-
-        With previous_response_id set, only sends items after the last
-        assistant. Falls back to full history when pending tool outputs are
-        missing. Any pending interruption hint is consumed exactly once and
-        only prepended on the chain-alive happy path.
-        """
+        """Build (instructions, input_items): chained when the head completed and tool outputs are in, else full history."""
         hint = self._interruption_hint
         self._interruption_hint = None
 
-        if self.previous_response_id:
-            if self._pending_call_ids:
-                completed = {m.get("tool_call_id") for m in messages if m.get("role") == ChatRole.TOOL}
-                if not self._pending_call_ids.issubset(completed):
-                    logger.info("Pending tool call outputs missing, sending full context")
-                    self.previous_response_id = None
-                    return MessageFormatAdapter.chat_to_responses_input(messages)
-            instructions, input_items = self._extract_new_input(messages)
-            if hint is not None:
-                input_items = [self._build_interruption_hint_item(hint), *input_items]
-            return instructions, input_items
-        return MessageFormatAdapter.chat_to_responses_input(messages)
+        chained = bool(self.previous_response_id)
+        if chained and self.previous_response_id == self._in_flight_response_id:
+            logger.info("Chain head never completed, sending full context")
+            self.previous_response_id = None
+            self._pending_call_ids = set()
+            chained = False
+        if chained and self._pending_call_ids:
+            completed = {m.get("tool_call_id") for m in messages if m.get("role") == ChatRole.TOOL}
+            if not self._pending_call_ids.issubset(completed):
+                logger.info("Pending tool call outputs missing, sending full context")
+                self.previous_response_id = None
+                chained = False
+        system_prompt = _system_prompt(messages)
+        if chained and self._chain_system_prompt is not None and system_prompt != self._chain_system_prompt:
+            # A chained request does not resend the system prompt, so a changed one needs the full context.
+            logger.info("System prompt changed since the chain began, sending full context")
+            self.previous_response_id = None
+            self._pending_call_ids = set()
+            chained = False
+        self._chain_system_prompt = system_prompt
+        if chained:
+            instructions, new_items = self._extract_new_input(messages)
+            history_items = []
+        else:
+            split = _last_assistant_turn_end(messages)
+            instructions, history_items = MessageFormatAdapter.chat_to_responses_input(messages[:split])
+            _, new_items = MessageFormatAdapter.chat_to_responses_input(messages[split:])
+            # Full history holds only what was heard, so a reply nobody heard leaves nothing to qualify.
+            if hint is not None and not hint.strip():
+                hint = None
+        hint_items = [] if hint is None else [self._build_interruption_hint_item(hint)]
+        return instructions, [*history_items, *hint_items, *new_items]
 
     @staticmethod
     def _build_interruption_hint_item(heard_text: str) -> dict:
@@ -324,18 +389,7 @@ class OpenAICompatibleLLM(BaseLLM):
 
     def _extract_new_input(self, messages):
         """Send only items after the last assistant; prior context (including system) lives on the chain."""
-        last_assistant_idx = -1
-        for i in range(len(messages) - 1, -1, -1):
-            if messages[i].get("role") == ChatRole.ASSISTANT:
-                last_assistant_idx = i
-                break
-
-        if last_assistant_idx < 0:
-            _, input_items = MessageFormatAdapter.chat_to_responses_input(messages)
-            return "", input_items
-
-        new_messages = messages[last_assistant_idx + 1 :]
-        _, input_items = MessageFormatAdapter.chat_to_responses_input(new_messages)
+        _, input_items = MessageFormatAdapter.chat_to_responses_input(messages[_new_items_start(messages) :])
         return "", input_items
 
     @staticmethod
@@ -358,10 +412,72 @@ class OpenAICompatibleLLM(BaseLLM):
         parsed = json.loads(src) if isinstance(src, str) else src
         return _strip_server_injected_params(parsed)
 
+    async def _route_completion(self, model_args):
+        """Issue the routing completion. Returns (completion, overflowed). Azure overrides for PTU overflow."""
+        return await self.async_client.chat.completions.create(**model_args), False
+
+    async def route(self, messages, tools, tool_choice="required", meta_info=None):
+        # Same SSRF guard the streaming path runs before reaching a customer base_url.
+        guard = getattr(self, "_ensure_base_url_allowed", None)
+        if guard:
+            await guard()
+        parsed_tools = json.loads(tools) if isinstance(tools, str) else tools
+        model_args = {
+            **self.model_args,
+            "messages": strip_internal_keys(messages),
+            "tools": parsed_tools,
+            "tool_choice": tool_choice,
+            "parallel_tool_calls": False,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if self._routes_on_responses and model_args.get("reasoning_effort") not in (None, ReasoningEffort.NONE.value):
+            return await read_routing_stream(await self._route_responses(model_args), parsed_tools)
+        if "reasoning_effort" in model_args:  # gpt-5 family fixes temperature, so leave it unset
+            model_args.pop("temperature", None)
+        else:
+            model_args["temperature"] = 0.0
+        forced = force_tools_by_schema(model_args, reason_first=True) if self._forces_tools_by_schema else None
+        stream, overflowed = await self._route_completion(model_args)
+        if forced:
+            stream = forced.stream(stream)
+        return await read_routing_stream(stream, parsed_tools, overflowed)
+
+    async def _route_responses(self, model_args):
+        """Route on the Responses API: Chat Completions refuses tools beside a reasoning effort."""
+        _, input_items = MessageFormatAdapter.chat_to_responses_input(model_args["messages"])
+        create_kwargs = {
+            "model": model_args["model"],
+            "input": input_items,
+            "tools": MessageFormatAdapter.chat_tools_to_responses_tools(model_args["tools"]),
+            "tool_choice": MessageFormatAdapter.chat_tool_choice_to_responses(model_args["tool_choice"]),
+            "parallel_tool_calls": False,
+            "reasoning": {"effort": model_args["reasoning_effort"]},
+            "store": False,
+            "stream": True,
+        }
+        if model_args.get("service_tier"):
+            create_kwargs["service_tier"] = model_args["service_tier"]
+        cap = model_args.get("max_completion_tokens") or model_args.get("max_tokens")
+        if cap:
+            create_kwargs["max_output_tokens"] = cap + ROUTING_REASONING_ALLOWANCE
+        return responses_as_chat_chunks(await self._responses_client.responses.create(**create_kwargs))
+
     def invalidate_response_chain(self):
         self.previous_response_id = None
+        self._in_flight_response_id = None
         self._pending_call_ids = set()
         self._interruption_hint = None
+
+    def _on_response_created(self, response_id):
+        self.previous_response_id = response_id
+        self._in_flight_response_id = response_id
+
+    def _on_response_completed(self, response_id, call_ids):
+        if response_id:
+            self.previous_response_id = response_id
+        self._in_flight_response_id = None
+        self._pending_call_ids = set(call_ids)
 
     def _build_function_call_chunk(
         self,
@@ -385,10 +501,17 @@ class OpenAICompatibleLLM(BaseLLM):
         arguments_str = func_call_args[first_item_id]
 
         if func_name not in self.api_params:
+            record_unresolved_tool_call(func_name, meta_info, self.model)
             return None
 
         func_conf = APIParams.model_validate(self.api_params[func_name])
-        logger.info(f"Payload to send {arguments_str} func_dict {func_conf}")
+        logger.info(
+            "Payload to send %s func=%s url=%s method=%s",
+            arguments_str,
+            func_name,
+            redacted_url(func_conf.url),
+            func_conf.method,
+        )
 
         api_call_payload = FunctionCallPayload(
             url=func_conf.url,
@@ -464,7 +587,7 @@ class OpenAICompatibleLLM(BaseLLM):
         if service_tier:
             create_kwargs["service_tier"] = service_tier
 
-        if self.model_family.startswith(GPT5_MODEL_PREFIX):
+        if is_reasoning_model(self.model_family):
             create_kwargs["temperature"] = 1
             reasoning_effort = self.model_args.get("reasoning_effort")
             reasoning_config = {}
@@ -493,8 +616,17 @@ class OpenAICompatibleLLM(BaseLLM):
         return create_kwargs, responses_tools
 
     async def _generate_stream_responses(
-        self, messages, synthesize=True, request_json=False, meta_info=None, tool_choice=None, tools=None
+        self,
+        messages,
+        synthesize=True,
+        request_json=False,
+        meta_info=None,
+        tool_choice=None,
+        tools=None,
+        retry_on_empty=True,
+        started_at=None,
     ):
+        """``started_at`` carries a retried turn's original start so its latency includes the failed attempt."""
         if not messages:
             raise ValueError("No messages provided")
 
@@ -510,15 +642,22 @@ class OpenAICompatibleLLM(BaseLLM):
         received_textual = False
         reasoning_summary_parts = []
 
-        start_time = now_ms()
+        start_time = started_at if started_at is not None else now_ms()
         first_token_time = None
         latency_data = None
         service_tier = None
         llm_host = getattr(self, "llm_host", None)
         response_usage = None
+        incomplete = False
+        incomplete_reason = None
+
+        def open_stream():
+            return self._responses_client.responses.create(**create_kwargs)
 
         try:
-            stream = await self._responses_client.responses.create(**create_kwargs)
+            stream = await self._open_stream_with_deadline(
+                open_stream, open_stream, meta_info, responses_event_has_output
+            )
         except Exception as e:
             if self.previous_response_id and self._is_stale_response_error(e):
                 logger.warning(f"Stale previous_response_id, retrying with full history: {e}")
@@ -528,7 +667,14 @@ class OpenAICompatibleLLM(BaseLLM):
                     )
                 self.previous_response_id = None
                 async for chunk in self._generate_stream_responses(
-                    messages, synthesize, request_json, meta_info, tool_choice, tools
+                    messages,
+                    synthesize,
+                    request_json,
+                    meta_info,
+                    tool_choice,
+                    tools,
+                    retry_on_empty=retry_on_empty,
+                    started_at=start_time,
                 ):
                     yield chunk
                 return
@@ -539,7 +685,8 @@ class OpenAICompatibleLLM(BaseLLM):
             now = now_ms()
 
             if event.type == ResponseStreamEvent.CREATED:
-                self.previous_response_id = event.response.id
+                self._on_response_created(event.response.id)
+                self._log_llm_request_id(stream, event.response.id)
                 service_tier = getattr(event.response, "service_tier", None)
                 if latency_data is None:
                     latency_data = LatencyData(
@@ -557,7 +704,9 @@ class OpenAICompatibleLLM(BaseLLM):
                 raise APIError(message=f"Response failed: {error_info}", request=None, body=None)
 
             if event.type == ResponseStreamEvent.INCOMPLETE:
-                logger.warning("Responses API stream incomplete, partial response returned")
+                incomplete = True
+                incomplete_reason = getattr(getattr(event.response, "incomplete_details", None), "reason", None)
+                logger.warning(f"Responses API stream incomplete, reason={incomplete_reason}")
                 self.invalidate_response_chain()
                 break
 
@@ -593,26 +742,33 @@ class OpenAICompatibleLLM(BaseLLM):
                         yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                         buffer = ""
                     func_call_args[item.id] = ""
-                    func_call_names[item.id] = item.name
+                    func_name = resolve_tool_name(item.name, self.api_params)
+                    func_call_names[item.id] = func_name
                     func_call_ids[item.id] = item.call_id
 
-                    if not gave_pre_call_msg and not received_textual and self.trigger_function_call:
+                    # An unconfigured tool is dropped later, so a filler would promise a reply that never comes.
+                    if (
+                        not gave_pre_call_msg
+                        and not received_textual
+                        and self.trigger_function_call
+                        and func_name in self.api_params
+                    ):
                         gave_pre_call_msg = True
-                        func_params = self.api_params.get(item.name)
+                        func_params = self.api_params.get(func_name)
                         api_tool_pre_call_message = (
                             APIParams.model_validate(func_params).pre_call_message if func_params else None
                         )
                         detected_lang = meta_info.get("detected_language") if meta_info else None
                         active_language = detected_lang or self.language
                         pre_msg = compute_function_pre_call_message(
-                            active_language, item.name, api_tool_pre_call_message
+                            active_language, func_name, api_tool_pre_call_message
                         )
                         if pre_msg:
                             yield LLMStreamChunk(
                                 data=pre_msg,
                                 end_of_stream=True,
                                 latency=latency_data,
-                                function_name=item.name,
+                                function_name=func_name,
                                 function_message=api_tool_pre_call_message,
                             )
 
@@ -623,13 +779,31 @@ class OpenAICompatibleLLM(BaseLLM):
                 reasoning_summary_parts.append(event.delta)
 
             elif event.type == ResponseStreamEvent.COMPLETED:
-                if hasattr(event.response, "id"):
-                    self.previous_response_id = event.response.id
-                self._pending_call_ids = set(func_call_ids.values())
+                self._on_response_completed(getattr(event.response, "id", None), func_call_ids.values())
                 service_tier = service_tier or getattr(event.response, "service_tier", None)
                 if hasattr(event.response, "usage") and event.response.usage:
                     response_usage = event.response.usage
                 break
+
+        # Nothing was yielded yet, so a retry cannot duplicate speech.
+        if incomplete and not answer and not func_call_args and retry_on_empty:
+            logger.warning(f"Responses API returned no output (reason={incomplete_reason}), retrying once")
+            if isinstance(meta_info, dict):
+                meta_info.setdefault("_non_fatal_errors", []).append(
+                    {"error_type": "incomplete_empty_response", "error": incomplete_reason, "model": self.model}
+                )
+            async for chunk in self._generate_stream_responses(
+                messages,
+                synthesize,
+                request_json,
+                meta_info,
+                tool_choice,
+                tools,
+                retry_on_empty=False,
+                started_at=start_time,
+            ):
+                yield chunk
+            return
 
         if latency_data:
             latency_data.total_stream_duration_ms = now_ms() - start_time
@@ -700,7 +874,7 @@ class OpenAICompatibleLLM(BaseLLM):
         if service_tier:
             create_kwargs["service_tier"] = service_tier
 
-        if self.model_family.startswith(GPT5_MODEL_PREFIX):
+        if is_reasoning_model(self.model_family):
             create_kwargs["temperature"] = 1
             reasoning_config = {}
             reasoning_effort = self.model_args.get("reasoning_effort")
