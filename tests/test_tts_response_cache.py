@@ -50,6 +50,7 @@ def _s3(*put_results, modified=None):
         put.count += 1
         if result is not None:
             raise ClientError({"Error": {"Code": result}}, "PutObject")
+        return {"ETag": f'"take{put.count}"'}
 
     put.count = 0
     client = SimpleNamespace(put_object=AsyncMock(side_effect=put))
@@ -81,6 +82,7 @@ async def test_line_is_stored_once_it_reaches_min_plays():
     assert client.put_object.await_args.kwargs["Key"] == key
     assert client.put_object.await_args.kwargs["IfNoneMatch"] == "*", "only the first take of a line is stored"
     assert at.has(key, prefix)
+    assert cache_module._manifests[prefix].keys[key] == '"take1"'
     assert at.fetch(key) == ("mulaw", CHUNKS)
 
     await _store(_cache(plays=21), client)
@@ -91,7 +93,7 @@ async def test_line_is_stored_once_it_reaches_min_plays():
 async def test_a_line_another_process_stored_first_keeps_that_take():
     cache = _cache(plays=20)
     prefix, key = await _store(cache, _s3("PreconditionFailed"))
-    assert cache.has(key, prefix)
+    assert cache_module._manifests[prefix].keys[key] == '"abc"'
     assert tts_clips.recall_clip(key) is None, "its own take would play alongside the stored one"
 
 
@@ -116,47 +118,40 @@ async def test_an_expired_take_is_replaced_only_while_it_is_still_stored():
 
     _forget()
     beaten = _s3("PreconditionFailed", "PreconditionFailed", modified=expired)
-    prefix, key = await _store(_cache(plays=20), beaten)
+    cache = _cache(plays=20)
+    prefix, key = await _store(cache, beaten)
     assert beaten.put_object.await_count == 2
     assert tts_clips.recall_clip(key) is None, "another process replaced it first"
+    assert not cache.has(key, prefix), "the next listing records the take that replaced it"
 
 
 @pytest.mark.asyncio
 async def test_listing_drops_held_takes_that_were_replaced_or_expired():
     cache = _cache()
     prefix = cache.prefix("voice", "mulaw")
-    kept, replaced, expired, own = (f"{prefix}{name}.clip" for name in ("kept", "replaced", "expired", "own"))
-    day_ago = time.time() - 86400
-    cache_module._manifests[prefix] = cache_module.Manifest(keys={kept: day_ago, replaced: day_ago, expired: day_ago})
-    cache_module._manifests[prefix].keys[own] = None
-    for key in (kept, replaced, expired, own):
+    kept, replaced, expired, overwritten = (
+        f"{prefix}{name}.clip" for name in ("kept", "replaced", "expired", "overwritten")
+    )
+    now, day_ago = time.time(), time.time() - 86400
+    held = {kept: '"a"', replaced: '"b"', expired: '"c"', overwritten: '"d"'}
+    cache_module._manifests[prefix] = cache_module.Manifest(keys=dict(held))
+    for key in held:
         tts_clips.remember_clip(key, encode_clip("mulaw", CHUNKS))
-    listing = [(kept, day_ago), (replaced, time.time()), (expired, time.time() - 31 * 86400), (own, time.time())]
+    listing = [
+        (kept, day_ago, '"a"'),
+        (replaced, now, '"b2"'),
+        (expired, now - 31 * 86400, '"c"'),
+        # Written by a process that stores without a condition, right after this one stored its own take.
+        (overwritten, day_ago, '"d2"'),
+    ]
     with patch.object(cache_module, "list_s3_objects", AsyncMock(return_value=listing)):
         await cache._load_manifest(prefix, cache_module._manifests[prefix])
 
     assert tts_clips.recall_clip(kept) is not None
-    assert tts_clips.recall_clip(own) is not None, "this process stored that take itself"
     assert tts_clips.recall_clip(replaced) is None, "another process relearned the line"
+    assert tts_clips.recall_clip(overwritten) is None
     assert tts_clips.recall_clip(expired) is None
-    assert cache.has(replaced, prefix) and not cache.has(expired, prefix)
-
-
-@pytest.mark.asyncio
-async def test_listing_keeps_a_take_this_process_stored_after_the_listing_began():
-    cache = _cache(plays=20)
-    prefix = cache.prefix("voice", "mulaw")
-    manifest = cache_module._manifests.setdefault(prefix, cache_module.Manifest())
-
-    async def listing_racing_a_store(bucket, listed_prefix):
-        await _store(cache, _s3(None))
-        return []
-
-    with patch.object(cache_module, "list_s3_objects", listing_racing_a_store):
-        await cache._load_manifest(prefix, manifest)
-    key = cache.object_key(prefix, TEXT)
-    assert cache.has(key, prefix)
-    assert cache.fetch(key) == ("mulaw", CHUNKS)
+    assert cache.has(replaced, prefix) and cache.has(overwritten, prefix) and not cache.has(expired, prefix)
 
 
 @pytest.mark.asyncio
@@ -217,7 +212,7 @@ async def test_manifest_drops_clips_older_than_max_age():
     cache = _cache()
     prefix = cache.prefix("voice", "mulaw")
     fresh, stale = f"{prefix}fresh.clip", f"{prefix}stale.clip"
-    listing = [(fresh, time.time() - 86400), (stale, time.time() - 31 * 86400)]
+    listing = [(fresh, time.time() - 86400, '"a"'), (stale, time.time() - 31 * 86400, '"b"')]
     with patch.object(cache_module, "list_s3_objects", AsyncMock(return_value=listing)):
         cache.warm(prefix)
         await cache_module._manifests[prefix].loading
@@ -264,7 +259,7 @@ def _reply_meta(sequence_id=3, **extra):
 def _stored(cache):
     prefix = cache.prefix("voice", "mulaw")
     key = cache.object_key(prefix, TEXT)
-    cache_module._manifests[prefix] = cache_module.Manifest(keys={key: None}, loaded_at=time.time())
+    cache_module._manifests[prefix] = cache_module.Manifest(keys={key: '"stored"'}, loaded_at=time.time())
     tts_clips.remember_clip(key, encode_clip("mulaw", CHUNKS))
     return key
 

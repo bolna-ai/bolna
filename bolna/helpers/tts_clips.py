@@ -139,11 +139,16 @@ async def _load_or_render(synth, text, key, mulaw_wire, storage):
             except Exception as e:
                 logger.error(f"Could not store fixed-line clip {key}, playing it from this process only: {e}")
             else:
-                if not stored:
-                    # Every process plays the take stored first, reading it on its next play of the line.
-                    logger.info(f"Fixed-line clip {key} was stored by another process first, keeping that take")
-                    return
-                logger.info(f"Stored fixed-line clip {key} ({len(clip)} bytes)")
+                if stored:
+                    logger.info(f"Stored fixed-line clip {key} ({len(clip)} bytes)")
+                else:
+                    # Every process plays the take stored first, and its own only while that one cannot be read.
+                    stored_take = await get_raw_audio_bytes(key, **storage)
+                    logger.info(
+                        f"Fixed-line clip {key} was stored by another process first, "
+                        f"{'playing that take' if stored_take else 'could not read it, playing this one'}"
+                    )
+                    clip = stored_take or clip
         remember_clip(key, clip)
     except Exception as e:
         logger.error(f"Could not load or render fixed-line clip {key}: {e}")
