@@ -2,10 +2,12 @@
 
 import asyncio
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from botocore.exceptions import ClientError
 
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.helpers import tts_clips
@@ -40,44 +42,87 @@ def test_clip_round_trips_its_chunks_and_format():
     assert decode_clip(encode_clip("mulaw", CHUNKS)) == ("mulaw", CHUNKS)
 
 
+def _s3(*put_results, modified=None):
+    """An S3 client whose put_object answers in turn: None stores, an error code string raises that ClientError."""
+
+    async def put(**kwargs):
+        result = put_results[min(put.count, len(put_results) - 1)]
+        put.count += 1
+        if result is not None:
+            raise ClientError({"Error": {"Code": result}}, "PutObject")
+
+    put.count = 0
+    client = SimpleNamespace(put_object=AsyncMock(side_effect=put))
+    stored_at = modified if modified is not None else time.time()
+    client.head_object = AsyncMock(
+        return_value={"LastModified": datetime.fromtimestamp(stored_at, timezone.utc), "ETag": '"abc"'}
+    )
+    return client
+
+
+async def _store(cache, client):
+    prefix = cache.prefix("voice", "mulaw")
+    key = cache.object_key(prefix, TEXT)
+    with patch.object(cache_module, "s3_client", AsyncMock(return_value=client)):
+        await cache._count_and_store(Capture(key, prefix, TEXT, list(CHUNKS), "mulaw"))
+    return prefix, key
+
+
 @pytest.mark.asyncio
 async def test_line_is_stored_once_it_reaches_min_plays():
-    store = AsyncMock(return_value=True)
-    with patch.object(cache_module, "store_file", store):
-        below = _cache(plays=19)
-        prefix = below.prefix("voice", "mulaw")
-        key = below.object_key(prefix, TEXT)
-        await below._count_and_store(Capture(key, prefix, TEXT, list(CHUNKS), "mulaw"))
-        store.assert_not_awaited()
-        assert not below.has(key, prefix)
+    client = _s3(None)
+    prefix, key = await _store(_cache(plays=19), client)
+    client.put_object.assert_not_awaited()
+    assert not _cache().has(key, prefix)
 
-        at = _cache(plays=20)
-        await at._count_and_store(Capture(key, prefix, TEXT, list(CHUNKS), "mulaw"))
-        store.assert_awaited_once()
-        assert store.await_args.kwargs["file_key"] == key
-        assert at.has(key, prefix)
-        assert at.fetch(key) == ("mulaw", CHUNKS)
+    at = _cache(plays=20)
+    await _store(at, client)
+    client.put_object.assert_awaited_once()
+    assert client.put_object.await_args.kwargs["Key"] == key
+    assert client.put_object.await_args.kwargs["IfNoneMatch"] == "*", "only the first take of a line is stored"
+    assert at.has(key, prefix)
+    assert at.fetch(key) == ("mulaw", CHUNKS)
 
-        past = _cache(plays=21)
-        await past._count_and_store(Capture(key, prefix, TEXT, list(CHUNKS), "mulaw"))
-        store.assert_awaited_once()
+    await _store(_cache(plays=21), client)
+    client.put_object.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_line_another_process_stored_first_keeps_that_take():
+    cache = _cache(plays=20)
+    prefix, key = await _store(cache, _s3("PreconditionFailed"))
+    assert cache.has(key, prefix)
+    assert tts_clips.recall_clip(key) is None, "its own take would play alongside the stored one"
+
+
+@pytest.mark.asyncio
+async def test_an_expired_take_is_replaced_only_while_it_is_still_stored():
+    expired = time.time() - 31 * 86400
+    client = _s3("PreconditionFailed", None, modified=expired)
+    cache = _cache(plays=20)
+    prefix, key = await _store(cache, client)
+    assert client.put_object.await_args.kwargs["IfMatch"] == '"abc"'
+    assert tts_clips.recall_clip(key) is not None
+
+    _forget()
+    beaten = _s3("PreconditionFailed", "PreconditionFailed", modified=expired)
+    prefix, key = await _store(_cache(plays=20), beaten)
+    assert beaten.put_object.await_count == 2
+    assert tts_clips.recall_clip(key) is None, "another process replaced it first"
 
 
 @pytest.mark.asyncio
 async def test_failed_store_is_not_recorded_and_a_later_play_retries():
-    store = AsyncMock(side_effect=[False, True])
-    with patch.object(cache_module, "store_file", store):
-        cache = _cache(plays=20)
-        prefix = cache.prefix("voice", "mulaw")
-        key = cache.object_key(prefix, TEXT)
-        await cache._count_and_store(Capture(key, prefix, TEXT, list(CHUNKS), "mulaw"))
-        assert not cache.has(key, prefix)
-        assert tts_clips.recall_clip(key) is None
+    cache = _cache(plays=20)
+    prefix, key = await _store(cache, _s3("AccessDenied"))
+    assert not cache.has(key, prefix)
+    assert tts_clips.recall_clip(key) is None
 
-        cache.record_play.return_value = 21
-        await cache._count_and_store(Capture(key, prefix, TEXT, list(CHUNKS), "mulaw"))
-        assert store.await_count == 2
-        assert cache.has(key, prefix)
+    cache.record_play.return_value = 21
+    client = _s3(None)
+    await _store(cache, client)
+    client.put_object.assert_awaited_once()
+    assert cache.has(key, prefix)
 
 
 @pytest.mark.asyncio
