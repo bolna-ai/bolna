@@ -466,10 +466,12 @@ async def get_raw_audio_bytes(
 
 
 async def store_raw_audio_bytes(audio, filename, agent_name=None, audio_format="mp3", assistant_id=None, local=False):
-    """Store a clip where get_raw_audio_bytes reads it back unless one is already there: True when this one is stored."""
+    """Store a clip where get_raw_audio_bytes reads it back unless one is already there: True when this one is stored,
+    False when another is, None while another write of it is still landing."""
     file_key = agent_audio_key(filename, audio_format, agent_name=agent_name, assistant_id=assistant_id, local=local)
     if not local:
-        return bool(await put_s3_file_if(BUCKET_NAME, file_key, audio, IfNoneMatch="*"))
+        etag = await put_s3_file_if(BUCKET_NAME, file_key, audio, IfNoneMatch="*")
+        return None if etag is None else bool(etag)
     if os.path.isfile(os.path.join(PREPROCESS_DIR, file_key)):
         return False
     return await store_file(file_key=file_key, file_data=audio, content_type=audio_format, local=True)

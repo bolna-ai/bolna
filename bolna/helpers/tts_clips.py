@@ -141,6 +141,11 @@ async def _load_or_render(synth, text, key, mulaw_wire, storage):
             else:
                 if stored:
                     logger.info(f"Stored fixed-line clip {key} ({len(clip)} bytes)")
+                elif stored is None:
+                    logger.info(
+                        f"Fixed-line clip {key} is being stored by another process, reading it on the next play"
+                    )
+                    return
                 else:
                     # Every process plays the take stored first, and its own only while that one cannot be read.
                     stored_take = await get_raw_audio_bytes(key, **storage)
