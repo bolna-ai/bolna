@@ -953,7 +953,8 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                     not_connected_since = None
 
                 recv_start = time.perf_counter()
-                response = await self.websocket.recv()
+                ws = self.websocket
+                response = await ws.recv()
                 recv_duration = (time.perf_counter() - recv_start) * 1000
                 data = json.loads(response)
                 consecutive_errors = 0
@@ -997,7 +998,9 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                     logger.info(f"WS recv is_final_audio_for_turn trace_id={self.ws_trace_id}")
                     audio_chunk_count = 0
                     self._turn_eos_emitted = True
-                    yield b"\x00", "", self._flushed_sequences.popleft() if self._flushed_sequences else None
+                    # A turn end read off a socket dropped since answers none of the current socket's flushes.
+                    current = ws is self.websocket and self._flushed_sequences
+                    yield b"\x00", "", self._flushed_sequences.popleft() if current else None
 
             except websockets.exceptions.ConnectionClosed:
                 # Keep looping rather than breaking as v1 does: barge-in closes the socket
