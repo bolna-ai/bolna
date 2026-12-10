@@ -37,6 +37,17 @@ async def test_failed_open_is_retried_on_next_use():
     assert opener.await_count == 2
 
 
+@pytest.mark.asyncio
+async def test_a_cancelled_open_is_retried_on_next_use():
+    client = object()
+    opener = AsyncMock(return_value=client)
+    with patch.object(utils, "_open_s3_client", opener):
+        utils._s3_clients[asyncio.get_running_loop()] = cancelled = asyncio.get_running_loop().create_future()
+        cancelled.cancel()
+        assert await utils.s3_client() is client
+    opener.assert_awaited_once()
+
+
 def test_each_event_loop_gets_its_own_client_and_closed_loops_are_dropped():
     opener = AsyncMock(side_effect=lambda: object())
     with patch.object(utils, "_open_s3_client", opener):
