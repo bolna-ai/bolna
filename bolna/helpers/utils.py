@@ -18,8 +18,9 @@ import aiofiles
 import scipy.signal
 from scipy.io import wavfile
 from botocore.exceptions import BotoCoreError, ClientError
+from aiobotocore.config import AioConfig
 from aiobotocore.session import AioSession
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import contextmanager
 from enum import Enum
 from dotenv import load_dotenv
 from pydantic import create_model
@@ -44,6 +45,10 @@ load_dotenv()
 BUCKET_NAME = os.getenv("BUCKET_NAME")
 RECORDING_BUCKET_NAME = os.getenv("RECORDING_BUCKET_NAME")
 RECORDING_BUCKET_URL = os.getenv("RECORDING_BUCKET_URL")
+# Requests one process may have open to S3 at once, shared by every call it serves.
+S3_MAX_CONNECTIONS = 50
+# Each event loop's S3 client, as a future so concurrent first uses share one.
+_s3_clients = {}
 
 _LOG_DIR = "./logs"
 os.makedirs(_LOG_DIR, exist_ok=True)
@@ -300,53 +305,67 @@ def raw_to_mulaw(raw_bytes):
     return mulaw_encoded
 
 
-async def get_s3_file(bucket_name=BUCKET_NAME, file_key=""):
-    session = AioSession()
+async def s3_client():
+    """This event loop's S3 client, made once and kept: making one blocks the loop for tens of milliseconds."""
+    loop = asyncio.get_running_loop()
+    client = _s3_clients.get(loop)
+    if client is None:
+        for closed in [other for other in _s3_clients if other.is_closed()]:
+            del _s3_clients[closed]
+        client = _s3_clients[loop] = asyncio.ensure_future(_open_s3_client())
+    try:
+        return await asyncio.shield(client)
+    except Exception:
+        if _s3_clients.get(loop) is client:
+            del _s3_clients[loop]
+        raise
 
-    async with AsyncExitStack() as exit_stack:
-        s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-        try:
-            response = await s3_client.get_object(Bucket=bucket_name, Key=file_key)
-        except ClientError as error:
-            if error.response.get("Error", {}).get("Code") == "NoSuchKey":
-                logger.info("No S3 object at the requested key")
-            else:
-                logger.error(error)
-        except BotoCoreError as error:
-            logger.error(error)
+
+async def _open_s3_client():
+    config = AioConfig(max_pool_connections=S3_MAX_CONNECTIONS)
+    return await AioSession().create_client("s3", config=config).__aenter__()
+
+
+async def get_s3_file(bucket_name=BUCKET_NAME, file_key=""):
+    s3 = await s3_client()
+    try:
+        response = await s3.get_object(Bucket=bucket_name, Key=file_key)
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") == "NoSuchKey":
+            logger.info("No S3 object at the requested key")
         else:
-            file_content = await response["Body"].read()
-            return file_content
+            logger.error(error)
+    except BotoCoreError as error:
+        logger.error(error)
+    else:
+        async with response["Body"] as body:
+            return await body.read()
 
 
 async def delete_s3_file_by_prefix(bucket_name, file_key):
-    session = AioSession()
-    async with AsyncExitStack() as exit_stack:
-        s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-        try:
-            paginator = s3_client.get_paginator("list_objects")
-            async for result in paginator.paginate(Bucket=bucket_name, Prefix=file_key):
-                tasks = []
-                for file in result.get("Contents", []):
-                    tasks.append(s3_client.delete_object(Bucket=bucket_name, Key=file["Key"]))
-                await asyncio.gather(*tasks)
-            return True
-        except (BotoCoreError, ClientError) as error:
-            logger.error(error)
-            return error
+    s3 = await s3_client()
+    try:
+        paginator = s3.get_paginator("list_objects")
+        async for result in paginator.paginate(Bucket=bucket_name, Prefix=file_key):
+            tasks = []
+            for file in result.get("Contents", []):
+                tasks.append(s3.delete_object(Bucket=bucket_name, Key=file["Key"]))
+            await asyncio.gather(*tasks)
+        return True
+    except (BotoCoreError, ClientError) as error:
+        logger.error(error)
+        return error
 
 
 async def list_s3_objects(bucket_name, prefix):
     """(key, last-modified epoch seconds) for every object under prefix."""
-    session = AioSession()
-    async with AsyncExitStack() as exit_stack:
-        s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-        objects = []
-        paginator = s3_client.get_paginator("list_objects_v2")
-        async for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
-            for item in page.get("Contents", []):
-                objects.append((item["Key"], item["LastModified"].timestamp()))
-        return objects
+    s3 = await s3_client()
+    objects = []
+    paginator = s3.get_paginator("list_objects_v2")
+    async for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
+        for item in page.get("Contents", []):
+            objects.append((item["Key"], item["LastModified"].timestamp()))
+    return objects
 
 
 async def store_file(
@@ -354,23 +373,16 @@ async def store_file(
 ):
     """Write file_data to S3, or under PREPROCESS_DIR when local; True once it is written."""
     if not local:
-        session = AioSession()
-
-        async with AsyncExitStack() as exit_stack:
-            s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-            data = None
-            if content_type == "json":
-                data = json.dumps(file_data)
-            else:
-                data = file_data
-            try:
-                await s3_client.put_object(Bucket=bucket_name, Key=file_key, Body=data)
-                return True
-            except (BotoCoreError, ClientError) as error:
-                logger.error(error)
-            except Exception as e:
-                logger.error("Exception occurred while s3 put object: {}".format(e))
-            return False
+        s3 = await s3_client()
+        data = json.dumps(file_data) if content_type == "json" else file_data
+        try:
+            await s3.put_object(Bucket=bucket_name, Key=file_key, Body=data)
+            return True
+        except (BotoCoreError, ClientError) as error:
+            logger.error(error)
+        except Exception as e:
+            logger.error("Exception occurred while s3 put object: {}".format(e))
+        return False
     if local:
         dir_name = PREPROCESS_DIR if preprocess_dir is None else preprocess_dir
         directory_path = os.path.join(dir_name, os.path.dirname(file_key))
