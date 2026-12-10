@@ -162,18 +162,27 @@ async def test_a_failing_store_stays_off_the_call_and_keeps_the_take_in_this_pro
 
 async def test_a_line_another_process_stored_first_plays_that_take(storage):
     tm = _tm()
+    stored_take = MULAW_CLIP[::-1]
+    storage.store.return_value = False
+    storage.get.side_effect = [None, stored_take]
+
+    assert await _play(tm) is False
+    await _settle()
+
+    assert await _play(tm) is True
+    assert _played(tm)[0] == stored_take
+
+
+async def test_a_lost_race_with_unreadable_storage_plays_this_take_without_rendering_again(storage):
+    tm = _tm()
     storage.store.return_value = False
 
     assert await _play(tm) is False
     await _settle()
-    assert tts_clips.recall_clip(fixed_line_clip_key(TEXT, VOICE, "mulaw")) is None
 
-    stored_take = MULAW_CLIP[::-1]
-    storage.get.return_value = stored_take
-    assert await _play(tm) is False
-    await _settle()
     assert await _play(tm) is True
-    assert _played(tm)[0] == stored_take
+    assert _played(tm)[0] == MULAW_CLIP
+    tm.tools["synthesizer"].synthesize_telephony_clip.assert_awaited_once()
 
 
 async def test_a_slow_store_never_holds_up_the_line(storage):

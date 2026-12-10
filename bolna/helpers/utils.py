@@ -358,23 +358,23 @@ async def delete_s3_file_by_prefix(bucket_name, file_key):
 
 
 async def list_s3_objects(bucket_name, prefix):
-    """(key, last-modified epoch seconds) for every object under prefix."""
+    """(key, last-modified epoch seconds, ETag) for every object under prefix."""
     s3 = await s3_client()
     objects = []
     paginator = s3.get_paginator("list_objects_v2")
     async for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
         for item in page.get("Contents", []):
-            objects.append((item["Key"], item["LastModified"].timestamp()))
+            objects.append((item["Key"], item["LastModified"].timestamp(), item["ETag"]))
     return objects
 
 
 async def put_s3_file_if(bucket_name, file_key, file_data, **condition):
-    """Write file_data only under condition (IfNoneMatch="*" or IfMatch=<ETag>): True when written, False when the
-    condition failed, None while a conflicting conditional write of the key is still in progress."""
+    """Write file_data only under condition (IfNoneMatch="*" or IfMatch=<ETag>): the written object's ETag, False when
+    the condition failed, None while a conflicting conditional write of the key is still in progress."""
     s3 = await s3_client()
     try:
-        await s3.put_object(Bucket=bucket_name, Key=file_key, Body=file_data, **condition)
-        return True
+        response = await s3.put_object(Bucket=bucket_name, Key=file_key, Body=file_data, **condition)
+        return response["ETag"]
     except ClientError as error:
         code = error.response.get("Error", {}).get("Code")
         if code == "PreconditionFailed":
@@ -469,7 +469,7 @@ async def store_raw_audio_bytes(audio, filename, agent_name=None, audio_format="
     """Store a clip where get_raw_audio_bytes reads it back unless one is already there: True when this one is stored."""
     file_key = agent_audio_key(filename, audio_format, agent_name=agent_name, assistant_id=assistant_id, local=local)
     if not local:
-        return await put_s3_file_if(BUCKET_NAME, file_key, audio, IfNoneMatch="*") is True
+        return bool(await put_s3_file_if(BUCKET_NAME, file_key, audio, IfNoneMatch="*"))
     if os.path.isfile(os.path.join(PREPROCESS_DIR, file_key)):
         return False
     return await store_file(file_key=file_key, file_data=audio, content_type=audio_format, local=True)

@@ -26,12 +26,11 @@ CACHE_ROOT = "tts_cache"
 CLIP_SUFFIX = ".clip"
 # How long a pod trusts its list of stored clips before listing the store again.
 MANIFEST_REFRESH_S = 300
-UNLISTED = object()
 
 
 @dataclass
 class Manifest:
-    # Each stored clip's last-modified time as listed, or None for a clip this process stored or found stored since.
+    # Each stored clip within max age, with the version of its take: its ETag, or its file's mtime when local.
     keys: dict = field(default_factory=dict)
     loaded_at: float = 0.0
     loading: asyncio.Task | None = None
@@ -157,13 +156,12 @@ class TtsResponseCache:
             if plays < self.min_plays or self.has(capture.object_key, capture.prefix):
                 return
             blob = encode_clip(capture.audio_format, capture.chunks)
-            stored = await self._write(capture.object_key, blob)
-            if stored is None:
-                logger.info(
-                    f"Reply clip {capture.object_key} is still being stored by another process, not recording it yet"
-                )
+            written = await self._write(capture.object_key, blob)
+            if written is None:
+                logger.info(f"Reply clip {capture.object_key} is being stored by another process, not recording it yet")
                 return
-            _manifests.setdefault(capture.prefix, Manifest()).keys[capture.object_key] = None
+            version, stored = written
+            _manifests.setdefault(capture.prefix, Manifest()).keys[capture.object_key] = version
             if not stored:
                 # Every process plays the take stored first, loading it on its next play of the line.
                 forget_clip(capture.object_key)
@@ -179,16 +177,10 @@ class TtsResponseCache:
             cutoff = self._cutoff()
             started = time.perf_counter()
             listed = await self._list(prefix)
-            keys = {key: modified for key, modified in listed if modified >= cutoff}
-            listed_keys = {key for key, _ in listed}
-            # A clip this process stored or found stored after the listing began stays until a listing shows it.
-            keys |= {
-                key: None for key, modified in manifest.keys.items() if modified is None and key not in listed_keys
-            }
+            keys = {key: version for key, modified, version in listed if modified >= cutoff}
             for key in manifest.keys.keys() | keys.keys():
-                before, after = manifest.keys.get(key, UNLISTED), keys.get(key, UNLISTED)
                 # A held take that was replaced or expired is dropped, so the next play loads the stored one.
-                if after is UNLISTED or (before is not None and before != after):
+                if manifest.keys.get(key) != keys.get(key):
                     forget_clip(key)
             manifest.keys = keys
             elapsed_ms = (time.perf_counter() - started) * 1000
@@ -207,30 +199,37 @@ class TtsResponseCache:
         directory = os.path.join(PREPROCESS_DIR, prefix)
         if not os.path.isdir(directory):
             return []
-        return [(f"{prefix}{entry.name}", entry.stat().st_mtime) for entry in os.scandir(directory)]
+        listed = []
+        for entry in os.scandir(directory):
+            modified = entry.stat().st_mtime
+            listed.append((f"{prefix}{entry.name}", modified, modified))
+        return listed
 
     def _cutoff(self):
         """Clips stored before this epoch second are past max age and get relearned."""
         return time.time() - self.max_age_s
 
     async def _write(self, object_key, blob):
-        """Store blob unless a take of the line within max age is already stored: True when this take is stored,
-        False when the stored one is kept, None while another process's write of the line is still landing."""
+        """Store blob unless a take of the line within max age is already stored. Returns (version, stored) of the take
+        every process plays, stored meaning it is this blob, or None while another process's write is still landing."""
         if self.local:
             path = os.path.join(PREPROCESS_DIR, object_key)
             if os.path.isfile(path) and os.path.getmtime(path) >= self._cutoff():
-                return False
+                return os.path.getmtime(path), False
             if not await store_file(file_key=object_key, file_data=blob, content_type="clip", local=True):
                 raise OSError(f"could not write {path}")
-            return True
-        stored = await put_s3_file_if(BUCKET_NAME, object_key, blob, IfNoneMatch="*")
-        if stored is not False:
-            return stored
+            return os.path.getmtime(path), True
+        etag = await put_s3_file_if(BUCKET_NAME, object_key, blob, IfNoneMatch="*")
+        if etag is None:
+            return None
+        if etag:
+            return etag, True
         modified, etag = await s3_file_version(BUCKET_NAME, object_key)
         if modified >= self._cutoff():
-            return False
-        # Replaces the expired take only while it is still the one stored.
-        return await put_s3_file_if(BUCKET_NAME, object_key, blob, IfMatch=etag)
+            return etag, False
+        # Replaces the expired take only while it is still the one stored; a lost race is settled by the next listing.
+        replaced = await put_s3_file_if(BUCKET_NAME, object_key, blob, IfMatch=etag)
+        return (replaced, True) if replaced else None
 
     async def _read(self, object_key):
         if not self.local:
