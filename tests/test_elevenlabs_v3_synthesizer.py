@@ -310,6 +310,24 @@ def test_each_turn_end_marker_answers_the_oldest_open_flush():
     assert ends == [(b"\x00", "", 5), (b"\x00", "", 6)]
 
 
+def test_a_turn_end_from_a_dropped_socket_leaves_the_new_sockets_flushes():
+    """A barge-in can redial while the receiver still waits on the old socket, whose late turn end answers none
+    of the new socket's flushes."""
+    v3 = _make()
+    replacement = FakeWS()
+
+    class DroppedWS(FakeWS):
+        async def recv(self):
+            v3.websocket = replacement
+            v3._flushed_sequences.append(8)
+            return _turn_end_msg()
+
+    v3.websocket = DroppedWS()
+    got = asyncio.run(_drain(v3))
+    assert got[-1] == (b"\x00", "", None)
+    assert list(v3._flushed_sequences) == [8]
+
+
 async def test_a_new_socket_forgets_the_old_ones_flushes(monkeypatch):
     async def connect(url, **_):
         return FakeWS()
