@@ -71,6 +71,10 @@ async def test_models_used_tracks_the_answering_model():
     switcher.model = "anthropic/other-judge"
     await switcher.decide("namaste", "namaste", "en")
     assert len(switcher.models_used) == 2
+    assert {model: totals["requests"] for model, totals in switcher.usage_by_model.items()} == {
+        switcher.models_used[0]: 1,
+        "anthropic/other-judge": 1,
+    }
 
 
 # ── detector audio seconds ────────────────────────────────────────────────────────
@@ -121,6 +125,7 @@ def make_tm(events=None, seconds=63.0, switcher=True):
             "cached_tokens": 10000,
             "requests": 2,
         }
+        tm.language_switcher.usage_by_model = {"bedrock/haiku": tm.language_switcher.usage_totals}
     else:
         tm.language_switcher = None
     tm._TaskManager__record_lid_usage = TaskManager._TaskManager__record_lid_usage.__get__(tm, TaskManager)
@@ -138,6 +143,24 @@ def test_snapshot_appends_one_usage_record():
     assert usage[0]["detector_audio_seconds"] == 63.0
     assert usage[0]["judge_model"] == "bedrock/haiku"
     assert usage[0]["judge_models"] == ["bedrock/haiku"]
+
+
+def test_a_call_judged_by_two_models_writes_one_record_per_model():
+    tm, pool = make_tm()
+    models = ["sarvam/sarvam-prism", "bedrock/haiku"]
+    tm.language_switcher.model = models[0]
+    tm.language_switcher.models_used = models
+    tm.language_switcher.usage_by_model = {
+        models[0]: {"input_tokens": 1900, "output_tokens": 0, "cached_tokens": 0, "requests": 3},
+        models[1]: {"input_tokens": 5000, "output_tokens": 50, "cached_tokens": 4000, "requests": 1},
+    }
+    usage = [e for e in tm._TaskManager__snapshot_lid_events() if e.get("type") == "lid_usage"]
+    assert [(e["judge_model"], e["judge_requests"], e["judge_input_tokens"]) for e in usage] == [
+        (models[0], 3, 1900),
+        (models[1], 1, 5000),
+    ]
+    assert [e["detector_audio_seconds"] for e in usage] == [63.0, 0.0]
+    assert all(e["judge_models"] == models for e in usage)
 
 
 def test_snapshot_is_idempotent():
