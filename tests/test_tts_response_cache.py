@@ -100,6 +100,26 @@ async def test_capture_cut_short_of_its_text_is_not_counted():
 
 
 @pytest.mark.asyncio
+async def test_lossy_alignment_counts_when_the_provider_reports_the_turn_finished():
+    """ElevenLabs v4 alignment drops commas and parts of Devanagari clusters from audio that is complete."""
+    cache = _cache(plays=1)
+    prefix = cache.prefix("voice", "mulaw")
+    lossy = [CHUNKS[0], (CHUNKS[1][0], " suits you for the test drive")]
+    cache.finish_capture(Capture(cache.object_key(prefix, TEXT), prefix, TEXT, lossy, "mulaw"), 3.0, True)
+    await asyncio.sleep(0)
+    cache.record_play.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_reported_finish_still_needs_a_plausible_length():
+    cache = _cache(plays=1)
+    prefix = cache.prefix("voice", "mulaw")
+    cache.finish_capture(Capture(cache.object_key(prefix, TEXT), prefix, TEXT, list(CHUNKS), "mulaw"), 0.2, True)
+    await asyncio.sleep(0)
+    cache.record_play.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blob", [b"\x00\x00\x01\x00garbage", encode_clip("mulaw", [])])
 async def test_unreadable_clip_reads_as_missing(blob):
     cache = _cache()
@@ -251,7 +271,24 @@ async def test_unstored_reply_is_captured_and_handed_over_at_its_end():
     tm._TaskManager__capture_reply_audio(
         {"data": b"\x00", "meta_info": {"sequence_id": 3, "end_of_synthesizer_stream": True}}
     )
-    capture, seconds = cache.finish_capture.call_args.args
+    capture, seconds, provider_finished = cache.finish_capture.call_args.args
     assert capture.chunks == CHUNKS and capture.audio_format == "mulaw" and capture.wire_format == "mulaw"
     assert seconds == pytest.approx(3.0)
+    assert provider_finished is False
     assert not tm._response_captures
+
+
+@pytest.mark.asyncio
+async def test_provider_reported_finish_reaches_the_cache():
+    cache = _cache()
+    cache.finish_capture = MagicMock()
+    tm = _tm(cache)
+    assert not await tm._TaskManager__replay_cached_reply(TEXT, _reply_meta())
+    tm._TaskManager__capture_reply_audio({"data": CHUNKS[0][0], "meta_info": {"sequence_id": 3, "format": "mulaw"}})
+    tm._TaskManager__capture_reply_audio(
+        {
+            "data": b"\x00",
+            "meta_info": {"sequence_id": 3, "end_of_synthesizer_stream": True, "turn_audio_complete": True},
+        }
+    )
+    assert cache.finish_capture.call_args.args[2] is True

@@ -123,14 +123,17 @@ class TtsResponseCache:
         finally:
             _loading.discard(object_key)
 
-    def finish_capture(self, capture, audio_seconds):
-        """Count a completed live play of the line and store its audio once it reaches min_plays."""
+    def finish_capture(self, capture, audio_seconds, provider_finished=False):
+        """Count a completed live play of the line and store its audio once it reaches min_plays.
+
+        provider_finished: the provider itself reported the turn's audio finished, so its alignment text, which can
+        drop characters, is not checked against the reply."""
         if not plausible_length(audio_seconds, capture.text):
             logger.info(f"Reply audio {audio_seconds:.2f}s does not fit {len(capture.text)} chars, not counting it")
             return
-        # Providers that align audio to text must have spoken all of it; a dropped socket ends the turn early.
+        # Otherwise providers that align audio to text must have spoken all of it; a dropped socket ends the turn early.
         spoken = "".join("".join(text for _, text in capture.chunks).split())
-        if spoken and spoken != "".join(capture.text.split()):
+        if not provider_finished and spoken and spoken != "".join(capture.text.split()):
             logger.info(f"Reply audio covers only part of its text, not counting {capture.object_key}")
             return
         task = asyncio.create_task(self._count_and_store(capture))

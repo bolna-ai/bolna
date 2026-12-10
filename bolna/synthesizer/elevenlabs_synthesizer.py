@@ -210,9 +210,13 @@ class ElevenlabsBase(StreamSynthesizer):
         return resample(chunk, int(self.sampling_rate), format="pcm", original_sample_rate=self.wire_pcm_rate)
 
     def _unpack_receiver_message(self, item):
-        """ElevenLabs receiver yields (audio, text_synthesized) tuples."""
-        audio, text_synthesized = item
-        return audio, {"text_synthesized": text_synthesized}
+        """ElevenLabs receivers yield (audio, text_synthesized); an end of turn may add whether ElevenLabs itself
+        reported the turn's audio finished."""
+        audio, text_synthesized, *finished = item
+        meta = {"text_synthesized": text_synthesized}
+        if audio == b"\x00":
+            meta["turn_audio_complete"] = bool(finished and finished[0])
+        return audio, meta
 
     def _get_output_format(self):
         return self.wire_format
@@ -987,7 +991,7 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                     logger.info(f"WS recv is_final_audio_for_turn trace_id={self.ws_trace_id}")
                     audio_chunk_count = 0
                     self._turn_eos_emitted = True
-                    yield b"\x00", ""
+                    yield b"\x00", "", True
 
             except websockets.exceptions.ConnectionClosed:
                 # Keep looping rather than breaking as v1 does: barge-in closes the socket

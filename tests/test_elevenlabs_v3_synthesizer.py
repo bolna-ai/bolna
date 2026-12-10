@@ -285,7 +285,8 @@ def test_turn_end_marker_yields_the_sentinel():
     v3.ws_send_time = 1.0
     got = asyncio.run(_drain(v3))
     assert got[0][1] == "hi", "alignment chars carry the spoken text"
-    assert (b"\x00", "") in got, "is_final_audio_for_turn ends the turn"
+    assert (b"\x00", "", True) in got, "is_final_audio_for_turn ends the turn, reported finished"
+    assert v3._unpack_receiver_message(got[-1])[1]["turn_audio_complete"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +347,9 @@ def test_a_drop_mid_turn_still_ends_it():
     v3.last_text_sent = True
     v3._turn_eos_emitted = False  # flushed, but the end marker never arrived
     v3.websocket = FakeWS()
-    assert (b"\x00", "") in asyncio.run(_drain(v3, timeout=1.0)), "otherwise playback stays marked in progress"
+    got = asyncio.run(_drain(v3, timeout=1.0))
+    assert (b"\x00", "") in got, "otherwise playback stays marked in progress"
+    assert v3._unpack_receiver_message((b"\x00", ""))[1]["turn_audio_complete"] is False, "a drop is not a finish"
 
 
 def test_monitor_stops_once_the_call_is_over():
