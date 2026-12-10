@@ -309,7 +309,7 @@ async def s3_client():
     """This event loop's S3 client, made once and kept: making one blocks the loop for tens of milliseconds."""
     loop = asyncio.get_running_loop()
     client = _s3_clients.get(loop)
-    if client is None:
+    if client is None or client.cancelled():
         for closed in [other for other in _s3_clients if other.is_closed()]:
             del _s3_clients[closed]
         client = _s3_clients[loop] = asyncio.ensure_future(_open_s3_client())
