@@ -543,11 +543,10 @@ class TaskManager(BaseManager):
         # Speech-to-speech agents carry no llm_agent/transcriber/synthesizer at all.
         self.s2s_config = task["tools_config"].get("s2s")
 
-        if (
-            task["tools_config"].get("llm_agent")
-            and task["tools_config"]["llm_agent"]["llm_config"].get("assistant_id", None) is not None
-        ):
-            self.kwargs["assistant_id"] = task["tools_config"]["llm_agent"]["llm_config"]["assistant_id"]
+        llm_agent = task["tools_config"].get("llm_agent") or {}
+        llm_config = llm_agent.get("llm_config", llm_agent)
+        if llm_config.get("assistant_id") is not None:
+            self.kwargs["assistant_id"] = llm_config["assistant_id"]
 
         logger.info(
             "doing task %s type=%s config_sha=%s",
@@ -2910,9 +2909,8 @@ class TaskManager(BaseManager):
 
         if not prompt and task_type in ("extraction", "summarization"):
             if task_type == "extraction":
-                extraction_json = (
-                    task.get("tools_config").get("llm_agent", {}).get("llm_config", {}).get("extraction_json")
-                )
+                llm_agent = task["tools_config"].get("llm_agent") or {}
+                extraction_json = llm_agent.get("llm_config", llm_agent).get("extraction_json")
                 # Schema goes in as a .format() argument, so variables inside it reached the model as literal braces.
                 if isinstance(extraction_json, str):
                     extraction_json = update_prompt_with_context(extraction_json, self.context_data)
