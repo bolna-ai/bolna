@@ -2,6 +2,8 @@
 Data column. With ensure_ascii (the json.dumps default) Devanagari renders as \\uXXXX 'code' in
 the dashboard trace view; ensure_ascii=False keeps it as readable text."""
 
+import aiofiles.threadpool
+
 import bolna.helpers.utils as utils
 from bolna.enums import LogComponent, LogDirection
 
@@ -23,6 +25,11 @@ def _message(component, data):
 async def test_language_detection_hindi_not_escaped(tmp_path, monkeypatch):
     monkeypatch.setattr(utils, "_LOG_DIR", str(tmp_path))
     monkeypatch.setattr(utils, "_log_header_written", set())
+
+    def open_with_legacy_default(file, mode, *, encoding=None, **kwargs):
+        return open(file, mode, encoding=encoding or "cp1252", **kwargs)
+
+    monkeypatch.setattr(aiofiles.threadpool, "sync_open", open_with_legacy_default)
     run_id = "hindi-lid"
     data = {"detected_language": "hi", "transcript": "आप क्या बात कर रहे हो?"}
     await utils.write_request_logs(_message(LogComponent.LLM_LANGUAGE_DETECTION, data), run_id)
