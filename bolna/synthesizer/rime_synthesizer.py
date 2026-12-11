@@ -10,7 +10,12 @@ import websockets
 from dotenv import load_dotenv
 
 from .stream_synthesizer import StreamSynthesizer
-from bolna.constants import RIME_TIME_SCALE_FACTOR_MAX, RIME_TIME_SCALE_FACTOR_MIN, RIME_TIME_SCALE_MODELS
+from bolna.constants import (
+    RIME_RETIRED_STREAM_MODELS,
+    RIME_TIME_SCALE_FACTOR_MAX,
+    RIME_TIME_SCALE_FACTOR_MIN,
+    RIME_TIME_SCALE_MODELS,
+)
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import convert_audio_to_wav
@@ -56,7 +61,11 @@ class RimeSynthesizer(StreamSynthesizer):
         self.use_mulaw = True
         self.caching = caching
 
-        self.ws_url = f"wss://users.rime.ai/ws2?speaker={self.voice_id}&modelId={self.model}&audioFormat=mulaw&samplingRate={self.sample_rate}"
+        # /ws2 serves only the retired mist and mistv2 models. /ws3 speaks the same JSON
+        # messages for coda and mistv3, and Rime does not move WebSocket clients that still
+        # ask for a retired model, so those are sent as mistv3 here.
+        ws_model = "mistv3" if self.model.lower() in RIME_RETIRED_STREAM_MODELS else self.model
+        self.ws_url = f"wss://users-ws.rime.ai/ws3?speaker={self.voice_id}&modelId={ws_model}&audioFormat=mulaw&samplingRate={self.sample_rate}"
         if self.supports_time_scale:
             self.ws_url += f"&timeScaleFactor={self.time_scale_factor}"
         self.api_url = "https://users.rime.ai/v1/rime-tts"
