@@ -486,6 +486,9 @@ class TaskManager(BaseManager):
     # so the loop would exit and the caller would hear nothing at all.
     lid_playback_gate = None
 
+    # Same bound as TranscriberPool._MAX_RECONNECTS_PER_CALL: a provider that keeps dropping must not loop.
+    MAX_SINGLE_TRANSCRIBER_RECONNECTS = 5
+
     def __init__(
         self,
         assistant_name,
@@ -544,6 +547,7 @@ class TaskManager(BaseManager):
         self.stream_sid_ts = None
         self.welcome_message_duration_ms = None
         self.transcriber_error_events: list[dict] = []
+        self.single_transcriber_reconnects = 0
         # Each time a component moved to its next configured fallback.
         self.fallback_recorder = FallbackRecorder(
             self.conversation_start_init_ts, lambda: self.llm_latencies.turn_latencies
@@ -6711,6 +6715,44 @@ class TaskManager(BaseManager):
             self.hangup_detail = hangup_detail
             await self.__process_end_of_conversation()
 
+    async def _reconnect_single_transcriber(self, connection_error) -> bool:
+        """Reopen a transcriber that runs outside a pool after its socket dropped mid-call; False ends the call.
+
+        A pool already reconnects its active leg, but an agent with one ASR provider and no fallbacks
+        runs the transcriber bare, so a single provider-side close (a Deepgram 1011, a network blip)
+        used to hang up on a caller who was still talking. Audio that arrived meanwhile waits in the
+        shared input queue and is sent once the new socket is up.
+
+        Not reconnected: a close that is the teardown itself (the caller hung up, or the agent did),
+        a provider that never connected (a bad key or a capacity rejection would only repeat), and
+        any drop past the per-call cap.
+        """
+        if self.conversation_ended or self.hangup_triggered or self._caller_disconnected():
+            return False
+        transcriber = self.tools.get("transcriber")
+        if transcriber is None or getattr(transcriber, "connection_time", None) is None:
+            return False
+        if self.single_transcriber_reconnects >= self.MAX_SINGLE_TRANSCRIBER_RECONNECTS:
+            logger.error(
+                f"Transcriber reconnect cap ({self.MAX_SINGLE_TRANSCRIBER_RECONNECTS}) reached, ending call "
+                f"after: {connection_error}"
+            )
+            return False
+        self.single_transcriber_reconnects += 1
+        logger.warning(
+            f"Transcriber connection dropped mid-call ({connection_error}), reconnecting "
+            f"({self.single_transcriber_reconnects}/{self.MAX_SINGLE_TRANSCRIBER_RECONNECTS})"
+        )
+        # A stale error would ride the next close and end the recovered call.
+        transcriber.connection_error = None
+        transcriber.connection_on = True
+        try:
+            await transcriber.run()
+        except Exception as e:
+            logger.error(f"Transcriber reconnect failed: {e}")
+            return False
+        return True
+
     async def _log_transcriber_connection_error(self, connection_error):
         provider = self.transcriber_provider or self.task_config["tools_config"]["transcriber"].get(
             "provider", "unknown"
@@ -7117,6 +7159,10 @@ class TaskManager(BaseManager):
                             ):
                                 continue
                             logger.info(f"TranscriberPool: active transcriber closed, ending call")
+                        elif await self._reconnect_single_transcriber(
+                            (message.get("meta_info") or {}).get("connection_error")
+                        ):
+                            continue
                         await self._log_transcriber_connection_error(
                             (message.get("meta_info") or {}).get("connection_error")
                         )
@@ -7140,6 +7186,10 @@ class TaskManager(BaseManager):
                             ):
                                 continue
                             logger.info(f"TranscriberPool: active transcriber closed, ending call")
+                        elif await self._reconnect_single_transcriber(
+                            (message.get("meta_info") or {}).get("connection_error")
+                        ):
+                            continue
                         await self._log_transcriber_connection_error(
                             (message.get("meta_info") or {}).get("connection_error")
                         )
