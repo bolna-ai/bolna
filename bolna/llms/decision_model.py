@@ -93,6 +93,15 @@ APIS = {
         question=_listed_question,
         answer=_listed_answer,
     ),
+    DecisionProvider.SARVAM_DECISIONS: _Api(
+        url="https://api.sarvam.ai/v2/systemone",
+        key_env="SARVAM_API_KEY",
+        default_model="sarvam-prism",
+        headers=lambda key: {"api-subscription-key": key},
+        context_field="state",
+        question=_keyed_question,
+        answer=_keyed_answer,
+    ),
 }
 
 
