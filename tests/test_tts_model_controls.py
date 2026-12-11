@@ -70,6 +70,8 @@ def test_azure_rejects_speed_outside_its_range(speed):
         ("elevenlabs", "speed", "eleven_v3_conversational", False),
         ("elevenlabs", "speed", "eleven_v4_turbo", False),
         ("elevenlabs", "temperature", "eleven_v4_turbo", True),
+        ("elevenlabs", "style", "eleven_v4_turbo", False),
+        ("elevenlabs", "use_speaker_boost", "eleven_v4_turbo", False),
         ("elevenlabs", "clone_strength", "eleven_v4", True),
         ("elevenlabs", "clone_strength", "eleven_v4_turbo", True),
         ("elevenlabs", "clone_strength", "eleven_v3", False),
