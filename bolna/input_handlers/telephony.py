@@ -177,12 +177,12 @@ class TelephonyInputHandler(DefaultInputHandler):
                 if e.code in (1000, 1001):
                     logger.info(f"{self.io_provider} websocket closed normally: code={e.code}")
                 else:
-                    # 1006 (abnormal closure, no close frame) and any other code mean the media
-                    # stream dropped mid-call rather than ending gracefully.
                     logger.warning(
                         f"{self.io_provider} websocket disconnected abnormally: code={e.code}, "
                         f"reason={getattr(e, 'reason', None)}, stream_sid={self.stream_sid}, call_sid={self.call_sid}"
                     )
+                self._end_input_stream("default")
+                break
 
             except Exception as e:
                 traceback.print_exc()
