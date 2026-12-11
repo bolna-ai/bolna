@@ -1,6 +1,6 @@
 import asyncio
 from bolna.assistant import Assistant
-from bolna.models import LlmAgent, SimpleLlmAgent
+from bolna.models import LlmAgent
 
 
 async def main():
@@ -9,11 +9,11 @@ async def main():
     llm_agent = LlmAgent(
         agent_type="simple_llm_agent",
         agent_flow_type="streaming",
-        llm_config=SimpleLlmAgent(
-            provider="openai",
-            model="gpt-4o-mini",
-            temperature=0.2,
-        ),
+        llm_config={
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "temperature": 0.2,
+        },
     )
 
     # No transcriber/synthesizer; enable a text-only pipeline

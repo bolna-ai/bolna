@@ -1170,7 +1170,7 @@ class TaskManager(BaseManager):
             if self.tools.get("transcriber") is not None:
                 self.tools["transcriber"].set_agent_context_source(self.conversation_history.last_assistant_content)
             self.__setup_synthesizer(self.llm_config)
-            if not self.turn_based_conversation and task_id == 0:
+            if not self.turn_based_conversation and task_id == 0 and self.tools.get("synthesizer") is not None:
                 self.synthesizer_monitor_task = asyncio.create_task(self.tools["synthesizer"].monitor_connection())
 
         # Language switching, gated per call by the LANGUAGE_SWITCH feature flag
@@ -2362,9 +2362,8 @@ class TaskManager(BaseManager):
 
     def __setup_synthesizer(self, llm_config=None):
         if self._is_conversation_task():
-            self.kwargs["use_turbo"] = (
-                self.task_config["tools_config"]["transcriber"]["language"] == DEFAULT_LANGUAGE_CODE
-            )
+            transcriber_config = self.task_config["tools_config"].get("transcriber") or {}
+            self.kwargs["use_turbo"] = transcriber_config.get("language") == DEFAULT_LANGUAGE_CODE
         if self.task_config["tools_config"]["synthesizer"] is not None:
             synth_config = self.task_config["tools_config"]["synthesizer"]
 
@@ -2708,7 +2707,7 @@ class TaskManager(BaseManager):
     def __get_agent_object(self, llm, agent_type, assistant_config=None):
         self.agent_type = agent_type
         if agent_type == "simple_llm_agent":
-            llm_agent = StreamingContextualAgent(llm)
+            llm_agent = StreamingContextualAgent(llm, allow_voicemail_degradation=self.turn_based_conversation)
         elif agent_type == "graph_agent":
             logger.info("Setting up graph agent with rag-proxy-server support")
             llm_config = self.task_config["tools_config"]["llm_agent"].get("llm_config", {})
@@ -2885,6 +2884,13 @@ class TaskManager(BaseManager):
         prompt_responses = kwargs.get("prompt_responses", None)
         if not prompt_responses:
             prompt_responses = await get_prompt_responses(assistant_id=self.assistant_id, local=self.is_local)
+        if not isinstance(prompt_responses, dict) and self.is_local:
+            # A local run has no prompt store (and S3 may not answer): fall back to a
+            # default system prompt instead of crashing on the missing file. Hosted
+            # agents keep failing here so a prompt-store outage never silently swaps
+            # in the generic prompt.
+            prompt_responses = {}
+            logger.info("No stored prompts found; falling back to the default assistant prompt")
 
         current_task = "task_{}".format(task_id + 1)
         if self.__is_multiagent():
@@ -2905,6 +2911,8 @@ class TaskManager(BaseManager):
             self.prompts = self.__prefill_prompts(
                 self.task_config, prompt_responses.get(current_task, None), self.task_config["task_type"]
             )
+            if self.prompts is None and self.is_local:
+                self.prompts = {"system_prompt": DEFAULT_ASSISTANT_PROMPT}
 
         if "system_prompt" in self.prompts:
             # This isn't a graph based agent
