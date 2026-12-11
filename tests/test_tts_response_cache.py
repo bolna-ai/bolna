@@ -30,9 +30,9 @@ def fresh_pod_state():
     _forget()
 
 
-def _cache(plays=20, min_plays=20):
+def _cache(plays=20, min_plays=20, *, local=False):
     return TtsResponseCache(
-        scope="org-1", min_plays=min_plays, max_age_days=30, record_play=AsyncMock(return_value=plays)
+        scope="org-1", min_plays=min_plays, max_age_days=30, record_play=AsyncMock(return_value=plays), local=local
     )
 
 
@@ -198,6 +198,33 @@ async def test_unreadable_stored_reply_goes_live():
     tts_clips._clips[key] = b"\x00\x00\x01\x00garbage"
     tm = _tm(cache)
     assert not await tm._TaskManager__replay_cached_reply(TEXT, _reply_meta())
+    tm._TaskManager__enqueue_synthesized.assert_not_called()
+    assert tm.synthesizer_cached_characters == 0
+
+
+@pytest.mark.asyncio
+async def test_truncated_local_clip_goes_live(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache_module, "PREPROCESS_DIR", str(tmp_path))
+    cache = _cache(local=True)
+    prefix = cache.prefix("voice", "mulaw")
+    key = cache.object_key(prefix, TEXT)
+    clip_path = tmp_path / key
+    clip_path.parent.mkdir(parents=True)
+    clip_path.write_bytes(encode_clip("mulaw", CHUNKS)[:-2000])
+
+    cache.warm(prefix)
+    await cache_module._manifests[prefix].loading
+    assert cache.has(key, prefix)
+
+    # A first request misses the process cache and loads the saved clip in the background.
+    assert cache.fetch(key) is None
+    await asyncio.gather(*list(cache_module._background))
+
+    tm = _tm(cache)
+    with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+        replayed = await tm._TaskManager__replay_cached_reply(TEXT, _reply_meta())
+    await asyncio.gather(*list(cache_module._background))
+    assert not replayed
     tm._TaskManager__enqueue_synthesized.assert_not_called()
     assert tm.synthesizer_cached_characters == 0
 
