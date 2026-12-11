@@ -317,6 +317,38 @@ These are the current supported Telephony Providers:
 
 </details>
 
+## Tracing calls with OpenTelemetry
+
+Each completed conversation task can be exported as one OpenTelemetry trace: a `bolna.call` span with child
+spans for the caller turns (speech to agent reply, with the response latency), ASR turns, LLM generations
+(model and token counts, using selected GenAI semantic-convention attributes) and TTS turns. A child span is
+emitted only where Bolna recorded a usable start time; for example, some TTS providers record no per-turn start.
+Spans are built after the call ends, from timings Bolna already records, on a background thread. A
+component span's end is its start plus the duration that component reported, so its edges are approximate.
+
+```bash
+pip install 'bolna[otel]'
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # any OTLP/HTTP collector: Jaeger, Tempo, Traccia...
+export OTEL_SERVICE_NAME=my-voice-agent                    # optional, defaults to "bolna"
+```
+
+- Tracing stays off while neither `OTEL_EXPORTER_OTLP_ENDPOINT` nor `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is
+  set, and `OTEL_SDK_DISABLED=true` turns it off.
+- If your application has installed an OpenTelemetry tracer provider, the spans go there, with its own
+  exporter and sampling. Otherwise Bolna's built-in provider exports over OTLP/HTTP (protobuf), configured by
+  the standard `OTEL_EXPORTER_OTLP_*` variables.
+  On macOS the built-in exporter reads proxy settings from the environment to avoid system proxy lookup
+  in forked workers. It honors `NO_PROXY`, `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE`.
+- Prompts, replies, transcripts, agent names and telephony IDs are not exported. Provider and model names
+  are, as are run IDs when they are UUIDs (the default): don't put personal data in model aliases or run IDs
+  you pass in. A name with characters outside letters, digits and `._:/-` (e.g. `voice+tools`) is left out.
+- The LLM turn that triggers a fallback and later turns use `bolna.llm` spans without a provider attribute.
+  If any graph node overrides the provider or model, the graph's LLM spans use `bolna.llm` and omit both
+  attributes because the turn records can carry the agent's configured model.
+- Export is best effort: a trace still queued when the process exits may be lost.
+- Speech-to-speech agents record no start time per model response, so their LLM usage appears only in the call
+  span's token totals.
+
 ## Open-source v/s Hosted APIs
 **We have in the past tried to maintain both the open source and the hosted solution (via APIs and a UI dashboard)**.
 
