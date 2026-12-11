@@ -25,6 +25,7 @@ from websockets.protocol import State as WSState
 from bolna.constants import (
     DEFAULT_LANGUAGE_CODE,
     LLM_VENDOR_ENDPOINTS,
+    NO_API_KEY,
     default_reasoning_effort,
     is_reasoning_model,
     routes_thinking_on_responses,
@@ -265,7 +266,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
 
         if compatible_endpoint:
             base_url = kwargs.get("base_url")
-            api_key = kwargs.get("llm_key", None)
+            api_key = kwargs.get("llm_key") or NO_API_KEY
             run_id = kwargs.get("run_id")
             # Bolna's inference gateway hashes on this to keep a call's turns on the replica holding its cache.
             call_headers = {"X-Call-Id": run_id} if provider == LLMProvider.BOLNA.value and run_id else None

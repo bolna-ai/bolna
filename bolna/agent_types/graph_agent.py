@@ -121,8 +121,8 @@ class GraphAgent(BaseAgent):
         self.variable_types = self.config.get("variable_types") or {}
         self.llm_model = self.config.get("model")
 
-        # Get credentials from config (injected by task_manager) or fall back to env vars
-        self.llm_key = self.config.get("llm_key") or os.getenv("OPENAI_API_KEY")
+        # From task_manager only; an env key here would reach a custom provider's endpoint.
+        self.llm_key = self.config.get("llm_key")
         self.base_url = self.config.get("base_url")
         self._base_url_validated = False
 

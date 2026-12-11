@@ -13,7 +13,7 @@ from openai import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, AsyncOpenAI, DefaultAsy
 
 from .base_synthesizer import BaseSynthesizer
 from .pcm_shaping import FINAL_TAIL_MS, PcmEdgeTrimmer, split_speakable
-from bolna.constants import OPENAI_TTS_SPEED_MAX, OPENAI_TTS_SPEED_MIN
+from bolna.constants import NO_API_KEY, OPENAI_TTS_SPEED_MAX, OPENAI_TTS_SPEED_MIN
 from bolna.helpers.function_calling_helpers import SSRFError, guarded_transport, validate_outbound_url
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import (
@@ -90,7 +90,11 @@ class OPENAISynthesizer(BaseSynthesizer):
         if not OPENAI_TTS_SPEED_MIN <= self.speed <= OPENAI_TTS_SPEED_MAX:
             raise ValueError(f"OpenAI speed must be between {OPENAI_TTS_SPEED_MIN} and {OPENAI_TTS_SPEED_MAX}")
         self.stream = False
-        api_key = kwargs.get("synthesizer_key", os.getenv("OPENAI_API_KEY"))
+        # Only OpenAI's own API takes the OpenAI key from the environment.
+        if endpoint:
+            api_key = kwargs.get("synthesizer_key") or NO_API_KEY
+        else:
+            api_key = kwargs.get("synthesizer_key", os.getenv("OPENAI_API_KEY"))
         self.endpoint = endpoint
         # Only a customer's endpoint takes extra params; OpenAI's own API never gets them.
         self.extra_body = extra_body if endpoint else None
