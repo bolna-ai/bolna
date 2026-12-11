@@ -295,6 +295,19 @@ class CartesiaConfig(StandardVoiceConfig):
     pronunciation_dict_fingerprint: Optional[str] = None
 
 
+class MurfConfig(BaseModel):
+    voice: str = "Anisha"
+    model: Optional[str] = "falcon-2.1"
+    locale: Optional[str] = None
+    style: Optional[str] = "Conversational"
+    base_url: Optional[str] = None  # e.g. global.api.murf.ai or https://in.api.murf.ai
+    predictive_chunking: Optional[str] = "lenient"  # strict | lenient
+    min_buffer_size: Optional[int] = None
+    max_buffer_delay_in_ms: Optional[int] = None
+    rate: Optional[int] = 0
+    pitch: Optional[int] = 0
+
+
 class RimeConfig(StandardVoiceConfig):
     time_scale_factor: Optional[float] = Field(
         default=1.0,
@@ -381,6 +394,7 @@ SYNTHESIZER_CONFIG_MODELS = {
     SynthesizerProvider.DEEPGRAM.value: DeepgramConfig,
     SynthesizerProvider.AZURETTS.value: AzureConfig,
     SynthesizerProvider.CARTESIA.value: CartesiaConfig,
+    SynthesizerProvider.MURF.value: MurfConfig,
     SynthesizerProvider.SMALLEST.value: SmallestConfig,
     SynthesizerProvider.SARVAM.value: SarvamConfig,
     SynthesizerProvider.RIME.value: RimeConfig,
