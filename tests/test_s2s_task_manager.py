@@ -364,7 +364,7 @@ class TestBargeInAccounting:
         tm.interruption_manager.on_interruption_triggered.assert_not_called()
         tm.interruption_manager.on_user_speech_started.assert_called_once()
 
-    async def test_agent_speech_window_opens_once_per_turn_and_closes_on_done(self):
+    async def test_agent_speech_window_extends_to_each_chunks_playout_end_and_outlives_done(self):
         tm = make_tm()
         await self._run_events(
             tm,
@@ -375,8 +375,10 @@ class TestBargeInAccounting:
             ],
         )
 
-        tm.interruption_manager.on_agent_speech_started.assert_called_once_with(0)
-        tm.interruption_manager.on_agent_speech_ended.assert_called_once()
+        first, second = tm.interruption_manager.on_agent_speech_started.call_args_list
+        assert first.args[0] == second.args[0] == 0
+        assert first.args[1] < second.args[1] == tm._s2s_playout_until
+        tm.interruption_manager.on_agent_speech_ended.assert_not_called()
         assert tm._s2s_turn_seq == 1
 
     async def test_a_completed_turn_after_a_barge_in_counts_as_recovery(self):

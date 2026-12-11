@@ -341,7 +341,7 @@ class InterruptionManager:
         logger.info(f"Agent speech started (sequence_id={sequence_id})")
 
     def on_agent_speech_ended(self) -> None:
-        """Agent audio stopped by now: an S2S response finished, or queued audio was cleared."""
+        """Agent audio stopped by now: queued audio was cleared."""
         self._finalize_agent_speaking_session()
 
     def on_agent_audio_fully_played(self, sequence_id: int, ts: float) -> None:

@@ -11,7 +11,7 @@ at all after a Gemini barge-in, moved the call's sequence id.
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -26,6 +26,7 @@ from tests.test_s2s_task_manager import _silence_pcm, make_tm
 T0 = 10_000.0
 TENTH_OF_A_SECOND_AT_24K = b"\x00\x00" * 2400
 TENTH_OF_A_SECOND_AT_16K = b"\x00\x00" * 1600
+ONE_SECOND_AT_24K = b"\x00\x00" * 24000
 
 
 class Clock:
@@ -248,6 +249,17 @@ async def run_events(tm, events):
         await tm._s2s_event_loop()
 
 
+def at_times(clock, timed_events):
+    """Hands each event over once the clock reads its arrival time."""
+    for at, event in timed_events:
+        clock.now = at
+        yield event
+
+
+def spoken_sequence_ids(tm):
+    return [args[0] for args, _ in tm.interruption_manager.on_agent_speech_started.call_args_list]
+
+
 @pytest.mark.asyncio
 async def test_the_reply_pairs_with_the_callers_own_speech_times():
     tm = make_tm()
@@ -286,7 +298,7 @@ async def test_only_a_response_that_spoke_moves_the_sequence_id_on():
         ],
     )
 
-    assert tm.interruption_manager.on_agent_speech_started.call_args_list == [call(0), call(1)]
+    assert spoken_sequence_ids(tm) == [0, 1]
     assert tm._s2s_turn_seq == 2
 
 
@@ -304,7 +316,7 @@ async def test_a_barge_in_without_a_turn_end_still_moves_the_sequence_id_on():
         ],
     )
 
-    assert tm.interruption_manager.on_agent_speech_started.call_args_list == [call(0), call(1)]
+    assert spoken_sequence_ids(tm) == [0, 1]
 
 
 @pytest.mark.asyncio
@@ -357,12 +369,49 @@ async def test_late_audio_of_a_cancelled_response_neither_skips_an_id_nor_counts
     )
 
     # The real reply takes the next id, and the late audio still played.
-    assert tm.interruption_manager.on_agent_speech_started.call_args_list == [call(0), call(1)]
+    assert spoken_sequence_ids(tm) == [0, 1]
     assert tm._s2s_turn_seq == 2
     tm.interruption_manager.on_successful_response_delivered.assert_called_once_with(1)
     queued = [tm.buffered_output_queue.get_nowait() for _ in range(tm.buffered_output_queue.qsize())]
     audio = [packet for packet in queued if not packet["meta_info"].get("end_of_synthesizer_stream")]
     assert len(audio) == 2  # the late audio after the barge-in's clear, then the reply
+
+
+async def agent_speaking_ms_after(timed_events):
+    clock = Clock()
+    tm = make_tm()
+    tm.interruption_manager = InterruptionManager()
+    with patch("time.time", clock):
+        await run_events(tm, at_times(clock, timed_events))
+        clock.now = T0 + 30
+        return tm.interruption_manager.get_interruption_stats(call_start_ms=T0 * 1000)["agent_speaking_ms"]
+
+
+@pytest.mark.asyncio
+async def test_agent_speaking_time_runs_to_the_end_of_playback_not_the_end_of_generation():
+    # The model generates a reply far faster than it plays, so its turn ends while the caller is still hearing it.
+    speaking_ms = await agent_speaking_ms_after(
+        [
+            (T0, s2s_events.AudioDelta(data=ONE_SECOND_AT_24K)),
+            (T0 + 0.1, s2s_events.AudioDelta(data=ONE_SECOND_AT_24K)),
+            (T0 + 0.2, s2s_events.ResponseDone(transcript="hello", usage=None)),
+        ]
+    )
+
+    assert speaking_ms == 2000
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_cuts_s2s_agent_speaking_time_where_the_caller_came_in():
+    speaking_ms = await agent_speaking_ms_after(
+        [
+            (T0, s2s_events.AudioDelta(data=ONE_SECOND_AT_24K * 2)),
+            (T0 + 0.2, s2s_events.ResponseDone(transcript="hello", usage=None)),
+            (T0 + 1.5, s2s_events.Interrupted()),
+        ]
+    )
+
+    assert speaking_ms == 1500
 
 
 @pytest.mark.asyncio

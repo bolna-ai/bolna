@@ -10266,9 +10266,10 @@ class TaskManager(BaseManager):
                 if not self._s2s_agent_speaking and not event.from_cancelled_response:
                     self._s2s_agent_speaking = True
                     self.s2s_speaking_sequence_id = self._s2s_turn_seq
-                    self.interruption_manager.on_agent_speech_started(self._s2s_turn_seq)
                 chunk = self._s2s_encode_output(event.data)
                 self._s2s_extend_playout(chunk)
+                if not event.from_cancelled_response:
+                    self.interruption_manager.on_agent_speech_started(self._s2s_turn_seq, self._s2s_playout_until)
                 await self.buffered_output_queue.put({"data": chunk, "meta_info": self._s2s_meta()})
                 self.last_transmitted_timestamp = time.time()
 
@@ -10396,7 +10397,6 @@ class TaskManager(BaseManager):
 
     async def _s2s_finish_turn(self, event):
         if self._s2s_agent_speaking:
-            self.interruption_manager.on_agent_speech_ended()
             # A turn that produced audio and ran to completion is the agent recovering
             # from whatever interrupted the previous one; a cancelled one is not.
             if not event.cancelled:
