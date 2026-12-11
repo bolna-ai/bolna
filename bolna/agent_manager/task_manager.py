@@ -472,6 +472,13 @@ def streams_pipeline(turn_based_conversation, enforce_streaming):
     return enforce_streaming or not turn_based_conversation
 
 
+def operator_callback_headers() -> dict:
+    """Bearer token for the operator-set transfer and pre-call dispatch URLs; never sent to a customer URL."""
+    # Stripped like the receiver's copy: a mounted secret with a trailing newline is an invalid header value.
+    secret = (os.getenv("TS_CALLBACK_SECRET") or "").strip()
+    return {"Authorization": f"Bearer {secret}"} if secret else {}
+
+
 class TaskManager(BaseManager):
     # Class-level default on purpose: __process_output_loop reads this for EVERY call (including
     # single-language ones), so an instance-only assignment that ever landed in a conditional
@@ -1437,7 +1444,10 @@ class TaskManager(BaseManager):
                 ) as session:
                     # allow_redirects=False: a redirect hop is not re-validated and would
                     # reopen the SSRF path past the pre-flight check above.
-                    async with session.post(target_url, json=payload, allow_redirects=False) as response:
+                    headers = operator_callback_headers() if dispatch_url else None
+                    async with session.post(
+                        target_url, json=payload, headers=headers, allow_redirects=False
+                    ) as response:
                         response_text = await response.text()
                         logger.info(f"pre_call_webhook response ({response.status}): {response_text}")
                         convert_to_request_log(
@@ -5919,7 +5929,10 @@ class TaskManager(BaseManager):
             try:
                 if customer_url:
                     await validate_outbound_url(url)
-                async with session.post(url, json=payload, allow_redirects=not customer_url) as response:
+                headers = None if customer_url else operator_callback_headers()
+                async with session.post(
+                    url, json=payload, headers=headers, allow_redirects=not customer_url
+                ) as response:
                     response_text = await response.text()
                     logger.info(f"Response from the server after call transfer: {response_text}")
                     convert_to_request_log(
