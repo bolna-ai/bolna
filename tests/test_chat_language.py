@@ -26,6 +26,7 @@ from bolna.helpers.jev_language_switcher import (
     JevLanguageSwitcher,
     build_jev_chat_request,
 )
+from bolna.helpers.sarvam_prism_language_switcher import SarvamPrismLanguageSwitcher
 
 JEV_MODEL = "typesafe/jev-1.13.0"
 REQUEST_LOG = "bolna.helpers.language_switcher.convert_to_request_log"
@@ -178,6 +179,17 @@ def test_chat_lid_is_off_without_a_jev_key(monkeypatch):
     assert build_chat_language_switcher(_tools_config()) is None
 
 
+def test_a_prism_agent_gets_a_chat_judge_on_the_sarvam_key(monkeypatch):
+    prism = _tools_config(language_switch_llm="sarvam/sarvam-prism")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test")
+    monkeypatch.delenv("SARVAM_API_KEY", raising=False)
+    assert build_chat_language_switcher(prism) is None
+
+    monkeypatch.setenv("SARVAM_API_KEY", "sv-test")
+    switcher = build_chat_language_switcher(prism)
+    assert isinstance(switcher, SarvamPrismLanguageSwitcher) and switcher.model == "sarvam/sarvam-prism"
+
+
 # --- the judge ---------------------------------------------------------------------------------------------------------
 
 
@@ -235,6 +247,7 @@ def fake_switcher(*decisions, explicit_only=False, labels=("hi", "en", "ta")):
     switcher = MagicMock(explicit_only=explicit_only, model=JEV_MODEL, models_used=[JEV_MODEL])
     switcher.available_labels = list(labels)
     switcher.usage_totals = {"requests": len(decisions), "input_tokens": 1800, "output_tokens": 40, "cached_tokens": 0}
+    switcher.usage_by_model = {JEV_MODEL: switcher.usage_totals}
     switcher.decide_chat = AsyncMock(side_effect=list(decisions))
     return switcher
 
@@ -333,6 +346,17 @@ async def test_earlier_messages_are_kept_as_turns_for_the_drift_rule():
         await chat(tm, message)
     assert tm._chat_lid_turns == [("hi", 1.0, False), ("en", 0.0, False), ("ta", 1.0, True)]
     assert tm.chat_language_switcher.decide_chat.await_args_list[1].args[2] is tm._chat_lid_turns
+
+
+async def test_a_prism_chat_is_held_to_prisms_own_bar_for_a_real_message(monkeypatch):
+    monkeypatch.setattr("bolna.helpers.sarvam_prism_language_switcher.SUBSTANTIVE_MIN", 0.99)
+    monkeypatch.setattr("bolna.helpers.sarvam_prism_language_switcher.DRIFT_MIN_SECONDS", 2.0)
+    prism = fake_switcher(decision("hi", substance=0.95), decision("hi", substance=1.0))
+    prism.__class__ = SarvamPrismLanguageSwitcher
+    tm = make_chat_tm(prism)
+    for message in ("mera RC kab aayega", "mera RC kab aayega please"):
+        await chat(tm, message)
+    assert tm._chat_lid_turns == [("hi", 0.0, False), ("hi", 2.0, False)]
 
 
 async def test_chat_records_and_judge_spend_reach_the_snapshot():

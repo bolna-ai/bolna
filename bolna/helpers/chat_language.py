@@ -1,12 +1,15 @@
-"""Language detection for text chats: Jev reads each typed customer message, and the reply mirrors it, in the same
-language and written the same way (that language's own script, or English letters)."""
+"""Language detection for text chats: Jev or Sarvam Prism reads each typed customer message, and the reply mirrors
+it, in the same language and written the same way (that language's own script, or English letters)."""
 
 import os
 
 from bolna.constants import LANGUAGE_NAMES
 from bolna.enums import ReplyScript
+from bolna.helpers import sarvam_prism_language_switcher as sarvam_prism
 from bolna.helpers.jev_language_switcher import (
+    DRIFT_MIN_SECONDS,
     JEV_MODEL_PREFIX,
+    SUBSTANTIVE_MIN,
     JevLanguageSwitcher,
     jev_code,
     names_language,
@@ -48,27 +51,41 @@ def script_decision(message: str, labels: list, active_label: str) -> dict | Non
     }
 
 
-def build_chat_language_switcher(tools_config: dict, run_id: str | None = None) -> JevLanguageSwitcher | None:
-    """The chat's Jev judge, or None when chat LID is off: the agent needs two or more languages, the LLM language
-    switch, no language lock, and a Jev model. There is no LLM-judge fallback for chats."""
+def build_chat_language_switcher(
+    tools_config: dict, run_id: str | None = None
+) -> JevLanguageSwitcher | sarvam_prism.SarvamPrismLanguageSwitcher | None:
+    """The chat's Jev or Sarvam Prism judge, or None when chat LID is off: the agent needs two or more languages, the
+    LLM language switch, no language lock, and a Jev or Prism model. There is no LLM-judge fallback for chats."""
     labels = list(((tools_config.get("transcriber") or {}).get("multilingual") or {}).keys())
     model = tools_config.get("language_switch_llm") or ""
-    if (
-        not tools_config.get("llm_language_switch")
-        or tools_config.get("language_lock")
-        or len(labels) < 2
-        or not model.startswith(JEV_MODEL_PREFIX)
-    ):
+    if not tools_config.get("llm_language_switch") or tools_config.get("language_lock") or len(labels) < 2:
         return None
-    if not os.getenv("TYPESAFE_API_KEY", "").strip():
-        logger.warning("Chat language detection off: TYPESAFE_API_KEY not set")
+    if sarvam_prism.is_sarvam_prism_model(model):
+        judge, key_env, covers = (
+            sarvam_prism.SarvamPrismLanguageSwitcher,
+            "SARVAM_API_KEY",
+            sarvam_prism.supports_labels,
+        )
+    elif model.startswith(JEV_MODEL_PREFIX):
+        judge, key_env, covers = JevLanguageSwitcher, "TYPESAFE_API_KEY", supports_labels
+    else:
         return None
-    if not supports_labels(labels):
-        logger.warning(f"Chat language detection off: Jev does not cover all of {labels}")
+    if not os.getenv(key_env, "").strip():
+        logger.warning(f"Chat language detection off: {key_env} not set")
         return None
-    return JevLanguageSwitcher(
+    if not covers(labels):
+        logger.warning(f"Chat language detection off: {model} does not cover all of {labels}")
+        return None
+    return judge(
         labels, run_id=run_id, model=model, explicit_only=bool(tools_config.get("language_switch_explicit_only"))
     )
+
+
+def chat_judge_bars(judge) -> tuple[float, float]:
+    """The chat judge's own bars, as (substance of a real message, seconds such a message counts for in drift)."""
+    if isinstance(judge, sarvam_prism.SarvamPrismLanguageSwitcher):
+        return sarvam_prism.SUBSTANTIVE_MIN, sarvam_prism.DRIFT_MIN_SECONDS
+    return SUBSTANTIVE_MIN, DRIFT_MIN_SECONDS
 
 
 def chat_reply_script(label: str, message: str) -> ReplyScript | None:
