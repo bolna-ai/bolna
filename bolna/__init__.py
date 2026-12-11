@@ -1,4 +1,4 @@
-__version__ = "0.11.84"
+__version__ = "0.11.85"
 
 import os
 from bolna.helpers.logger_config import configure_logger
