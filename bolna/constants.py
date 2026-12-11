@@ -505,6 +505,7 @@ AZURE_TTS_SPEED_MAX = 2.0
 # a narrower range on one model. Model ids are lowercase.
 SARVAM_LOUDNESS_MODELS = frozenset({"bulbul:v2"})
 RIME_TIME_SCALE_MODELS = frozenset({"coda", "mistv3"})
+RIME_RETIRED_STREAM_MODELS = frozenset({"mist", "mistv2"})
 ELEVENLABS_STYLE_MODELS = frozenset({"eleven_flash_v2_5", "eleven_turbo_v2_5", "eleven_multilingual_v2"})
 # ElevenLabs applies clone_strength only to professional voice clones fine-tuned for a v4 model.
 ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES = ("eleven_v4",)
