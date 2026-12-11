@@ -521,6 +521,12 @@ TTS_CONTROL_MODEL_PREFIXES = {
     SynthesizerProvider.DEEPGRAM: {"speed": ("aura-2",)},
     SynthesizerProvider.ELEVENLABS: {"clone_strength": ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES},
 }
+# A model family takes only the controls listed, still narrowed by the per-model rules above. The ElevenLabs
+# dialogue models speak over the text-to-dialogue socket, whose voice settings are stability (the `temperature`
+# key) and clone_strength.
+TTS_MODEL_FAMILY_CONTROLS = {
+    SynthesizerProvider.ELEVENLABS: {ELEVENLABS_DIALOGUE_MODEL_PREFIXES: frozenset({"temperature", "clone_strength"})},
+}
 TTS_MODEL_CONTROL_LIMITS = {
     SynthesizerProvider.SARVAM: {
         "bulbul:v3": {"speed": (0.5, 2.0)},

@@ -8,6 +8,9 @@ import pytest
 from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
+from bolna.constants import TTS_AUDIO_SETTINGS
+from bolna.enums import SynthesizerProvider
+from bolna.models import tts_control_applies
 from bolna.providers import SUPPORTED_SYNTHESIZER_MODELS
 from bolna.synthesizer import elevenlabs_synthesizer
 from bolna.synthesizer.elevenlabs_synthesizer import (
@@ -242,6 +245,19 @@ async def test_clone_strength_stays_off_the_wire_when_unset_or_not_v4(monkeypatc
     socket_settings, http_settings = await _sent_voice_settings(monkeypatch, model, clone_strength=clone_strength)
     assert "clone_strength" not in socket_settings
     assert "clone_strength" not in http_settings
+
+
+@pytest.mark.parametrize("model", ["eleven_v3_conversational", "eleven_v4", "eleven_v4_turbo"])
+def test_offered_controls_are_the_voice_settings_the_socket_sends(model):
+    """A setting the socket starts sending must be offered as a control too, and the reverse."""
+    wire_name = {"temperature": "stability"}
+    offered = {
+        wire_name.get(key, key)
+        for key in TTS_AUDIO_SETTINGS[SynthesizerProvider.ELEVENLABS]
+        if tts_control_applies(SynthesizerProvider.ELEVENLABS, key, model)
+    }
+    sent = _make(model, clone_strength=0.4)._session_message()["voice_settings"]
+    assert offered == set(sent)
 
 
 # ---------------------------------------------------------------------------
