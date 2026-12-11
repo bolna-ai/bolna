@@ -474,7 +474,8 @@ def streams_pipeline(turn_based_conversation, enforce_streaming):
 
 def operator_callback_headers() -> dict:
     """Bearer token for the operator-set transfer and pre-call dispatch URLs; never sent to a customer URL."""
-    secret = os.getenv("TS_CALLBACK_SECRET")
+    # Stripped like the receiver's copy: a mounted secret with a trailing newline is an invalid header value.
+    secret = (os.getenv("TS_CALLBACK_SECRET") or "").strip()
     return {"Authorization": f"Bearer {secret}"} if secret else {}
 
 

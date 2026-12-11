@@ -255,6 +255,16 @@ async def test_the_operator_transfer_post_carries_the_callback_token(transfer_we
     assert session.headers == {"Authorization": "Bearer callback-secret"}
 
 
+@pytest.mark.parametrize(
+    "secret,headers",
+    [("callback-secret\n", {"Authorization": "Bearer callback-secret"}), (" \n", {})],
+)
+def test_the_callback_token_is_stripped_before_it_becomes_a_header(monkeypatch, secret, headers):
+    monkeypatch.setenv("TS_CALLBACK_SECRET", secret)
+
+    assert task_manager_module.operator_callback_headers() == headers
+
+
 async def test_a_customer_transfer_url_never_gets_the_callback_token(transfer_webhook, monkeypatch):
     monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
     monkeypatch.setattr(task_manager_module, "validate_outbound_url", AsyncMock())
