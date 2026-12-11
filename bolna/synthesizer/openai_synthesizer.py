@@ -64,6 +64,26 @@ def _primary_language(language):
     return code if code and _LANGUAGE_CODE.fullmatch(code) else None
 
 
+# OpenAI's deprecations page: these models back /v1/audio/speech and are all
+# scheduled for shutdown on the same date.
+OPENAI_TTS_SHUTDOWN_MODELS = {"tts-1", "tts-1-hd", "gpt-4o-mini-tts"}
+OPENAI_TTS_SHUTDOWN_DATE = "January 6, 2027"
+
+
+def openai_tts_deprecation_warning(model: str) -> Optional[str]:
+    """None for current models; a migration warning for models OpenAI has
+    scheduled for shutdown (they back /v1/audio/speech, so requests fail
+    after the cutoff)."""
+    if model in OPENAI_TTS_SHUTDOWN_MODELS:
+        return (
+            f"OpenAI TTS model '{model}' is scheduled for shutdown on {OPENAI_TTS_SHUTDOWN_DATE} "
+            "(see OpenAI's deprecations page). Every request to /v1/audio/speech with it fails after "
+            "that date - consider switching the synthesizer to another provider Bolna supports "
+            "(e.g. ElevenLabs, Deepgram, Smallest) or moving to OpenAI's Realtime API workflow."
+        )
+    return None
+
+
 class OPENAISynthesizer(BaseSynthesizer):
     def __init__(
         self,
@@ -85,6 +105,9 @@ class OPENAISynthesizer(BaseSynthesizer):
         super().__init__(kwargs.get("task_manager_instance"), stream, buffer_size)
         self.voice = voice
         self.model = model
+        shutdown_warning = openai_tts_deprecation_warning(self.model)
+        if shutdown_warning:
+            logger.warning(shutdown_warning)
         self.sample_rate = int(sampling_rate) if isinstance(sampling_rate, str) else sampling_rate
         self.speed = float(speed)
         if not OPENAI_TTS_SPEED_MIN <= self.speed <= OPENAI_TTS_SPEED_MAX:
