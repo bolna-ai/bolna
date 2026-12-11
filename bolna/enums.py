@@ -143,6 +143,7 @@ class DecisionProvider(str, Enum):
     TYPESAFE = "typesafe"
     OPENAI_DECISIONS = "openai-decisions"
     GEMINI_DECISIONS = "gemini-decisions"
+    SARVAM_DECISIONS = "sarvam-decisions"
 
     @classmethod
     def all_values(cls):
