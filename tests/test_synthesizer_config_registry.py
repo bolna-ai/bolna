@@ -135,17 +135,17 @@ def test_preprocess_builds_the_registered_config(provider):
 
 
 def test_an_already_built_config_is_left_alone():
-    config = ElevenLabsConfig(voice="George", voice_id="JBFqnCBsd6RMkjVDRZzb", model="eleven_turbo_v2_5")
+    config = ElevenLabsConfig(voice="Eldrin", voice_id="6WwXjDDEMyNmFG95zycZ", model="eleven_turbo_v2_5")
     assert Synthesizer(provider="elevenlabs", provider_config=config).provider_config is config
 
 
 def test_elevenlabs_still_requires_both_voice_and_voice_id():
     with pytest.raises(ValueError):
-        Synthesizer(provider="elevenlabs", provider_config={"voice": "George", "model": "eleven_turbo_v2_5"})
+        Synthesizer(provider="elevenlabs", provider_config={"voice": "Eldrin", "model": "eleven_turbo_v2_5"})
 
 
 def test_elevenlabs_control_defaults_are_stable():
-    config = ElevenLabsConfig(voice="George", voice_id="voice-id", model="eleven_turbo_v2_5")
+    config = ElevenLabsConfig(voice="Eldrin", voice_id="voice-id", model="eleven_turbo_v2_5")
 
     assert config.temperature == 0.5
     assert config.similarity_boost == 0.75
@@ -172,7 +172,7 @@ def test_elevenlabs_control_defaults_are_stable():
 def test_elevenlabs_rejects_out_of_range_controls(field, value):
     with pytest.raises(ValueError):
         ElevenLabsConfig(
-            voice="George",
+            voice="Eldrin",
             voice_id="voice-id",
             model="eleven_turbo_v2_5",
             **{field: value},

@@ -7,7 +7,7 @@ one-shot HTTP renders the welcome/handoff paths depend on.
 Usage:
     KALPA_API_KEY=... python3 tests/manual/tts_smoke.py --provider kalpa --voice Kiara
     ELEVENLABS_API_KEY=... python3 tests/manual/tts_smoke.py --provider elevenlabs \
-        --voice George --voice-id JBFqnCBsd6RMkjVDRZzb --model eleven_turbo_v2_5
+        --voice Eldrin --voice-id 6WwXjDDEMyNmFG95zycZ --model eleven_turbo_v2_5
     ... --config '{"chunk_length_schedule": [50, 80]}' --web --keep-audio out/
 """
 
