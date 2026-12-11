@@ -18,6 +18,8 @@ from .events import (
     S2SUsage,
     SessionReady,
     SessionResumed,
+    SpeechStarted,
+    SpeechStopped,
     TranscriptDelta,
 )
 
@@ -91,6 +93,8 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
         self._current_response_transcript = ""
         self._response_done_event = asyncio.Event()
         self._response_done_event.set()
+        self.open_response_id = None
+        self.cancelled_response_id = None
 
     @property
     def is_reasoning_model(self) -> bool:
@@ -102,6 +106,8 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
 
         started = time.time()
         self._ws = await websockets.connect(url, additional_headers=headers, max_size=None)
+        # audio_start_ms / audio_end_ms count from the start of this session's audio.
+        self.reset_audio_frame_state()
 
         event = json.loads(await self._ws.recv())
         if event.get("type") != "session.created":
@@ -210,7 +216,10 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
         return formatted
 
     async def send_audio(self, pcm_bytes: bytes) -> None:
+        if not self._ws:
+            return  # mid-reconnect: nothing is sent, so the session's audio positions do not move
         await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm_bytes).decode("ascii")})
+        self.record_audio_frame(pcm_bytes)
 
     async def receive_events(self) -> AsyncGenerator:
         yield SessionReady(connection_time_ms=self.connection_time or 0.0)
@@ -265,7 +274,8 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
 
             if event_type == "response.output_audio.delta":
                 self.record_first_audio()
-                yield AudioDelta(data=base64.b64decode(event["delta"]))
+                late = self.cancelled_response_id is not None and event.get("response_id") == self.cancelled_response_id
+                yield AudioDelta(data=base64.b64decode(event["delta"]), from_cancelled_response=late)
 
             elif event_type == "response.output_audio_transcript.delta":
                 yield TranscriptDelta(content=event.get("delta", ""), is_final=False)
@@ -293,6 +303,7 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
             elif event_type == "response.created":
                 self.start_turn()
                 self._response_done_event.clear()
+                self.open_response_id = (event.get("response") or {}).get("id")
 
             elif event_type == "response.done":
                 usage = self._extract_usage(event)
@@ -300,13 +311,21 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
                 transcript = self._current_response_transcript.strip()
                 self._current_response_transcript = ""
                 self._response_done_event.set()
-                yield ResponseDone(transcript=transcript, usage=usage)
+                cancelled = (event.get("response") or {}).get("status") == "cancelled"
+                self.open_response_id = None
+                yield ResponseDone(transcript=transcript, usage=usage, cancelled=cancelled)
 
             elif event_type == "input_audio_buffer.speech_started":
                 # Keep the transcript accumulated so far: the caller already heard that much,
                 # and response.done still needs to report it before clearing.
+                if self.open_response_id is not None:
+                    self.cancelled_response_id = self.open_response_id
                 self.cancel_turn()
+                yield SpeechStarted(user_start_ts_wall=self.audio_ms_wall_time(event.get("audio_start_ms")))
                 yield Interrupted()
+
+            elif event_type == "input_audio_buffer.speech_stopped":
+                yield SpeechStopped(user_stop_ts_wall=self.audio_ms_wall_time(event.get("audio_end_ms")))
 
             elif event_type == "error":
                 error = event.get("error", {})

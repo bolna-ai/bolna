@@ -219,6 +219,7 @@ class ElevenLabsTranscriber(BaseTranscriber):
             self._reset_turn_state()
             return
 
+        speech_end_stamp = self.stamp_caller_speech_end(self.speech_start_time)
         try:
             first_interim_to_final_ms, last_interim_to_final_ms = self.calculate_interim_to_final_latencies(
                 self.current_turn_interim_details
@@ -235,6 +236,7 @@ class ElevenLabsTranscriber(BaseTranscriber):
                     "asr_start_epoch_ms": self.speech_start_time,
                     "asr_finalized_epoch_ms": timestamp_ms(),
                     "final_transcript": transcript_to_send,
+                    **speech_end_stamp,
                 }
             )
         except Exception as e:
@@ -262,9 +264,10 @@ class ElevenLabsTranscriber(BaseTranscriber):
                     and not self.is_transcript_sent_for_processing
                     and (self.final_transcript.strip() or self.current_turn_interim_details)
                 ):
-                    elapsed = time.time() - self.last_interim_time
+                    now = time.time()
+                    elapsed = now - self.last_interim_time
 
-                    if elapsed > self.interim_timeout:
+                    if self.should_force_finalize(elapsed, self.interim_timeout, now):
                         logger.warning(
                             f"Interim timeout: No finalization for {elapsed:.1f}s. "
                             f"Force-finalizing turn {self.current_turn_id}"
@@ -382,6 +385,7 @@ class ElevenLabsTranscriber(BaseTranscriber):
 
                     await ws.send(json.dumps(message))
                     self.count_audio_sent(len(audio_data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+                    self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
                     # Track send time for latency calculation
                     self.last_audio_send_time = timestamp_ms()
                 except ConnectionClosedError as e:
@@ -464,6 +468,7 @@ class ElevenLabsTranscriber(BaseTranscriber):
 
                     if transcript.strip() and not self.is_transcript_sent_for_processing:
                         data = {"type": "transcript", "content": transcript}
+                        speech_end_stamp = self.stamp_caller_speech_end(self.speech_start_time)
 
                         try:
                             first_interim_to_final_ms, last_interim_to_final_ms = (
@@ -480,6 +485,7 @@ class ElevenLabsTranscriber(BaseTranscriber):
                                     "asr_start_epoch_ms": self.speech_start_time,
                                     "asr_finalized_epoch_ms": timestamp_ms(),
                                     "final_transcript": transcript,
+                                    **speech_end_stamp,
                                 }
                             )
 
@@ -504,6 +510,7 @@ class ElevenLabsTranscriber(BaseTranscriber):
 
                     if transcript.strip() and not self.is_transcript_sent_for_processing:
                         data = {"type": "transcript", "content": transcript}
+                        speech_end_stamp = self.stamp_caller_speech_end(self.speech_start_time)
 
                         try:
                             # Calculate per-word latency using timestamps
@@ -532,6 +539,7 @@ class ElevenLabsTranscriber(BaseTranscriber):
                                     "asr_start_epoch_ms": self.speech_start_time,
                                     "asr_finalized_epoch_ms": timestamp_ms(),
                                     "final_transcript": transcript,
+                                    **speech_end_stamp,
                                 }
                             )
 

@@ -655,7 +655,7 @@ class OpenAICompatibleLLM(BaseLLM):
             return self._responses_client.responses.create(**create_kwargs)
 
         try:
-            stream = await self._open_stream_with_deadline(
+            stream, opened_at = await self._open_stream_with_deadline(
                 open_stream, open_stream, meta_info, responses_event_has_output
             )
         except Exception as e:
@@ -681,6 +681,8 @@ class OpenAICompatibleLLM(BaseLLM):
             logger.error(f"Responses API error: {e}")
             raise
 
+        # From the open, not response.created: the first-chunk read-ahead replays that event only at first output.
+        connection_latency_ms = round(opened_at - start_time, 2)
         async for event in stream:
             now = now_ms()
 
@@ -691,10 +693,10 @@ class OpenAICompatibleLLM(BaseLLM):
                 if latency_data is None:
                     latency_data = LatencyData(
                         sequence_id=meta_info.get("sequence_id") if meta_info else None,
-                        connection_latency_ms=round(now - start_time, 2),
+                        connection_latency_ms=connection_latency_ms,
                     )
                 else:
-                    latency_data.connection_latency_ms = round(now - start_time, 2)
+                    latency_data.connection_latency_ms = connection_latency_ms
                 continue
 
             if event.type == ResponseStreamEvent.FAILED:
@@ -720,6 +722,7 @@ class OpenAICompatibleLLM(BaseLLM):
                     sequence_id=meta_info.get("sequence_id") if meta_info else None,
                     first_token_latency_ms=first_token_time - start_time,
                     total_stream_duration_ms=None,
+                    connection_latency_ms=connection_latency_ms,
                     service_tier=service_tier,
                     llm_host=llm_host,
                     reasoning_effort=self.model_args.get("reasoning_effort"),

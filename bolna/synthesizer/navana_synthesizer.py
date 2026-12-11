@@ -259,9 +259,6 @@ class NavanaSynthesizer(StreamSynthesizer):
                 logger.info(f"Not synthesizing: sequence_id {sequence_id} not current")
                 return
 
-            # At the first push, so first-audio latency counts the hold.
-            if self.ws_send_time is None:
-                self.ws_send_time = time.perf_counter()
             # Before any await, so pushes reach the buffer in order.
             units = self._take_flushable(text, sequence_id, end_of_llm_stream)
             if end_of_llm_stream:
@@ -275,6 +272,9 @@ class NavanaSynthesizer(StreamSynthesizer):
                     if not self.should_synthesize_response(sequence_id):
                         logger.info(f"Not synthesizing (inner): sequence_id {sequence_id} not current")
                         return
+                    # At the first text actually sent on a ready socket, as the other providers start the clock.
+                    if self.ws_send_time is None:
+                        self.ws_send_time = time.perf_counter()
                     if not await self._send_text(unit, sequence_id, ends_turn=end_of_llm_stream):
                         return
                 if end_of_llm_stream:

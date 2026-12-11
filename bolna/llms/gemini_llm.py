@@ -325,9 +325,10 @@ class GeminiLLM(BaseLLM):
             return self.client.aio.models.generate_content_stream(model=self.model, contents=history, config=config)
 
         try:
-            response_stream = await self._open_stream_with_deadline(
-                open_stream, open_stream, meta_info, gemini_chunk_has_output
-            )
+            # No connection time: the SDK only sends the request on the first read, so its open time is not one.
+            response_stream = (
+                await self._open_stream_with_deadline(open_stream, open_stream, meta_info, gemini_chunk_has_output)
+            )[0]
             async for chunk in response_stream:
                 now = now_ms()
                 if not first_token_time:

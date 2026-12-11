@@ -26,7 +26,7 @@ from bolna.constants import (
     default_reasoning_effort,
     is_reasoning_model,
 )
-from bolna.enums import Verbosity
+from bolna.enums import LLMProvider, Verbosity
 from bolna.helpers.utils import convert_to_request_log, compute_function_pre_call_message, now_ms
 from .first_chunk_deadline import chat_chunk_has_output
 from .openai_base import OpenAICompatibleLLM
@@ -161,6 +161,7 @@ class AzureLLM(OpenAICompatibleLLM):
 
         self.run_id = kwargs.get("run_id", None)
         self.llm_host = urlparse(azure_endpoint).netloc
+        self.provider = kwargs.get("provider") or LLMProvider.AZURE.value
 
         # Fallback backend for turns the provisioned deployment cannot serve.
         self._overflow_client = None
@@ -225,7 +226,8 @@ class AzureLLM(OpenAICompatibleLLM):
             return await self._overflow_completion(model_args), True
 
     async def _open_turn_stream(self, model_args, meta_info):
-        """(stream, overflowed); a turn that sends nothing in time is re-issued, on the overflow target if there is one.
+        """(stream, overflowed, opened_at); a turn that sends nothing in time is re-issued, on the overflow target if
+        there is one.
 
         In a fallback chain a silent turn still spills to the overflow, as a saturated one does, before the chain
         moves the call; one already on the overflow goes to the chain.
@@ -247,14 +249,14 @@ class AzureLLM(OpenAICompatibleLLM):
                 return await self._overflow_completion(model_args)
             return await first_attempt()
 
-        stream = await self._open_stream_with_deadline(
+        stream, opened_at = await self._open_stream_with_deadline(
             first_attempt,
             reissue,
             meta_info,
             chat_chunk_has_output,
             has_spare=lambda: self._overflow_client is not None and not overflowed,
         )
-        return stream, overflowed
+        return stream, overflowed, opened_at
 
     async def _overflow_completion(self, model_args):
         overflow_args = {
@@ -330,7 +332,7 @@ class AzureLLM(OpenAICompatibleLLM):
         finish_reason = None
 
         try:
-            completion_stream, turn_overflowed = await self._open_turn_stream(model_args, meta_info)
+            completion_stream, turn_overflowed, opened_at = await self._open_turn_stream(model_args, meta_info)
         except BadRequestError as e:
             logger.error(f"Azure OpenAI bad request: {e}")
             raise
@@ -364,6 +366,8 @@ class AzureLLM(OpenAICompatibleLLM):
         async for chunk in chunks:
             if isinstance(chunk, ReissuedStream):
                 completion_stream, turn_overflowed = chunk.stream, True
+                # The overflow stream was opened just before it was handed over.
+                opened_at = now_ms()
                 first_token_time = latency_data = None
                 # The dropped stream's unspoken text and half tool call must not leak into the new answer.
                 answer, buffer = "", ""
@@ -392,6 +396,7 @@ class AzureLLM(OpenAICompatibleLLM):
                 latency_data = LatencyData(
                     sequence_id=meta_info.get("sequence_id"),
                     first_token_latency_ms=first_token_time - start_time,
+                    connection_latency_ms=round(opened_at - start_time, 2),
                 )
                 self._log_llm_request_id(completion_stream, getattr(chunk, "id", None))
 

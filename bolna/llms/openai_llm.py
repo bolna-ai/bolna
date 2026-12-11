@@ -234,6 +234,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
         self.model_args.update({max_tokens_key: self.max_tokens, "temperature": self.temperature, "model": self.model})
 
         provider = kwargs.get("provider")
+        # Named on latency rows; a client built without a provider serves OpenAI or an endpoint given by base_url.
+        self.provider = provider or LLMProvider.OPENAI.value
         model_endpoint = (kwargs.get("openai_model_endpoints") or {}).get(model)
         if model_endpoint and provider in (None, LLMProvider.OPENAI.value):
             # A model with its own OpenAI endpoint runs there; every other model keeps the caller's.
@@ -382,7 +384,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
             return self.async_client.chat.completions.create(**model_args)
 
         try:
-            completion_stream = await self._open_stream_with_deadline(
+            completion_stream, opened_at = await self._open_stream_with_deadline(
                 open_stream, open_stream, meta_info, chat_chunk_has_output
             )
         except AuthenticationError as e:
@@ -407,13 +409,10 @@ class OpenAiLLM(OpenAICompatibleLLM):
             logger.error(f"OpenAI unexpected error: {e}")
             raise
 
-        _connection_latency_ms: Optional[float] = None
+        connection_latency_ms = round(opened_at - start_time, 2)
         chunks = forced.stream(completion_stream) if forced else completion_stream
         async for chunk in chunks:
             now = now_ms()
-            # First chunk = TCP+TLS+HTTP headers received, before any content or token.
-            if _connection_latency_ms is None:
-                _connection_latency_ms = round(now - start_time, 2)
             if hasattr(chunk, "service_tier") and chunk.service_tier:
                 service_tier = chunk.service_tier
                 if latency_data:
@@ -432,7 +431,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
                     sequence_id=meta_info.get("sequence_id") if meta_info else None,
                     first_token_latency_ms=first_token_time - start_time,
                     total_stream_duration_ms=None,
-                    connection_latency_ms=_connection_latency_ms,
+                    connection_latency_ms=connection_latency_ms,
                     service_tier=service_tier,
                     llm_host=self.llm_host,
                 )
@@ -746,6 +745,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
                         sequence_id=meta_info.get("sequence_id") if meta_info else None,
                         first_token_latency_ms=first_token_time - start_time,
                         total_stream_duration_ms=None,
+                        connection_latency_ms=latency_data.connection_latency_ms if latency_data else None,
                         service_tier=ws_service_tier,
                         llm_host=llm_host,
                     )

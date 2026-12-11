@@ -5,6 +5,7 @@ import os
 import time
 import traceback
 import audioop
+from collections import deque
 import numpy as np
 from scipy.signal import resample_poly
 from typing import Optional
@@ -103,6 +104,10 @@ class OpenAITranscriber(BaseTranscriber):
         self._turn_committed = False
         # Timestamp of last committed turn (for utterance timeout)
         self._commit_time: Optional[float] = None
+        # The caller's speech end placed at each commit waits here in commit order until the server's acknowledgement
+        # names the commit's item, then is kept by item: items can complete out of commit order.
+        self.pending_commit_stamps: deque = deque()
+        self.speech_end_stamps_by_item: dict = {}
 
         self._configure_audio_params()
 
@@ -171,18 +176,32 @@ class OpenAITranscriber(BaseTranscriber):
             self.current_turn_id = f"turn_{self.turn_counter}"
             logger.warning(f"_commit_turn: assigned fallback turn_id {self.current_turn_id}")
         self._last_committed_turn_id = self.current_turn_id
+        commit_time = time.time()
         try:
-            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+            # Our own loudness gate committed it, so its time is only the estimate.
+            await self.send_commit(
+                ws, self.stamp_caller_speech_end(self._turn_start_epoch_ms, estimated_end_wall=commit_time)
+            )
             self._audio_appended_since_commit = False
             self._turn_committed = True
-            self._commit_time = time.time()
+            self._commit_time = commit_time
             self.meta_info["last_vocal_frame_timestamp"] = self._commit_time
             self.meta_info["user_stop_offset_ms"] = self.endpointing_ms
-            self.meta_info["user_stop_ts_wall"] = self._commit_time
             await self.push_to_transcriber_queue(create_ws_data_packet({"type": "speech_ended"}, self.meta_info))
             logger.info(f"Committed turn {self.current_turn_id} after {self.endpointing_ms}ms silence")
         except Exception as e:
             logger.error(f"Error committing turn: {e}")
+
+    async def send_commit(self, ws: ClientConnection, speech_end_stamp: dict) -> None:
+        """Commit the audio buffer with its utterance's stamp already queued, since the server's acknowledgement can
+        arrive while the send waits on the socket. A commit that was not sent makes no item, so its stamp is dropped."""
+        self.pending_commit_stamps.append(speech_end_stamp)
+        try:
+            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+        except BaseException:
+            if speech_end_stamp in self.pending_commit_stamps:
+                self.pending_commit_stamps.remove(speech_end_stamp)
+            raise
 
     async def openai_connect(self) -> ClientConnection:
         url = f"wss://{self.api_host}/v1/realtime?intent=transcription"
@@ -318,6 +337,7 @@ class OpenAITranscriber(BaseTranscriber):
                 raw_audio = ws_data_packet.get("data")
                 if not raw_audio:
                     continue
+                self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
 
                 pcm_24k = self._resample_to_24k(raw_audio)
                 rms = self._rms(pcm_24k)
@@ -402,6 +422,7 @@ class OpenAITranscriber(BaseTranscriber):
                     elif event_type == "conversation.item.input_audio_transcription.completed":
                         transcript = data.get("transcript", "").strip()
                         item_id = data.get("item_id")
+                        committed_stamp = self.speech_end_stamps_by_item.pop(item_id, None)
                         if item_id:
                             self.previous_request_id = self.current_request_id
                             self.current_request_id = item_id
@@ -431,6 +452,10 @@ class OpenAITranscriber(BaseTranscriber):
                             first_interim_to_final_ms, last_interim_to_final_ms = (
                                 self.calculate_interim_to_final_latencies(self.current_turn_interim_details)
                             )
+                            # Its own commit placed it; a transcript with no commit before it is placed on arrival.
+                            speech_end_stamp = committed_stamp or self.stamp_caller_speech_end(
+                                self._turn_start_epoch_ms
+                            )
                             self.turn_latencies.append(
                                 {
                                     "turn_id": turn_id,
@@ -444,22 +469,24 @@ class OpenAITranscriber(BaseTranscriber):
                                     "asr_start_epoch_ms": self._turn_start_epoch_ms,
                                     "asr_finalized_epoch_ms": timestamp_ms(),
                                     "final_transcript": transcript,
+                                    **speech_end_stamp,
                                 }
                             )
                             self._reset_turn_state()
 
-                            # Attach turn_latencies only on the final transcript packet,
-                            # then remove it so interim packets for the next turn stay small.
-                            self.meta_info["turn_latencies"] = self.turn_latencies
+                            # Attach turn_latencies only on the final transcript packet, so interim packets for the
+                            # next turn stay small; its caller timing is its own commit's, not the latest one's.
+                            final_meta = self.meta_for_speech_stamp(speech_end_stamp)
+                            final_meta["turn_latencies"] = self.turn_latencies
                             yield create_ws_data_packet(
                                 {"type": "transcript", "content": transcript},
-                                self.meta_info,
+                                final_meta,
                             )
-                            del self.meta_info["turn_latencies"]
 
                     elif event_type == "conversation.item.input_audio_transcription.failed":
                         err = data.get("error", {})
                         logger.error(f"Transcription failed for item {data.get('item_id')}: {err.get('message', err)}")
+                        self.speech_end_stamps_by_item.pop(data.get("item_id"), None)
                         self._final_transcript_event.set()
                         self._reset_turn_state()
                         yield create_ws_data_packet(
@@ -490,12 +517,18 @@ class OpenAITranscriber(BaseTranscriber):
                         self._commit_time = time.time()
                         self.meta_info["last_vocal_frame_timestamp"] = self._commit_time
                         self.meta_info["user_stop_offset_ms"] = self.endpointing_ms
-                        self.meta_info["user_stop_ts_wall"] = self._commit_time
+                        self.pending_commit_stamps.append(
+                            self.stamp_caller_speech_end(self._turn_start_epoch_ms, provider_end_wall=self._commit_time)
+                        )
                         logger.info(f"Speech stopped (server VAD), committed turn {self.current_turn_id}")
                         yield create_ws_data_packet({"type": "speech_ended"}, self.meta_info)
 
+                    elif event_type == "input_audio_buffer.committed":
+                        # The server takes commits in order, so this acknowledges the oldest one still waiting.
+                        if self.pending_commit_stamps:
+                            self.speech_end_stamps_by_item[data.get("item_id")] = self.pending_commit_stamps.popleft()
+
                     elif event_type in (
-                        "input_audio_buffer.committed",
                         "conversation.item.created",
                         "conversation.item.added",
                         "conversation.item.done",
@@ -508,6 +541,8 @@ class OpenAITranscriber(BaseTranscriber):
                         if err.get("code") == "input_audio_buffer_commit_empty":
                             # Harmless: EOS commit raced with server VAD commit
                             logger.debug(f"OpenAI commit-empty (ignored): {err.get('message', '')}")
+                            if self.pending_commit_stamps:
+                                self.pending_commit_stamps.popleft()  # that commit makes no item
                         else:
                             logger.error(f"OpenAI Realtime error event: {err}")
 
@@ -536,10 +571,13 @@ class OpenAITranscriber(BaseTranscriber):
             # commit already drained the buffer and reset _audio_appended_since_commit.
             if ws is not None and self._audio_appended_since_commit:
                 try:
-                    await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                    commit_time = time.time()
+                    await self.send_commit(
+                        ws, self.stamp_caller_speech_end(self._turn_start_epoch_ms, estimated_end_wall=commit_time)
+                    )
                     self._audio_appended_since_commit = False
                     self._turn_committed = True
-                    self._commit_time = time.time()
+                    self._commit_time = commit_time
                 except Exception:
                     pass
             return True
