@@ -107,6 +107,15 @@ class GeminiLiveS2S(BaseS2SProvider):
         self._current_input_transcript = ""
         return text
 
+    def take_unfinished_turn(self) -> tuple[str, Optional[S2SUsage]]:
+        transcript, self._current_response_transcript = self._current_response_transcript.strip(), ""
+        usage, self._turn_usage = self._turn_usage, None
+        self.cancel_turn()
+        return transcript, usage
+
+    def has_open_turn(self) -> bool:
+        return self._turn_start_time is not None or bool(self._current_response_transcript)
+
     async def connect(self) -> None:
         started = time.time()
         await self._open_session()
