@@ -291,13 +291,14 @@ class CartesiaConfig(StandardVoiceConfig):
 
 
 class MurfConfig(BaseModel):
-    voice: str
-    model: Optional[str] = "falcon-2"
-    locale: Optional[str] = "en-US"
+    voice: str = "Anisha"
+    model: Optional[str] = "falcon-2.1"
+    locale: Optional[str] = None
     style: Optional[str] = "Conversational"
     base_url: Optional[str] = None  # e.g. global.api.murf.ai or https://in.api.murf.ai
-    min_buffer_size: Optional[int] = 40
-    max_buffer_delay_in_ms: Optional[int] = 0
+    predictive_chunking: Optional[str] = "lenient"  # strict | lenient
+    min_buffer_size: Optional[int] = None
+    max_buffer_delay_in_ms: Optional[int] = None
     rate: Optional[int] = 0
     pitch: Optional[int] = 0
 

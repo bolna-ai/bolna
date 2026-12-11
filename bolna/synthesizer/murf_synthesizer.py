@@ -10,6 +10,7 @@ import websockets
 from websockets.exceptions import InvalidHandshake
 
 from .stream_synthesizer import StreamSynthesizer
+from bolna import __version__ as BOLNA_VERSION
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 
@@ -31,9 +32,9 @@ def _resolve_murf_host(base_url=None):
 class MurfSynthesizer(StreamSynthesizer):
     def __init__(
         self,
-        voice,
-        model="falcon-2",
-        locale="en-US",
+        voice="Anisha",
+        model="falcon-2.1",
+        locale=None,
         style="Conversational",
         audio_format="pcm",
         sampling_rate="24000",
@@ -42,8 +43,9 @@ class MurfSynthesizer(StreamSynthesizer):
         synthesizer_key=None,
         caching=True,
         base_url=None,
-        min_buffer_size=40,
-        max_buffer_delay_in_ms=0,
+        predictive_chunking="lenient",
+        min_buffer_size=None,
+        max_buffer_delay_in_ms=None,
         rate=0,
         pitch=0,
         **kwargs,
@@ -70,6 +72,7 @@ class MurfSynthesizer(StreamSynthesizer):
         else:
             self.sampling_rate = int(sampling_rate) if sampling_rate is not None else 24000
             self.murf_format = "PCM"
+        self.predictive_chunking = predictive_chunking
         self.min_buffer_size = min_buffer_size
         self.max_buffer_delay_in_ms = max_buffer_delay_in_ms
         self.stream = True
@@ -104,6 +107,10 @@ class MurfSynthesizer(StreamSynthesizer):
     def _get_audio_format(self):
         return "mulaw" if self.use_mulaw else "pcm"
 
+    def _sender_text(self, text):
+        """Falcon joins pieces exactly as sent, so restore the space dropped at each LLM cut."""
+        return self.with_cut_space(text)
+
     def _on_push(self, meta_info, text):
         """Fresh context_id on turn/sequence change or after the previous finalized."""
         if meta_info.get("message_category") == "handoff" and meta_info.get("end_of_llm_stream"):
@@ -127,14 +134,13 @@ class MurfSynthesizer(StreamSynthesizer):
         config_msg = {
             "context_id": self.context_id,
             "voice_config": {
-                "voiceId": self.voice,
-                "locale": self.locale,
+                "voice_id": self.voice,
                 "style": self.style,
                 "rate": self.rate,
                 "pitch": self.pitch,
+                **({"locale": self.locale} if self.locale else {}),
             },
-            "min_buffer_size": self.min_buffer_size,
-            "max_buffer_delay_in_ms": self.max_buffer_delay_in_ms,
+            **self._chunking_settings(),
         }
         await self._send_json(config_msg)
         self._pending_context_setup = False
@@ -160,11 +166,22 @@ class MurfSynthesizer(StreamSynthesizer):
     # Payload
     # ------------------------------------------------------------------
 
+    def _chunking_settings(self):
+        # Must sit beside text; nested inside voice_config, Falcon ignores them. Unset buffers keep
+        # Falcon's defaults (100 chars / 300 ms): 0 makes every frame a separate, choppy utterance.
+        settings = {"predictive_chunking": self.predictive_chunking}
+        if self.min_buffer_size is not None:
+            settings["min_buffer_size"] = self.min_buffer_size
+        if self.max_buffer_delay_in_ms is not None:
+            settings["max_buffer_delay_in_ms"] = self.max_buffer_delay_in_ms
+        return settings
+
     def form_payload(self, text, end=False):
         return {
             "context_id": self.context_id,
             "text": text if text is not None else "",
             "end": end,
+            **self._chunking_settings(),
         }
 
     # ------------------------------------------------------------------
@@ -242,9 +259,13 @@ class MurfSynthesizer(StreamSynthesizer):
 
                 if data.get("error") or data.get("errorMessage"):
                     error = data.get("error") or data.get("errorMessage")
-                    logger.error(f"Murf error response: {error}")
-                    self.connection_error = str(error)
+                    logger.error(f"Murf error {data.get('error_code')} fatal={data.get('fatal')}: {error}")
+                    if data.get("fatal", True):
+                        self.connection_error = str(error)
                     continue
+
+                if data.get("warning"):
+                    logger.warning(f"Murf warning {data.get('warning_code')}: {data['warning']}")
 
                 if data.get("audio"):
                     yield base64.b64decode(data["audio"])
@@ -265,7 +286,15 @@ class MurfSynthesizer(StreamSynthesizer):
         try:
             start_time = time.perf_counter()
             websocket = await asyncio.wait_for(
-                websockets.connect(self.ws_url, ssl=get_ssl_context(self.ws_url)), timeout=10.0
+                websockets.connect(
+                    self.ws_url,
+                    additional_headers={
+                        "X-Integration": "bolna",
+                        "X-Integration-Version": BOLNA_VERSION,
+                    },
+                    ssl=get_ssl_context(self.ws_url),
+                ),
+                timeout=10.0,
             )
             if not self.connection_time:
                 self.connection_time = round((time.perf_counter() - start_time) * 1000)
