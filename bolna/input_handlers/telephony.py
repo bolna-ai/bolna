@@ -110,52 +110,51 @@ class TelephonyInputHandler(DefaultInputHandler):
         self.dtmf_digits += digit
         return False
 
+    async def _flush_audio_buffer(self, buffer, meta_info):
+        if buffer and meta_info is not None:
+            merged_audio = b"".join(buffer)
+            buffer.clear()
+            self.message_count = 0
+            await self.ingest_audio(merged_audio, meta_info)
+
     async def _listen(self):
         buffer = []
+        last_meta_info = None
         while True:
             try:
                 message = await self.websocket.receive_text()
 
                 packet = json.loads(message)
-                if packet["event"] == "start":
+                event = packet.get("event")
+                if event == "start":
                     await self.call_start(packet)
-                elif packet["event"] == "media":
+                elif event == "media":
                     media_data = packet["media"]
                     media_audio = base64.b64decode(media_data["payload"])
-                    media_ts = int(media_data["timestamp"])
+                    media_ts = int(media_data.get("timestamp") or 0)
 
-                    if "chunk" in packet["media"] or (
-                        "track" in packet["media"] and packet["media"]["track"] == "inbound"
-                    ):
+                    if "chunk" in media_data or ("track" in media_data and media_data["track"] == "inbound"):
                         meta_info = {
                             "io": self.io_provider,
                             "call_sid": self.call_sid,
                             "stream_sid": self.stream_sid,
-                            "sequence": self.input_types["audio"],
+                            "sequence": (self.input_types or {}).get("audio"),
                         }
-                        """
-                        if self.last_media_received + 20 < media_ts:
-                            bytes_to_fill = 8 * (media_ts - (self.last_media_received + 20))
-                            logger.info(f"Filling {bytes_to_fill} bytes of silence")
-                            #await self.ingest_audio(b"\xff" * bytes_to_fill, meta_info)
-                        """
                         self.last_media_received = media_ts
+                        last_meta_info = meta_info
                         buffer.append(media_audio)
                         self.message_count += 1
 
                         # Send 100 ms of audio to deepgram
                         if self.message_count == 10:
-                            merged_audio = b"".join(buffer)
-                            buffer = []
-                            await self.ingest_audio(merged_audio, meta_info)
-                            self.message_count = 0
+                            await self._flush_audio_buffer(buffer, meta_info)
                     else:
                         logger.info("Getting media elements but not inbound media")
 
-                elif packet["event"] == "mark" or packet["event"] == "playedStream":
+                elif event == "mark" or event == "playedStream":
                     self.process_mark_message(packet)
 
-                elif packet["event"] == "dtmf":
+                elif event == "dtmf":
                     digit = packet.get("dtmf", {}).get("digit", "")
                     logger.info(f"DTMF key pressed: '{digit}' | Accumulated: '{self.dtmf_digits}'")
                     if not digit:
@@ -168,8 +167,9 @@ class TelephonyInputHandler(DefaultInputHandler):
                             self.queues["dtmf"].put_nowait(self.dtmf_digits)
                         self.dtmf_digits = ""
 
-                elif packet["event"] == "stop":
+                elif event == "stop":
                     logger.info("call stopping")
+                    await self._flush_audio_buffer(buffer, last_meta_info)
                     self._end_input_stream("default")
                     break
 
@@ -183,9 +183,13 @@ class TelephonyInputHandler(DefaultInputHandler):
                         f"{self.io_provider} websocket disconnected abnormally: code={e.code}, "
                         f"reason={getattr(e, 'reason', None)}, stream_sid={self.stream_sid}, call_sid={self.call_sid}"
                     )
+                await self._flush_audio_buffer(buffer, last_meta_info)
+                self._end_input_stream("default")
+                break
 
             except Exception as e:
                 traceback.print_exc()
+                await self._flush_audio_buffer(buffer, last_meta_info)
                 self._end_input_stream("default")
                 logger.info(f"Exception in {self.io_provider} receiver reading events: {str(e)}")
                 break
