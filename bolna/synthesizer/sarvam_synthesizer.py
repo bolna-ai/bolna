@@ -109,6 +109,12 @@ class SarvamSynthesizer(StreamSynthesizer):
                 return sequence_id
         return None
 
+    def pending_flush_owner(self, socket):
+        """Sequence the next frames on `socket` belong to: Sarvam renders flushes in order, each up to its `final`."""
+        return next(
+            (sequence_id for flushed_socket, sequence_id in self.flushed_sequences if flushed_socket is socket), None
+        )
+
     def _process_audio_chunk(self, chunk):
         """WS chunk. Raw PCM after the stream header is one continuous stream, resampled as such;
         per-chunk resampling clicks at every chunk edge. Anything else converts on its own."""
@@ -177,6 +183,10 @@ class SarvamSynthesizer(StreamSynthesizer):
                 return
 
             await self._wait_for_ws()
+            # Retired while waiting for the socket: a flush now may get no final and hold up every later turn's audio.
+            if not self.should_synthesize_response(sequence_id):
+                logger.info(f"Not synthesizing: sequence_id {sequence_id} retired while waiting for the socket")
+                return
 
             if text != "":
                 try:
@@ -243,8 +253,13 @@ class SarvamSynthesizer(StreamSynthesizer):
                 data = json.loads(response)
 
                 if data.get("type") == "audio":
-                    chunk = base64.b64decode(data["data"]["audio"])
-                    yield chunk
+                    owner = self.pending_flush_owner(draining_ws)
+                    if owner is not None and not self.should_synthesize_response(owner):
+                        # A cut-off turn still renders up to its final; let through, its tail opens the next reply.
+                        logger.info(f"Dropping audio owed to retired seq={owner}")
+                    else:
+                        chunk = base64.b64decode(data["data"]["audio"])
+                        yield chunk
 
                 event_type = data.get("data", {}).get("event_type") or data.get("event_type")
                 if event_type == "final":
