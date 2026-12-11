@@ -28,7 +28,8 @@ logger = configure_logger(__name__)
 
 SARVAM_PRISM_MODEL = "sarvam/sarvam-prism"
 SARVAM_PRISM_API_BASE = "https://api.sarvam.ai"
-SARVAM_PRISM_TIMEOUT_S = 4.0
+# Well under the 6 s decide cap, so a timed-out turn still leaves the default judge room for a hedged reply.
+SARVAM_PRISM_TIMEOUT_S = 2.0
 
 
 # Decision thresholds on Prism's 0-1 answers.
@@ -160,7 +161,7 @@ SCRIPT_BLOCKS = [
     ("latin", 0x0041, 0x024F),
     *(("han", low, high) for low, high in HAN_CHARACTER_RANGES),
 ]
-# Devanagari and Latin are shared by several languages, so they map to none.
+# Devanagari and Latin are shared by several languages, so they map to none; Bengali also writes Assamese.
 SCRIPT_TO_LANG = {
     "bengali": "bn",
     "gujarati": "gu",
@@ -831,7 +832,7 @@ def _probability(choice: dict) -> float:
     return choice["probabilities"].get(choice["choice"], choice["confidence"])
 
 
-def _spoken_language(a: dict, transcript: str, profile: PrismProfile = INDIAN_PROFILE) -> tuple:
+def _spoken_language(a: dict, transcript: str, profile: PrismProfile = INDIAN_PROFILE, supported=()) -> tuple:
     """Prism's language answer, corrected by the English-frame check, the transcript's script and Hindi vs Marathi."""
     lang, lang_p = a["language"]["choice"], _probability(a["language"])
     script = script_of(transcript)
@@ -839,7 +840,8 @@ def _spoken_language(a: dict, transcript: str, profile: PrismProfile = INDIAN_PR
     if a.get("english_frame", 0) >= ENGLISH_FRAME_MIN:
         lang, lang_p = "en", a["english_frame"]
     elif lang in langs and lang != "en" and script in script_to_lang and langs[lang]["script"] != script:
-        lang = script_to_lang[script]
+        in_script = [code for code in supported if code in langs and langs[code]["script"] == script]
+        lang = in_script[0] if len(in_script) == 1 else script_to_lang[script]
     if lang in ("hi", "mr") and "hindi_or_marathi" in a:
         lang, lang_p = a["hindi_or_marathi"]["choice"], _probability(a["hindi_or_marathi"])
     return lang, lang_p
@@ -854,7 +856,7 @@ def decide_from_answers(
     supported = list(label_of)
     profile = profile_for(labels) or INDIAN_PROFILE
     langs = profile.langs
-    lang, lang_p = _spoken_language(a, transcript, profile)
+    lang, lang_p = _spoken_language(a, transcript, profile, supported)
     detected = label_of.get(lang, lang) if lang != "other" else ""
 
     def refused(code):
@@ -950,7 +952,7 @@ def decide_explicit_from_answers(
     label_of = {prism_code(label): label for label in labels}
     profile = profile_for(labels) or INDIAN_PROFILE
     langs = profile.langs
-    lang, lang_p = _spoken_language(a, transcript, profile)
+    lang, lang_p = _spoken_language(a, transcript, profile, list(label_of))
     heard = f"{transcript} {live_transcript or ''}"
 
     def refused(code):
@@ -1081,10 +1083,11 @@ class SarvamPrismLanguageSwitcher(LanguageSwitcher):
         return asyncio.create_task(_warm())
 
     async def _post(self, payload: dict) -> dict:
+        timeout_s = float(os.getenv("LANGUAGE_SWITCH_PRISM_TIMEOUT_S", str(SARVAM_PRISM_TIMEOUT_S)))
         async with self._http().post(
             f"{SARVAM_PRISM_API_BASE}/v2/systemone",
             json=criteria_as_text(payload),
-            timeout=aiohttp.ClientTimeout(total=SARVAM_PRISM_TIMEOUT_S),
+            timeout=aiohttp.ClientTimeout(total=timeout_s),
         ) as response:
             response.raise_for_status()
             return await response.json()
@@ -1197,7 +1200,8 @@ class SarvamPrismLanguageSwitcher(LanguageSwitcher):
 
     def _note_failure(self):
         self._consecutive_failures += 1
-        if self._consecutive_failures < RUNTIME_FALLBACK_AFTER:
+        # A default judge without credentials would fail every turn, so stay on Prism and let it recover.
+        if self._consecutive_failures < RUNTIME_FALLBACK_AFTER or not self._backup_judge().has_credentials:
             return
         logger.warning(
             f"SarvamPrismLanguageSwitcher: {self._consecutive_failures} consecutive failures on '{self.model}' — "

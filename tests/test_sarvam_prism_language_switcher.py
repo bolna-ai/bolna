@@ -1,12 +1,15 @@
 """Sarvam Prism language-switch judge: the questions and rules, the decide() path, the API call, fallback and
 selection."""
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from aiohttp import web
 
+from bolna.constants import LANGUAGE_SWITCH_DECIDE_TIMEOUT_S
 from bolna.helpers.sarvam_prism_language_switcher import (
     CHAT_ENGLISH_FRAME,
     CHAT_LANGUAGE_QUESTION,
@@ -15,6 +18,7 @@ from bolna.helpers.sarvam_prism_language_switcher import (
     MANDARIN_LANGS,
     MANDARIN_PROFILE,
     SARVAM_PRISM_MODEL,
+    SARVAM_PRISM_TIMEOUT_S,
     SarvamPrismLanguageSwitcher,
     build_prism_chat_request,
     build_prism_explicit_request,
@@ -239,6 +243,28 @@ CASES = [
         "",
         "ta",
         ["ta", "bn"],
+        _answers("hi"),
+        None,
+        "bn",
+        "speaking Bengali",
+    ),
+    (
+        "bengali-script-is-assamese-on-an-assamese-agent",
+        "মোৰ order কেতিয়া আহিব?",
+        "",
+        "en",
+        ["en", "as"],
+        _answers("hi"),
+        None,
+        "as",
+        "speaking Assamese",
+    ),
+    (
+        "bengali-script-stays-bengali-when-the-agent-has-both",
+        "আমার order কবে আসবে?",
+        "",
+        "en",
+        ["en", "as", "bn"],
         _answers("hi"),
         None,
         "bn",
@@ -825,6 +851,57 @@ async def test_a_prism_error_is_logged_with_its_type(monkeypatch):
         assert await switcher.decide_chat("mera RC kab aayega", "hi") is None
     errors = [c.kwargs["message"] for c in log.call_args_list if "error" in (c.kwargs["message"] or {})]
     assert errors == [{"error": "TimeoutError"}, {"error": "ClientError: unavailable"}]
+
+
+def test_prism_gives_up_in_time_for_the_default_judge_to_answer_inside_the_decide_cap():
+    # The default judge hedges at 1.8 s and its second reply takes ~1.4 s; the rest covers a cold client.
+    assert LANGUAGE_SWITCH_DECIDE_TIMEOUT_S - SARVAM_PRISM_TIMEOUT_S >= 4.0
+
+
+async def test_a_timed_out_prism_turn_is_still_decided_inside_the_decide_cap(monkeypatch):
+    release = asyncio.Event()
+
+    async def hang(request):
+        await release.wait()
+        return web.Response(text="{}")
+
+    app = web.Application()
+    app.router.add_post("/v2/systemone", hang)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    monkeypatch.setenv("LANGUAGE_SWITCH_PRISM_TIMEOUT_S", "0.2")
+    switcher = _switcher(monkeypatch)
+    llm = _backup_llm(monkeypatch)
+    api_base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+    try:
+        with patch(f"{MOD}.SARVAM_PRISM_API_BASE", api_base), patch(f"{BASE}.LiteLLM", return_value=llm):
+            with patch(REQUEST_LOG):
+                result = await asyncio.wait_for(switcher.decide("can you speak english", "", "hi"), timeout=1.0)
+    finally:
+        release.set()
+        await switcher.aclose()
+        await runner.cleanup()
+    assert result["target_language"] == "en"
+    assert llm.generate.await_count == 1
+
+
+async def test_prism_stays_on_when_the_default_judge_has_no_credentials(monkeypatch):
+    switcher = _switcher(monkeypatch)
+    monkeypatch.setenv("LANGUAGE_SWITCH_LLM", "anthropic/claude-haiku-4-5-20251001")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("LANGUAGE_SWITCH_LLM_API_KEY", raising=False)
+    keyless = MagicMock()
+    keyless.generate = AsyncMock(side_effect=Exception("no api key"))
+    switcher._post = AsyncMock(
+        side_effect=[aiohttp.ClientError("unavailable")] * 3 + [{"answers": _raw(_answers("en"))}]
+    )
+    with patch(f"{BASE}.LiteLLM", return_value=keyless), patch(REQUEST_LOG):
+        for _ in range(3):
+            assert await switcher.decide("can you speak english", "", "hi") is None
+        result = await switcher.decide("can you speak english", "", "hi")
+    assert switcher._post.await_count == 4
+    assert result["target_language"] == "en"
 
 
 async def test_usage_is_kept_per_model_when_the_default_judge_answers(monkeypatch):
