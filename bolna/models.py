@@ -56,6 +56,7 @@ from .constants import (
     SMALLEST_TTS_SPEED_MAX,
     SMALLEST_TTS_SPEED_MIN,
     TTS_AUDIO_SETTINGS,
+    TTS_CONTROL_EXCLUDED_MODEL_PREFIXES,
     TTS_CONTROL_MODEL_PREFIXES,
     TTS_CONTROL_MODELS,
     TTS_MODEL_CONTROL_LIMITS,
@@ -95,6 +96,9 @@ def validate_reasoning_effort_for_model(model: str, reasoning_effort: str) -> No
 def tts_control_applies(provider: str, key: str, model: Optional[str]) -> bool:
     """Whether `model` takes the `key` provider_config control; one not listed per model applies to all."""
     model = (model or "").lower()
+    excluded = TTS_CONTROL_EXCLUDED_MODEL_PREFIXES.get(provider, {}).get(key)
+    if excluded is not None and model.startswith(excluded):
+        return False
     models = TTS_CONTROL_MODELS.get(provider, {}).get(key)
     prefixes = TTS_CONTROL_MODEL_PREFIXES.get(provider, {}).get(key)
     if models is None and prefixes is None:

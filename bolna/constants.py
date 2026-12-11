@@ -521,6 +521,13 @@ TTS_CONTROL_MODEL_PREFIXES = {
     SynthesizerProvider.DEEPGRAM: {"speed": ("aura-2",)},
     SynthesizerProvider.ELEVENLABS: {"clone_strength": ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES},
 }
+# Controls a model family's synthesizer never sends: ElevenlabsV3Synthesizer sends only stability and clone_strength.
+TTS_CONTROL_EXCLUDED_MODEL_PREFIXES = {
+    SynthesizerProvider.ELEVENLABS: {
+        "speed": ELEVENLABS_DIALOGUE_MODEL_PREFIXES,
+        "similarity_boost": ELEVENLABS_DIALOGUE_MODEL_PREFIXES,
+    },
+}
 TTS_MODEL_CONTROL_LIMITS = {
     SynthesizerProvider.SARVAM: {
         "bulbul:v3": {"speed": (0.5, 2.0)},
