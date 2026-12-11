@@ -11,7 +11,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidStatus, ConnectionClosed
 
 from .base_transcriber import BaseTranscriber
-from bolna.helpers.asr_keywords import keyword_entries
+from bolna.helpers.asr_keywords import keyword_entries, keyword_terms
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, resolve_deepgram_mip_opt_out, timestamp_ms
@@ -85,13 +85,14 @@ class DeepgramTranscriber(BaseTranscriber):
                 self.api_url += "&mip_opt_out=true"
             self.session = aiohttp.ClientSession()
             if self.keywords is not None:
-                keyword_list = [quote(entry) for entry in keyword_entries(self.keywords)]
-                if keyword_list:
-                    if self.model.startswith("nova-3"):
-                        keyword_string = "&keyterm=" + "&keyterm=".join(keyword_list)
-                    else:
-                        keyword_string = "&keywords=" + "&keywords=".join(keyword_list)
-                    self.api_url = f"{self.api_url}{keyword_string}"
+                if self.model.startswith("nova-3"):
+                    kw_list = [quote(term) for term in keyword_terms(self.keywords)]
+                    if kw_list:
+                        self.api_url += "&keyterm=" + "&keyterm=".join(kw_list)
+                else:
+                    kw_list = [quote(entry) for entry in keyword_entries(self.keywords)]
+                    if kw_list:
+                        self.api_url += "&keywords=" + "&keywords=".join(kw_list)
         self.audio_submitted = False
         self.audio_submission_time = None
         self.num_frames = 0
@@ -216,12 +217,14 @@ class DeepgramTranscriber(BaseTranscriber):
         websocket_url = websocket_api + urlencode(dg_params)
 
         if self.keywords:
-            keyword_list = [quote(entry) for entry in keyword_entries(self.keywords)]
-            if keyword_list:
-                if self.model.startswith("nova-3"):
-                    websocket_url += "&keyterm=" + "&keyterm=".join(keyword_list)
-                else:
-                    websocket_url += "&keywords=" + "&keywords=".join(keyword_list)
+            if self.model.startswith("nova-3"):
+                kw_list = [quote(term) for term in keyword_terms(self.keywords)]
+                if kw_list:
+                    websocket_url += "&keyterm=" + "&keyterm=".join(kw_list)
+            else:
+                kw_list = [quote(entry) for entry in keyword_entries(self.keywords)]
+                if kw_list:
+                    websocket_url += "&keywords=" + "&keywords=".join(kw_list)
 
         return websocket_url
 
@@ -259,9 +262,9 @@ class DeepgramTranscriber(BaseTranscriber):
             self.audio_frame_duration = 0.0
 
         if self.keywords:
-            keyword_list = keyword_entries(self.keywords)
-            if keyword_list:
-                dg_params["keyterm"] = keyword_list
+            kw_list = keyword_terms(self.keywords)
+            if kw_list:
+                dg_params["keyterm"] = kw_list
 
         if self.is_flux_multi:
             hints = self._resolve_language_hints()
