@@ -486,6 +486,11 @@ class TaskManager(BaseManager):
     # so the loop would exit and the caller would hear nothing at all.
     lid_playback_gate = None
 
+    # Read by the DTMF loop on every key press, so class-level like lid_playback_gate above.
+    function_call_in_flight = False
+    DTMF_TOOL_CALL_WAIT_S = 30.0
+    DTMF_TOOL_CALL_POLL_S = 0.1
+
     def __init__(
         self,
         assistant_name,
@@ -3881,6 +3886,23 @@ class TaskManager(BaseManager):
                 pass
         return
 
+    async def _wait_for_tool_call_to_settle(self) -> None:
+        """Hold until no tool call is in flight, bounded by DTMF_TOOL_CALL_WAIT_S.
+
+        Past the bound the API request (10s timeout in trigger_api) has returned and its result is in
+        history, so delivering the digits can only cut the follow-up reply short, never repeat the call.
+        The interruptible goodbye is exempt, as for speech: its result is already recorded.
+        """
+        deadline = time.monotonic() + self.DTMF_TOOL_CALL_WAIT_S
+        held = False
+        while self.function_call_in_flight and self._hangup_interruptible_window is not True:
+            if self.conversation_ended or time.monotonic() >= deadline:
+                break
+            if not held:
+                logger.info("Tool call in flight; holding DTMF until it settles")
+                held = True
+            await asyncio.sleep(self.DTMF_TOOL_CALL_POLL_S)
+
     async def inject_digits_to_conversation(self) -> None:
         while True:
             try:
@@ -3890,6 +3912,11 @@ class TaskManager(BaseManager):
                 _dtmf_ts = round(time.time() * 1000 - self.conversation_start_init_ts, 2)
                 for _digit in dtmf_digits:
                     self.dtmf_events.append({"digit": _digit, "ts_ms": _dtmf_ts})
+
+                # Same guard as speech: starting a turn now would cancel the tool call before its result
+                # is recorded, so the LLM re-issues it and the side effect (a booking, a charge) runs twice.
+                # Speech can't be held back, but digits can: they are delivered once the call settles.
+                await self._wait_for_tool_call_to_settle()
 
                 # A key press cannot cut a goodbye that speech is not allowed to interrupt.
                 if (self.hangup_triggered or self._end_call_in_progress) and (
