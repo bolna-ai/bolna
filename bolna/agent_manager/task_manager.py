@@ -8641,7 +8641,9 @@ class TaskManager(BaseManager):
         del self._response_captures[meta_info["sequence_id"]]
         if capture.chunks:
             seconds = sum(wire_seconds(audio, capture.wire_format == "mulaw") for audio, _ in capture.chunks)
-            self.tts_response_cache.finish_capture(capture, seconds)
+            finished_for = meta_info.get("turn_audio_complete_for")
+            provider_finished = finished_for is not None and finished_for == meta_info["sequence_id"]
+            self.tts_response_cache.finish_capture(capture, seconds, provider_finished)
 
     def __language_directive(self, label: str) -> str:
         """The one standing language order, installed at setup and on every switch."""
