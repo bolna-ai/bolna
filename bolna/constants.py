@@ -222,6 +222,11 @@ CACHED_SINGLE_MARK_CATEGORIES = ("static_node",)
 BEDROCK_DEFAULT_BASE_URL = "https://bedrock-runtime.ap-south-1.amazonaws.com/openai/v1"
 BEDROCK_MODEL_IDS = {"gpt-5.6-luna": "in.openai.gpt-5.6-luna"}
 
+# FunASR / SenseVoice self-hosted STT (remote server; weights are not bundled in Bolna)
+FUNASR_DEFAULT_HTTP_URL = "http://127.0.0.1:8000"
+FUNASR_DEFAULT_WS_URL = "ws://127.0.0.1:10095"
+FUNASR_DEFAULT_CHUNK_SIZE = [5, 10, 5]
+
 # Model prefixes
 GPT5_MODEL_PREFIX = "gpt-5"
 GPT5_4_MODEL_PREFIX = "gpt-5.4"
