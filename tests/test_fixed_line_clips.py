@@ -150,14 +150,55 @@ async def test_a_failed_or_implausible_render_is_not_stored(storage, render):
     tm._TaskManager__enqueue_chunk.assert_not_called()
 
 
-async def test_a_failing_store_stays_off_the_call(storage):
+async def test_a_failing_store_stays_off_the_call_and_keeps_the_take_in_this_process(storage):
     tm = _tm()
     storage.store.side_effect = RuntimeError("s3 down")
 
     assert await _play(tm) is False
     await _settle()
 
+    assert await _play(tm) is True
+
+
+async def test_a_line_another_process_stored_first_plays_that_take(storage):
+    tm = _tm()
+    stored_take = MULAW_CLIP[::-1]
+    storage.store.return_value = False
+    storage.get.side_effect = [None, stored_take]
+
     assert await _play(tm) is False
+    await _settle()
+
+    assert await _play(tm) is True
+    assert _played(tm)[0] == stored_take
+
+
+async def test_a_line_still_being_stored_by_another_process_plays_the_take_that_lands(storage):
+    tm = _tm()
+    stored_take = MULAW_CLIP[::-1]
+    storage.store.return_value = None
+    storage.get.side_effect = [None, stored_take]
+
+    assert await _play(tm) is False
+    await _settle()
+    assert await _play(tm) is False, "spoken live while the other write lands"
+    await _settle()
+
+    assert await _play(tm) is True
+    assert _played(tm)[0] == stored_take
+    tm.tools["synthesizer"].synthesize_telephony_clip.assert_awaited_once()
+
+
+async def test_a_lost_race_with_unreadable_storage_plays_this_take_without_rendering_again(storage):
+    tm = _tm()
+    storage.store.return_value = False
+
+    assert await _play(tm) is False
+    await _settle()
+
+    assert await _play(tm) is True
+    assert _played(tm)[0] == MULAW_CLIP
+    tm.tools["synthesizer"].synthesize_telephony_clip.assert_awaited_once()
 
 
 async def test_a_slow_store_never_holds_up_the_line(storage):
@@ -266,6 +307,9 @@ def test_template_detection():
 async def test_clips_round_trip_through_local_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(utils, "PREPROCESS_DIR", str(tmp_path))
 
-    await utils.store_raw_audio_bytes(MULAW_CLIP, "abc", agent_name="agent", audio_format="mulaw", local=True)
+    assert await utils.store_raw_audio_bytes(MULAW_CLIP, "abc", agent_name="agent", audio_format="mulaw", local=True)
+    assert not await utils.store_raw_audio_bytes(
+        b"\x00" * 800, "abc", agent_name="agent", audio_format="mulaw", local=True
+    )
 
     assert await utils.get_raw_audio_bytes("abc", "agent", "mulaw", local=True) == MULAW_CLIP
