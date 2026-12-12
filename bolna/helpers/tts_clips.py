@@ -40,8 +40,9 @@ def remember_clip(key, clip):
     _clips[key] = clip
     _clip_bytes += len(clip)
     while _clip_bytes > CLIP_MEMORY_BYTES and len(_clips) > 1:
-        _, evicted = _clips.popitem(last=False)
+        evicted_key, evicted = _clips.popitem(last=False)
         _clip_bytes -= len(evicted)
+        logger.info(f"Evicted clip {evicted_key} ({len(evicted)} bytes) to keep clip memory under {CLIP_MEMORY_BYTES}")
 
 
 def wire_seconds(audio, mulaw_wire):

@@ -96,6 +96,7 @@ class TtsResponseCache:
         """A stored reply's (audio_format, chunks) when this process holds it; otherwise load it in the background, None."""
         blob = recall_clip(object_key)
         if blob is None:
+            logger.info(f"Reply clip {object_key} is not in this process yet, synthesizing live")
             self._load(object_key)
             return None
         try:
@@ -115,9 +116,12 @@ class TtsResponseCache:
 
     async def _load_clip(self, object_key):
         try:
+            started = time.perf_counter()
             blob = await self._read(object_key)
             if blob and decode_clip(blob)[1]:
                 remember_clip(object_key, blob)
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                logger.info(f"Loaded reply clip {object_key} in {elapsed_ms:.0f} ms ({len(blob)} bytes)")
         except Exception as e:
             logger.error(f"Could not load reply clip {object_key}: {e}")
         finally:
@@ -161,8 +165,13 @@ class TtsResponseCache:
     async def _load_manifest(self, prefix, manifest):
         try:
             cutoff = time.time() - self.max_age_s
-            manifest.keys = {key for key, modified in await self._list(prefix) if modified >= cutoff}
-            logger.info(f"Loaded {len(manifest.keys)} reply clips under {prefix}")
+            started = time.perf_counter()
+            listed = await self._list(prefix)
+            manifest.keys = {key for key, modified in listed if modified >= cutoff}
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            logger.info(
+                f"Loaded {len(manifest.keys)} of {len(listed)} reply clips under {prefix} in {elapsed_ms:.0f} ms"
+            )
         except Exception as e:
             logger.error(f"Could not list reply clips under {prefix}: {e}")
         finally:
