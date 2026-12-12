@@ -28,13 +28,13 @@ def _params(url):
 def test_nova3_ws_keyterm_strips_weight():
     t = _make("nova-3-general", keywords="bolna:2, account number:3")
     p = _params(t._get_nova_ws_url())
-    assert sorted(p["keyterm"]) == ["account%20number", "bolna"]
+    assert sorted(p["keyterm"]) == ["account number", "bolna"]
 
 
 def test_nova2_ws_keywords_keeps_weight():
     t = _make("nova-2-general", keywords="bolna:2")
     p = _params(t._get_nova_ws_url())
-    assert p["keywords"] == ["bolna%3A2"]
+    assert p["keywords"] == ["bolna:2"]
 
 
 def test_flux_keyterm_strips_weight():
@@ -44,7 +44,7 @@ def test_flux_keyterm_strips_weight():
     assert "3:30 pm" in p["keyterm"]
 
 
-def test_nova3_nonstreaming_keyterm_strips_weight():
+async def test_nova3_nonstreaming_keyterm_strips_weight():
     t = DeepgramTranscriber(
         telephony_provider="twilio",
         model="nova-3-general",
