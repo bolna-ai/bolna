@@ -302,7 +302,9 @@ class AzureLLM(OpenAICompatibleLLM):
             "stream_options": {"include_usage": True},
         }
 
-        if not is_reasoning_model(self.model_family):
+        if is_reasoning_model(self.model_family):
+            model_args.pop("temperature", None)
+        else:
             model_args["stop"] = ["User:"]
 
         if self.trigger_function_call:
