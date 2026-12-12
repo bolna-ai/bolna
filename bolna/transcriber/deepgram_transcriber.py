@@ -11,7 +11,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidStatus, ConnectionClosed
 
 from .base_transcriber import BaseTranscriber
-from bolna.helpers.asr_keywords import keyword_entries
+from bolna.helpers.asr_keywords import keyword_entries, keyword_terms
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, resolve_deepgram_mip_opt_out, timestamp_ms
@@ -90,13 +90,7 @@ class DeepgramTranscriber(BaseTranscriber):
                 self.api_url += "&mip_opt_out=true"
             self.session = aiohttp.ClientSession()
             if self.keywords is not None:
-                keyword_list = [quote(entry) for entry in keyword_entries(self.keywords)]
-                if keyword_list:
-                    if self.model.startswith("nova-3"):
-                        keyword_string = "&keyterm=" + "&keyterm=".join(keyword_list)
-                    else:
-                        keyword_string = "&keywords=" + "&keywords=".join(keyword_list)
-                    self.api_url = f"{self.api_url}{keyword_string}"
+                self.api_url += self._keyword_query()
         self.audio_submitted = False
         self.audio_submission_time = None
         self.num_frames = 0
@@ -221,14 +215,17 @@ class DeepgramTranscriber(BaseTranscriber):
         websocket_url = websocket_api + urlencode(dg_params)
 
         if self.keywords:
-            keyword_list = [quote(entry) for entry in keyword_entries(self.keywords)]
-            if keyword_list:
-                if self.model.startswith("nova-3"):
-                    websocket_url += "&keyterm=" + "&keyterm=".join(keyword_list)
-                else:
-                    websocket_url += "&keywords=" + "&keywords=".join(keyword_list)
+            websocket_url += self._keyword_query()
 
         return websocket_url
+
+    def _keyword_query(self):
+        """Nova-3 keyterm takes plain terms, so `bolna:2` loses its weight; Nova-2 keywords keep it."""
+        if self.model.startswith("nova-3"):
+            param, values = "keyterm", keyword_terms(self.keywords)
+        else:
+            param, values = "keywords", keyword_entries(self.keywords)
+        return "".join(f"&{param}={quote(value)}" for value in values)
 
     def _get_flux_ws_url(self):
         dg_params = {
@@ -264,7 +261,8 @@ class DeepgramTranscriber(BaseTranscriber):
             self.audio_frame_duration = 0.0
 
         if self.keywords:
-            keyword_list = keyword_entries(self.keywords)
+            # Flux keyterm takes plain terms, without the `:weight` Nova-2 keywords accept.
+            keyword_list = keyword_terms(self.keywords)
             if keyword_list:
                 dg_params["keyterm"] = keyword_list
 
