@@ -94,6 +94,35 @@ async def test_a_failure_mid_turn_has_the_fallback_speak_the_whole_turn_again():
     await pool.cleanup()
 
 
+async def test_a_fallback_speaks_the_detected_language_when_replaying_the_open_turn():
+    class LanguageAwareSynth(FakeSynth):
+        def __init__(self):
+            super().__init__("bulbul:v3")
+            self.language = "en-IN"
+            self.pushed_languages = []
+
+        async def set_target_language(self, language):
+            self.language = language
+
+        async def push(self, message):
+            self.pushed_languages.append(self.language)
+            await super().push(message)
+
+    primary, backup = FakeSynth("sonic-3"), LanguageAwareSynth()
+    pool, _ = await started_pool(primary, backup)
+    stream = pool.generate()
+
+    try:
+        await pool.set_target_language("hi-IN")
+        primary.fail(RuntimeError("socket dropped"))
+        await pool.push(text("Namaste."))
+
+        assert await next_audio(pool, stream) == b"bulbul:v3:Namaste."
+        assert backup.pushed_languages == ["hi-IN"]
+    finally:
+        await pool.cleanup()
+
+
 async def test_a_finished_turn_is_not_spoken_again_by_the_fallback():
     primary, backup = FakeSynth("sonic-3"), FakeSynth("bulbul:v3")
     pool, _ = await started_pool(primary, backup)
