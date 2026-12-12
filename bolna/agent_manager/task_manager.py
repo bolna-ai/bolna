@@ -4709,7 +4709,6 @@ class TaskManager(BaseManager):
             error=response.get("error"),
         )
         function_response = str(response.get("body"))
-        get_res_keys, get_res_values = await computed_api_response(function_response)
 
         # Merge API response data into context_data for routing decisions
         if self.__is_graph_agent():
@@ -4728,16 +4727,23 @@ class TaskManager(BaseManager):
                     logger.info(f"Merged API response into context_data: {list(response_data.keys())}")
             except (json.JSONDecodeError, TypeError) as e:
                 logger.debug(f"Could not parse API response as JSON for context merge: {e}")
-        if called_fun.startswith("check_availability_of_slots") and (
-            not get_res_values or (len(get_res_values) == 1 and len(get_res_values[0]) == 0)
-        ):
-            set_response_prompt = []
-        elif called_fun.startswith("book_appointment") and "id" not in get_res_keys:
-            if get_res_values and get_res_values[0] == "no_available_users_found_error":
+        is_booking = called_fun.startswith("book_appointment")
+        booking_outcome_unknown = is_booking and response.get("error") is not None
+        if is_booking or called_fun.startswith("check_availability_of_slots"):
+            status_code = response.get("status_code")
+            keys, values = await computed_api_response(function_response) if is_booking else (None, None)
+            if status_code == 204:
+                function_response = "API request succeeded (HTTP 204) and returned no content."
+            elif keys and "id" not in keys and values and values[0] == "no_available_users_found_error":
                 function_response = "Sorry, the host isn't available at this time. Are you available at any other time?"
-            set_response_prompt = []
-        else:
-            set_response_prompt = function_response
+            elif status_code is not None and not 200 <= status_code < 300:
+                detail = function_response or "No response content."
+                function_response = f"API request returned HTTP {status_code}: {detail}"
+            elif booking_outcome_unknown:
+                function_response = (
+                    "The booking outcome is unknown because the API request did not complete. "
+                    "Do not retry automatically."
+                )
 
         textual_response = resp.get("textual_response", None)
         self.conversation_history.attach_tool_calls_to_turn(turn_id, resp["model_response"])
@@ -4770,6 +4776,11 @@ class TaskManager(BaseManager):
         if not called_fun.startswith("transfer_call"):
             should_bypass_synth = meta_info.get("bypass_synth", False)
         followup_meta_info = self._spawn_followup_meta_info(meta_info)
+        if booking_outcome_unknown:
+            followup_meta_info["_unconfirmed_booking_tools"] = (
+                *followup_meta_info.get("_unconfirmed_booking_tools", ()),
+                called_fun,
+            )
         await self.generate_followup(
             messages,
             followup_meta_info,
@@ -5225,7 +5236,20 @@ class TaskManager(BaseManager):
                 if llm_message.reasoning_content is not None:
                     actual_reasoning_content = llm_message.reasoning_content
 
-                if trigger_function_call:
+                booking_retry_blocked = trigger_function_call and data.called_fun in meta_info.get(
+                    "_unconfirmed_booking_tools", ()
+                )
+                if booking_retry_blocked:
+                    # Pair the rejected call with a result so provider history stays valid.
+                    self.conversation_history.attach_tool_calls_to_turn(meta_info.get("turn_id"), data.model_response)
+                    self.conversation_history.append_tool_result(
+                        data.tool_call_id, "Booking was not retried because the previous outcome is unknown."
+                    )
+                    messages = self.conversation_history.get_copy()
+                    data = "I couldn't confirm whether your booking went through. Please check before trying again."
+                    function_tool = ""
+                    end_of_llm_stream = True
+                elif trigger_function_call:
                     self.function_call_in_flight = True  # so a parallel LID switch won't truncate it
                     # model_extra is the model-produced arguments; the declared fields carry the
                     # tool's api_token, its auth headers and the whole conversation history.
@@ -5352,6 +5376,8 @@ class TaskManager(BaseManager):
                             self.conversation_history.sync_interim(messages)
 
                     await self._handle_llm_output(next_step, text_chunk, should_bypass_synth, meta_info)
+                if booking_retry_blocked:
+                    break
         except BolnaComponentError:
             raise
         except Exception as e:
