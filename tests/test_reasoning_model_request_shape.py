@@ -81,9 +81,9 @@ class TestChatCompletions:
 
         assert "stop" not in create.call_args.kwargs
 
-    @pytest.mark.parametrize("model", REASONING_MODEL_IDS)
+    @pytest.mark.parametrize("model", [m for m, e in REASONING_MODELS if e != "none"])
     async def test_temperature_is_dropped_from_chat(self, model):
-        """gpt-5 family rejects temperature != 1 on chat completions; it must be omitted."""
+        """Reasoning models with active effort reject temperature != 1; it must be omitted."""
         llm = _openai_llm(model)
         create = _capture_chat_kwargs(llm)
 
@@ -92,6 +92,18 @@ class TestChatCompletions:
                 pass
 
         assert "temperature" not in create.call_args.kwargs
+
+    @pytest.mark.parametrize("model", [m for m, e in REASONING_MODELS if e == "none"])
+    async def test_temperature_preserved_at_effort_none(self, model):
+        """effort=none disables reasoning; the model accepts temperature normally."""
+        llm = _openai_llm(model)
+        create = _capture_chat_kwargs(llm)
+
+        with pytest.raises(RuntimeError):
+            async for _ in llm._generate_stream_chat([{"role": "user", "content": "hi"}]):
+                pass
+
+        assert "temperature" in create.call_args.kwargs
 
     async def test_a_non_reasoning_model_still_gets_stop(self):
         llm = _openai_llm("gpt-4.1-mini")
@@ -137,7 +149,7 @@ class TestAzureDeployments:
         assert llm.model_args["max_completion_tokens"] == 150
         assert llm.model_args["reasoning_effort"] == expected
 
-    @pytest.mark.parametrize("model", REASONING_MODEL_IDS)
+    @pytest.mark.parametrize("model", [m for m, e in REASONING_MODELS if e != "none"])
     async def test_azure_chat_drops_temperature(self, model):
         with patch("bolna.llms.azure_llm.AsyncAzureOpenAI"):
             llm = AzureLLM(
@@ -156,3 +168,23 @@ class TestAzureDeployments:
                 pass
 
         assert "temperature" not in llm.async_client.chat.completions.create.call_args.kwargs
+
+    @pytest.mark.parametrize("model", [m for m, e in REASONING_MODELS if e == "none"])
+    async def test_azure_chat_preserves_temperature_at_effort_none(self, model):
+        with patch("bolna.llms.azure_llm.AsyncAzureOpenAI"):
+            llm = AzureLLM(
+                model=f"azure/ptu-{model}",
+                max_tokens=150,
+                temperature=0.2,
+                llm_key="test-key",
+                api_version="2026-01-01",
+                base_url="https://example.openai.azure.com",
+            )
+        llm.async_client = MagicMock()
+        llm.async_client.chat.completions.create = AsyncMock(side_effect=RuntimeError("stop"))
+
+        with pytest.raises(RuntimeError):
+            async for _ in llm._generate_stream_chat([{"role": "user", "content": "hi"}]):
+                pass
+
+        assert "temperature" in llm.async_client.chat.completions.create.call_args.kwargs

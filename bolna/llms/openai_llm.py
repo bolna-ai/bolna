@@ -351,7 +351,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
         }
 
         if is_reasoning_model(self.model_family):
-            model_args.pop("temperature", None)
+            if self.model_args.get("reasoning_effort") != "none":
+                model_args.pop("temperature", None)
         else:
             model_args["stop"] = ["User:"]
 
