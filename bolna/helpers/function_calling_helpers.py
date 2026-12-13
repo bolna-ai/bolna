@@ -406,6 +406,22 @@ def substitute_var_markers(obj, values):
         return obj  # Primitives returned as-is
 
 
+# A %(name)s placeholder, with any conversion the % operator accepts, or an escaped %%.
+_LEGACY_PLACEHOLDER = re.compile(r"%(?:\(([^)]*)\)([#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa])|%)")
+
+
+def _fill_legacy_placeholders(template, values):
+    # The % operator rejects any other "%" in the template ("10% off", "%20", "%Y-%m-%d"), which failed
+    # the whole call; those are now left as written. Placeholders and %% resolve exactly as before.
+    def fill(match):
+        name, conversion = match.groups()
+        if name is None:
+            return "%"
+        return ("%" + conversion) % (values[name],)
+
+    return _LEGACY_PLACEHOLDER.sub(fill, template)
+
+
 def prepare_api_request(param, api_token, headers_data, **kwargs):
     request_body, api_params = None, None
     if param:
@@ -424,7 +440,7 @@ def prepare_api_request(param, api_token, headers_data, **kwargs):
             # but JSON requires double quotes for valid JSON output
             json_kwargs = {k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in kwargs.items()}
 
-            request_body = param % json_kwargs
+            request_body = _fill_legacy_placeholders(param, json_kwargs)
             api_params = json.loads(request_body)
 
     headers = {"Content-Type": "application/json"}
