@@ -1,11 +1,66 @@
+import os
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import httpx
 
+from bolna.constants import LLM_VENDOR_ENDPOINTS
 from bolna.helpers.function_calling_helpers import guarded_transport
+from bolna.helpers.logger_config import configure_logger
+
+logger = configure_logger(__name__)
 
 _pool: dict[tuple, httpx.AsyncClient] = {}
 _lock = threading.Lock()
+
+# host -> (provider, env var holding the platform key), for every vendor in LLM_VENDOR_ENDPOINTS.
+_VENDOR_HOSTS = {
+    urlparse(url).hostname: (provider, key_env) for provider, (url, key_env) in LLM_VENDOR_ENDPOINTS.items()
+}
+
+
+@dataclass(frozen=True, slots=True)
+class VendorResponse:
+    """One HTTP response from a vendor in LLM_VENDOR_ENDPOINTS. Each attempt the SDK retries is its own response."""
+
+    provider: str
+    path: str
+    status: int
+    platform_key: bool  # sent with the key in the vendor's env var, not a customer's
+
+
+_vendor_response_listener: Callable[[VendorResponse], None] | None = None
+
+
+def set_vendor_response_listener(listener: Callable[[VendorResponse], None] | None) -> None:
+    """Pass every vendor response on the shared clients to `listener`. It runs on the request path: it must not block."""
+    global _vendor_response_listener
+    _vendor_response_listener = listener
+
+
+def _sent_platform_key(request: httpx.Request, key_env: str) -> bool:
+    key = os.getenv(key_env)
+    bearer = request.headers.get("authorization", "").removeprefix("Bearer ")
+    return bool(key) and key in (request.headers.get("api-subscription-key"), bearer)
+
+
+async def _report_vendor_response(response: httpx.Response) -> None:
+    listener = _vendor_response_listener
+    vendor = _VENDOR_HOSTS.get(response.request.url.host)
+    if listener is None or vendor is None:
+        return
+    provider, key_env = vendor
+    platform_key = _sent_platform_key(response.request, key_env)
+    try:
+        listener(VendorResponse(provider, response.request.url.path, response.status_code, platform_key))
+    except Exception:
+        # The listener belongs to the host process; its failure must never fail the LLM request.
+        logger.exception("Vendor response listener failed")
+
+
+_EVENT_HOOKS = {"response": [_report_vendor_response]}
 
 
 def get_shared_http_client(base_url: str | None = None, http2: bool = True, guarded: bool = False) -> httpx.AsyncClient:
@@ -20,9 +75,9 @@ def get_shared_http_client(base_url: str | None = None, http2: bool = True, guar
                 timeout = httpx.Timeout(600.0, connect=10.0)
                 if guarded:
                     transport = guarded_transport(limits=limits, http2=http2)
-                    client = httpx.AsyncClient(timeout=timeout, transport=transport)
+                    client = httpx.AsyncClient(timeout=timeout, transport=transport, event_hooks=_EVENT_HOOKS)
                 else:
-                    client = httpx.AsyncClient(limits=limits, timeout=timeout, http2=http2)
+                    client = httpx.AsyncClient(limits=limits, timeout=timeout, http2=http2, event_hooks=_EVENT_HOOKS)
                 _pool[key] = client
     return client
 
