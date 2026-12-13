@@ -19,9 +19,7 @@ async def test_async_observer_task_is_retained():
 
     var.value = True
 
-    assert len(var._background_tasks) > 0, (
-        "task must be retained in _background_tasks to prevent GC"
-    )
+    assert len(var._background_tasks) > 0, "task must be retained in _background_tasks to prevent GC"
 
     await asyncio.sleep(0.05)
 
