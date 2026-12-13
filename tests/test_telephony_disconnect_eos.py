@@ -55,12 +55,11 @@ async def test_disconnect_emits_eos_and_breaks():
     with patch.object(handler, "call_start", new_callable=AsyncMock):
         with patch.object(handler, "_end_input_stream") as mock_eos:
             task = asyncio.create_task(handler._listen())
-            await asyncio.sleep(0.1)
-            task.cancel()
             try:
-                await task
-            except asyncio.CancelledError:
-                pass
+                await asyncio.wait_for(task, timeout=2.0)
+            except asyncio.TimeoutError:
+                task.cancel()
+                pytest.fail("_listen() did not break after WebSocketDisconnect")
 
             mock_eos.assert_called_once_with("default")
 
@@ -71,11 +70,10 @@ async def test_abnormal_disconnect_also_emits_eos():
     handler, _ = _build_handler(messages)
     with patch.object(handler, "_end_input_stream") as mock_eos:
         task = asyncio.create_task(handler._listen())
-        await asyncio.sleep(0.1)
-        task.cancel()
         try:
-            await task
-        except asyncio.CancelledError:
-            pass
+            await asyncio.wait_for(task, timeout=2.0)
+        except asyncio.TimeoutError:
+            task.cancel()
+            pytest.fail("_listen() did not break after WebSocketDisconnect")
 
         mock_eos.assert_called_once_with("default")
