@@ -35,7 +35,8 @@ def script_decision(message: str, labels: list, active_label: str) -> dict | Non
         return None
     if any(names_language(message, jev_code(other), profile.langs) for other in labels if other != label):
         return None
-    substantive = spoken_word_count(message.strip()) >= SCRIPT_DECISION_MIN_WORDS
+    # Treat line breaks and tabs in typed messages like spaces for the word threshold.
+    substantive = spoken_word_count(" ".join(message.split())) >= SCRIPT_DECISION_MIN_WORDS
     target = label if substantive and label != active_label else None
     return {
         "detected_language": label,

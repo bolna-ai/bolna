@@ -371,6 +371,9 @@ def test_text_chat_setup_builds_the_chat_judge(monkeypatch):
     [
         ("என் RC எப்போ வரும்", ["hi", "en", "ta"], "hi", "ta", "ta"),
         ("నా RC ఎప్పుడు వస్తుంది", ["en", "te"], "te", "te", None),
+        ("వివరాలు చెప్పండి", ["en", "te"], "en", "te", "te"),
+        ("వివరాలు\nచెప్పండి", ["en", "te"], "en", "te", "te"),
+        ("వివరాలు\tచెప్పండి", ["en", "te"], "en", "te", "te"),
         ("ମୋର RC କେବେ ଆସିବ", ["en", "od"], "en", "od", "od"),
         ("我的订单什么时候到", ["en", "zh"], "en", "zh", "zh"),
         # One word says how the customer writes, but is too little to move the chat.
