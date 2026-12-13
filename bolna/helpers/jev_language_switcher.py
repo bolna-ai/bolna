@@ -258,6 +258,93 @@ ENGLISH_FRAME = {
     },
 }
 
+# Chat: a customer's typed message, where Indian languages are mostly written in English letters, with short forms.
+CHAT_TELLTALE = {
+    "hi": "kab, kya, kyu, kaise, kitna, kahan, aayega, milega, chahiye, karo, batao, h (hai), nhi / nai, mera, aapka",
+    "mr": "kadhi, kay, ka, kasa, kiti, kuthe, yeil, milel, pahije, kara, sanga, aahe, nahi, majha, tumcha, ajun",
+    "gu": "kyare, shu, kem, ketlu, kya, aavshe, malshe, joie, karo, kaho, chhe, nathi, maru, tamaru, haju",
+    "pa": "kado, ki, kiven, kinna, kithe, aauga, milega, chahida, karo, dasso, hai, nahin, mera, tuhada, hale",
+    "bn": "kobe, ki, keno, kemon, koto, kothay, asbe, pabo, lagbe, korun, bolun, ache, na, amar, apnar, ekhono",
+    "or": "kebe, kana, kahinki, kemiti, kete, kouthi, asiba, miliba, darkar, karantu, kuhantu, achhi, mora, apananka",
+    "kn": "yavaga, yenu, yaake, hege, eshtu, elli, barutte, sigutte, beku, maadi, heli, ide, illa, nanna, nimma, innu",
+    "ta": "eppo, eppadi, enna, yen, evlo, enga, varum, kidaikum, venum, pannunga, sollunga, irukku, illa, unga, innum",
+    "te": "eppudu, enti, enduku, ela, entha, ekkada, vastundi, dorukutundi, kavali, cheyyandi, cheppandi, ledu, inka",
+    "ml": "eppol, enthu, enthinu, engane, ethra, evide, varum, kittum, venam, cheyyu, parayu, undu, illa, ente, ippozhum",
+}
+CHAT_LANGUAGE_QUESTION = {
+    "type": "choice",
+    "instructions": {
+        "question": "Which language forms the grammatical frame of `turn.transcript`, a message a customer typed "
+        "in a chat?",
+        "how_to_decide": [
+            "Judge by pronouns, function words and verb endings, not by the letters the message is typed in.",
+            (
+                "Most customers type Indian languages in English letters: 'mera RC kab aayega' is Hindi, 'en RC eppo "
+                "varum' is Tamil, 'naa RC eppudu vastundi' is Telugu, 'majha RC kadhi yeil' is Marathi. These are "
+                "those languages, not English."
+            ),
+            (
+                "Typed messages shorten words: kb, nhi, nai, kyu, h for hai, plz, msg, thx. Read them as the words "
+                "they stand for."
+            ),
+            (
+                "English nouns and terms (RC, transfer, status, courier, address, payment, account) inside an "
+                "Indian-language sentence do not make it English."
+            ),
+            (
+                "When most of the words and grammar are one language, a single word or a short tail in another "
+                "language belongs to that same language."
+            ),
+            "English words spelled in Indian letters, with no Indian grammar around them, are English.",
+            "A lone yes/no word, thanks or greeting belongs to the language it comes from.",
+        ],
+    },
+    "criteria": {
+        **{
+            code: {
+                "language": lang["name"],
+                "telltale_words_and_endings": (
+                    f"{lang['telltale']}; typed in chat: {CHAT_TELLTALE[code]}"
+                    if code in CHAT_TELLTALE
+                    else lang["telltale"]
+                ),
+                "not_to_confuse_with": SIBLINGS[code],
+            }
+            for code, lang in LANGS.items()
+        },
+        "other": {"what": "A language not listed above, or no language at all: only digits, codes, a name or noise"},
+    },
+}
+CHAT_HINDI_OR_MARATHI = {
+    **HINDI_OR_MARATHI,
+    "instructions": {
+        "question": "Is `turn.transcript` Hindi or Marathi?",
+        "how_to_decide": "Both are typed in Devanagari or in English letters, so look at verb endings and small "
+        "words, not the letters. aahe, aahet, nahi at the end, mala, majha, kay and -tay are Marathi; hai, hain, "
+        "mujhe, mera, kya and nahi before the verb are Hindi.",
+    },
+}
+CHAT_ENGLISH_FRAME = {
+    "type": "noul",
+    "instructions": "Are the grammar and most of the words of `turn.transcript`, a typed chat message, English, "
+    "whatever letters it is written in?",
+    "criteria": {
+        "true": {
+            "what": "An English sentence, even with a filler like arre, yaar or achha, or spelled in Indian letters",
+            "examples": ["arre the app is not opening yaar", "my RC is not delivered yet", "वेयर इज़ माय बिल"],
+        },
+        "false": {
+            "what": "An Indian-language sentence typed in any letters, even if it borrows English nouns",
+            "examples": [
+                "mera RC kab aayega",
+                "RC transfer status kya hai",
+                "naa account block ayindi",
+                "मेरा bill कब आएगा",
+            ],
+        },
+    },
+}
+
 
 def _wants_question(code: str, langs: dict = LANGS) -> dict:
     lang = langs[code]
@@ -645,6 +732,32 @@ def build_jev_explicit_request(
     return {"model": model_id, "state": state, "questions": questions}
 
 
+def build_jev_chat_request(
+    model_id: str, message: str, labels: list, explicit_only: bool = False, agent_turn: str = ""
+) -> dict:
+    """The voice request for a customer's typed chat message, with the language questions tuned for typed text.
+    The message is the only evidence, so it fills both transcripts the explicit request reads."""
+    if explicit_only:
+        payload = build_jev_explicit_request(model_id, message, message, agent_turn, labels)
+    else:
+        payload = build_jev_request(model_id, message, labels)
+    profile = profile_for(labels) or INDIAN_PROFILE
+    questions = payload["questions"]
+    # Every chat decision weighs substance, so a bare "ok" changes neither the language nor the script.
+    questions["has_clause"] = profile.has_clause
+    questions["filler_only"] = profile.filler_only
+    if profile is INDIAN_PROFILE:
+        questions["language"] = CHAT_LANGUAGE_QUESTION
+        questions["english_frame"] = CHAT_ENGLISH_FRAME
+        script = script_of(message)
+        codes = {jev_code(label) for label in labels}
+        # Typed Marathi is mostly in English letters; ask there only when the agent has both, since a wrong
+        # Marathi answer on romanised Hindi would otherwise keep a Hindi-only agent's chat in English.
+        if script == "devanagari" or (script == "latin" and {"hi", "mr"} <= codes):
+            questions["hindi_or_marathi"] = CHAT_HINDI_OR_MARATHI
+    return payload
+
+
 def flatten_answers(answers: dict) -> dict:
     """Raw /v1/systemone answers → nouls as floats, choices as {choice, confidence, probabilities}."""
     flat = {}
@@ -955,6 +1068,42 @@ class JevLanguageSwitcher(LanguageSwitcher):
         self._consecutive_failures = 0
         self.latency_ms = (time.time() - start_time) * 1000
         logger.info(f"JevLanguageSwitcher decision: {result} (latency_ms={self.latency_ms:.0f})")
+        self._log_response(result, log_meta, start_time)
+        return result
+
+    async def decide_chat(
+        self, message: str, active_label: str, recent_turns: list | None = None, last_agent_turn: str | None = None
+    ) -> dict | None:
+        """Judge a customer's typed chat message. Chats run on Jev only: a failure returns None and keeps the
+        current language, and never moves the chat to the default LLM judge."""
+        text = (message or "").strip()
+        if not text:
+            return None
+        self.last_usage = None
+        agent_turn = (last_agent_turn or "").strip() if self.explicit_only else ""
+        payload = build_jev_chat_request(
+            self._jev_model_id, text, self.available_labels, self.explicit_only, agent_turn
+        )
+        start_time = time.time()
+        log_meta = self._log_request(text, start_time, {"agent_turn": agent_turn} if agent_turn else None)
+        try:
+            body = await self._post(payload)
+            self._tally_usage(body.get("usage"))
+            answers = flatten_answers(body["answers"])
+            if self.explicit_only:
+                result = decide_explicit_from_answers(answers, text, text, active_label, self.available_labels)
+            else:
+                result = decide_from_answers(answers, text, "", active_label, self.available_labels, recent_turns)
+            result["substance"] = round((answers["has_clause"] + 1 - answers["filler_only"]) / 2, 3)
+        except asyncio.CancelledError:
+            self._log_response({"error": "cancelled"}, log_meta, start_time)
+            raise
+        except Exception as e:
+            logger.error(f"JevLanguageSwitcher chat decision error: {e}")
+            self._log_response({"error": str(e)}, log_meta, start_time)
+            return None
+        self.latency_ms = (time.time() - start_time) * 1000
+        logger.info(f"JevLanguageSwitcher chat decision: {result} (latency_ms={self.latency_ms:.0f})")
         self._log_response(result, log_meta, start_time)
         return result
 

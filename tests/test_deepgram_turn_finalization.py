@@ -7,7 +7,11 @@ turn must never be re-emitted.
 
 import asyncio
 import json
+import time
 
+import pytest
+
+from bolna.enums import SpeechTimeSource
 from bolna.transcriber.deepgram_transcriber import DeepgramTranscriber
 
 
@@ -526,6 +530,10 @@ def test_a_force_finalized_turn_ends_where_its_own_words_end():
 
 def test_a_force_finalized_turn_without_word_times_does_not_keep_the_previous_turns_end():
     t, packet = force_finalized_packet_after_a_finished_turn(_results("actually never mind", start=10.0))
+    forced_at = time.time()
 
     assert packet["data"]["force_finalized"] is True
-    assert packet["meta_info"]["user_stop_ts_wall"] is None
+    # Not the previous turn's end (its last word, 3 s into the stream) but the interim-timeout estimate.
+    assert packet["meta_info"]["user_stop_ts_wall"] != STREAM_START_MS / 1000 + 3.0
+    assert packet["meta_info"]["user_stop_ts_wall"] == pytest.approx(forced_at - t.interim_timeout, abs=0.5)
+    assert t.turn_latencies[-1]["speech_end_source"] == SpeechTimeSource.ESTIMATED.value

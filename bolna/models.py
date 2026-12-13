@@ -16,6 +16,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from .providers import *
 from .enums import (
+    ChatFirstTurn,
     DecisionProvider,
     TelephonyProvider,
     SynthesizerProvider,
@@ -39,6 +40,7 @@ from .constants import (
     DEEPGRAM_AURA_2_SPEED_MAX,
     DEEPGRAM_AURA_2_SPEED_MIN,
     ELEVENLABS_MAX_PRONUNCIATION_DICTIONARIES,
+    MEMORY_VARIABLES_MAX,
     MODEL_REASONING_EFFORT_MAP,
     RESERVED_LLM_REQUEST_KEYS,
     RESERVED_TTS_REQUEST_KEYS,
@@ -57,6 +59,7 @@ from .constants import (
     TTS_CONTROL_MODEL_PREFIXES,
     TTS_CONTROL_MODELS,
     TTS_MODEL_CONTROL_LIMITS,
+    TTS_MODEL_FAMILY_CONTROLS,
 )
 
 AGENT_WELCOME_MESSAGE = "This call is being recorded for quality assurance and training. Please speak now."
@@ -91,8 +94,12 @@ def validate_reasoning_effort_for_model(model: str, reasoning_effort: str) -> No
 
 
 def tts_control_applies(provider: str, key: str, model: Optional[str]) -> bool:
-    """Whether `model` takes the `key` provider_config control; one not listed per model applies to all."""
+    """Whether `model` takes the `key` provider_config control: within its family's list if it has one, and on
+    the models a per-model rule names, else on all."""
     model = (model or "").lower()
+    for prefixes, controls in TTS_MODEL_FAMILY_CONTROLS.get(provider, {}).items():
+        if model.startswith(prefixes) and key not in controls:
+            return False
     models = TTS_CONTROL_MODELS.get(provider, {}).get(key)
     prefixes = TTS_CONTROL_MODEL_PREFIXES.get(provider, {}).get(key)
     if models is None and prefixes is None:
@@ -406,6 +413,20 @@ class AssemblyAITranscriberConfig(BaseModel):
         return self
 
 
+class BolnaTranscriberConfig(BaseModel):
+    """Self-hosted ASR (provider `bolna`) session parameters; an unset field keeps the server's configured value."""
+
+    # Silero speech probability that starts the caller's speech; it ends 0.15 below. syl (bolna-inference qwen-asr)
+    # accepts 0.3 to 0.7 (`vad.threshold_range`) and refuses the session otherwise, so a value outside it is refused
+    # on save, in `multilingual` entries too; accuracy was measured only at 0.5. nemo-asr ignores it.
+    vad_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.7)
+    # Silence after the caller's speech before the turn is final (the server's 500 ms by default). The server starts
+    # its speculative (eager) transcript at the padded end, ~100 ms in, and confirms it only once this silence has
+    # passed, so a shorter wait answers sooner and a longer one cuts in less on pauses. Kept to 200 to 700: syl refuses
+    # a session outside that (`vad.min_silence_range_ms`); accuracy was measured at 500.
+    silence_duration_ms: Optional[int] = Field(default=None, ge=200, le=700)
+
+
 class Transcriber(BaseModel):
     model: Optional[str] = "nova-2"
     language: Optional[str] = None
@@ -437,6 +458,7 @@ class Transcriber(BaseModel):
     vad_threshold: Optional[float] = 0.5
     vad_prefix_padding_ms: Optional[int] = 300
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
+    bolna_config: Optional[BolnaTranscriberConfig] = None
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
 
@@ -448,6 +470,33 @@ class Transcriber(BaseModel):
     def fallbacks_belong_to_a_language(self):
         if self.fallbacks and self.multilingual:
             raise ValueError("A multilingual transcriber sets fallbacks per language, inside multilingual.")
+        return self
+
+    @model_validator(mode="after")
+    def multilingual_bolna_configs_are_valid(self):
+        """`multilingual` entries are free-form dicts, so their `bolna_config` (and their fallbacks') is checked here."""
+        problems = []
+        for label, entry in (self.multilingual or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            fallbacks = entry.get("fallbacks") or []
+            legs = [(f"multilingual.{label}", entry)]
+            if isinstance(fallbacks, list):
+                legs += [(f"multilingual.{label}.fallbacks[{i}]", leg) for i, leg in enumerate(fallbacks)]
+            for path, leg in legs:
+                if isinstance(leg, dict) and leg.get("bolna_config") is not None:
+                    try:
+                        # Kept as validated, so a numeric string reaches the server as a number.
+                        leg["bolna_config"] = BolnaTranscriberConfig.model_validate(leg["bolna_config"]).model_dump(
+                            exclude_none=True
+                        )
+                    except ValidationError as e:
+                        problems += [
+                            ".".join([path, "bolna_config", *map(str, err["loc"])]) + f": {err['msg']}"
+                            for err in e.errors()
+                        ]
+        if problems:
+            raise ValueError("; ".join(problems))
         return self
 
 
@@ -638,6 +687,35 @@ class Llm(BaseModel):
         return self
 
 
+class MemoryVariable(BaseModel):
+    """A detail a simple or knowledge-base agent saves during the call with the update_memory tool."""
+
+    key: str = Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")
+    type: Literal["string", "number", "boolean", "enum"]
+    description: str = Field(min_length=1)
+    values: Optional[List[str]] = None
+
+    @model_validator(mode="after")
+    def validate_enum_values(self):
+        if self.type == "enum" and not self.values:
+            raise ValueError(f"Memory variable '{self.key}' is an enum, so it needs values.")
+        return self
+
+
+def unique_memory_keys(variables):
+    seen = set()
+    for variable in variables or []:
+        if variable.key in seen:
+            raise ValueError(f"Memory variable '{variable.key}' is listed more than once.")
+        seen.add(variable.key)
+    return variables
+
+
+MemoryVariables = Annotated[
+    List[MemoryVariable], Field(max_length=MEMORY_VARIABLES_MAX), AfterValidator(unique_memory_keys)
+]
+
+
 class LlmFallback(BaseModel):
     """Another model to serve the conversation; every other LLM setting stays the agent's own."""
 
@@ -661,6 +739,7 @@ class SimpleLlmAgent(Llm):
     agent_flow_type: Optional[str] = "streaming"  # It is used for backwards compatibility
     extraction_details: Optional[str] = None
     summarization_details: Optional[str] = None
+    memory_variables: Optional[MemoryVariables] = None
     # Tried in order when a turn fails before any output.
     fallbacks: Optional[List[LlmFallback]] = None
 
@@ -931,6 +1010,7 @@ class KnowledgeAgentConfig(Llm):
     rag_config: Optional[Dict] = None
     llm_provider: Optional[str] = "openai"
     context_data: Optional[dict] = None
+    memory_variables: Optional[MemoryVariables] = None
 
 
 class AgentRouteConfig(BaseModel):
@@ -1144,6 +1224,8 @@ class ConversationConfig(BaseModel):
     voicemail_detection_duration: Optional[float] = 30.0  # Time window in seconds
     voicemail_check_interval: Optional[float] = 7.0  # Min time between interim checks
     voicemail_min_transcript_length: Optional[int] = 7  # Min words for interim check
+    # Text chats only; calls always open with the welcome message.
+    chat_first_turn: Optional[ChatFirstTurn] = ChatFirstTurn.WELCOME
 
     @field_validator("hangup_after_silence", mode="before")
     def set_hangup_after_silence(cls, v):

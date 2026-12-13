@@ -31,6 +31,8 @@ ABBREVIATIONS = set("mr mrs ms dr prof sr jr st smt shri pvt ltd inc co etc vs".
 INITIALISM = re.compile(r"(?:[a-z]\.)+[a-z]")
 CLAUSE_FLUSH_CHARS = 120
 MAX_UNFLUSHED_CHARS = 250
+# ElevenLabs' 1008 close reason when the account lacks the voice; every reconnect would get it again.
+MISSING_VOICE_REASON = re.compile(r"voice with voice_id \S+ does not exist")
 
 
 def _is_word(token):
@@ -295,6 +297,12 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
             self.ws_trace_id,
         )
 
+    @staticmethod
+    def _closed_for_missing_voice(ws):
+        return getattr(ws, "close_code", None) == 1008 and bool(
+            MISSING_VOICE_REASON.search(getattr(ws, "close_reason", None) or "")
+        )
+
     def _lost_turn_on(self, ws):
         """True when the in-flight turn was fully sent on `ws` and never reached its end-of-stream."""
         return self.last_text_sent and self.has_unsettled_turn_on(ws)
@@ -367,10 +375,6 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 await self.flush_synthesizer_stream()
                 return
 
-            # At the first push, so first-audio latency counts the hold.
-            if self.ws_send_time is None:
-                self.ws_send_time = time.perf_counter()
-                logger.info(f"WS send trace_id={self.ws_trace_id} first_text_sent")
             # Before any await, so pushes reach the buffer in order.
             units = self._take_flushable(text, sequence_id, end_of_llm_stream)
 
@@ -390,6 +394,10 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                         if self.pronunciation_dictionary_locators:
                             message["pronunciation_dictionary_locators"] = self.pronunciation_dictionary_locators
                         self.opened_context_id = self.context_id
+                    # At the first text actually sent on a ready socket, as the other providers start the clock.
+                    if self.ws_send_time is None:
+                        self.ws_send_time = time.perf_counter()
+                        logger.info(f"WS send trace_id={self.ws_trace_id} first_text_sent")
                     # Claim before sending: text lost into a socket that dies mid-send is still this turn's.
                     self.current_turn_socket = self.websocket
                     await self.websocket.send(json.dumps(message))
@@ -563,6 +571,10 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 if self.conversation_ended or self.connection_error:
                     return
                 self._report_closed_socket(reading_ws)
+                if self._closed_for_missing_voice(reading_ws):
+                    self.connection_error = f"ElevenLabs voice_id_does_not_exist: {reading_ws.close_reason}"
+                    logger.error(self.connection_error)
+                    return
                 drained_ws.add(reading_ws)
                 if sockets_to_read and sockets_to_read[0] is reading_ws:
                     sockets_to_read.popleft()
