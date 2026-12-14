@@ -118,3 +118,22 @@ def test_a_provider_without_its_key_is_unavailable():
     with patch.dict(os.environ, {}, clear=True):
         assert not DecisionModel("typesafe").available
         assert DecisionModel("typesafe", key="ts-key").available
+
+
+async def test_a_named_question_carries_a_structured_context_instructions_and_criteria():
+    criteria = {"continue": {"meaning": "still open"}, "goodbye": {"meaning": "the caller says bye"}}
+    instructions = {"question": "Should I end the call now?", "how_to_decide": ["Continue while it is open."]}
+    reply = {"answers": {"end_call": {"choice": "goodbye", "confidence": 0.8}}, "usage": {"input_tokens": 90}}
+    model, sent = decision_model("typesafe", reply)
+
+    decision = await model.choose(
+        {"transcript": [{"turn": 1, "speaker": "caller", "text": "bye"}]},
+        instructions,
+        criteria,
+        question_name="end_call",
+    )
+
+    body = json.loads(sent[0].content)
+    assert body["state"] == {"transcript": [{"turn": 1, "speaker": "caller", "text": "bye"}]}
+    assert body["questions"] == {"end_call": {"type": "choice", "instructions": instructions, "criteria": criteria}}
+    assert (decision.choice, decision.confidence) == ("goodbye", 0.8)

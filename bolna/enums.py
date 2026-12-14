@@ -290,6 +290,7 @@ class LogComponent(str, Enum):
     ERROR = "error"
     FUNCTION_CALL = "function_call"
     GRAPH_ROUTING = "graph_routing"
+    HANGUP_JUDGE = "hangup_judge"
     LLM = "llm"
     LLM_HANGUP = "llm_hangup"
     LLM_LANGUAGE_DETECTION = "llm_language_detection"
@@ -314,6 +315,7 @@ _DISPLAY_NAMES = {
     LogComponent.SYNTHESIZER: "Text-to-speech",
     LogComponent.LLM: "LLM",
     LogComponent.LLM_HANGUP: "LLM hangup check",
+    LogComponent.HANGUP_JUDGE: "Hangup check",
     LogComponent.LLM_VOICEMAIL: "LLM voicemail check",
     LogComponent.LLM_LANGUAGE_DETECTION: "LLM language detection",
     LogComponent.LLM_LANGUAGE_SWITCH: "LLM language switch",

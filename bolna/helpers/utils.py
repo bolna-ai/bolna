@@ -1323,6 +1323,7 @@ def convert_to_request_log(
                 log["graph_routing_metadata"] = meta_info.get("llm_metadata", {})
         case (
             LogComponent.LLM_HANGUP
+            | LogComponent.HANGUP_JUDGE
             | LogComponent.LLM_VOICEMAIL
             | LogComponent.LLM_LANGUAGE_DETECTION
             | LogComponent.LLM_LANGUAGE_SWITCH

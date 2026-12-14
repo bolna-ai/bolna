@@ -571,6 +571,7 @@ def make_turn_tm():
     tm.task_config = {"task_type": "conversation", "tools_config": {"llm_agent": {"agent_type": "simple_llm_agent"}}}
     tm.llm_config = {"model": "gpt-4.1-mini"}
     tm.use_llm_to_determine_hangup = False
+    tm.hangup_judge = None
     tm.llm_processed_request_ids = set()
     tm.current_request_id = None
     tm.conversation_history = ConversationHistory([{"role": "system", "content": "You are an RC assistant."}])

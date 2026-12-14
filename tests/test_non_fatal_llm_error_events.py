@@ -67,6 +67,7 @@ async def test_errors_recorded_by_the_hangup_check_are_kept():
     tm._TaskManager__is_graph_agent = MagicMock(return_value=False)
     tm.task_id = 1
     tm.use_llm_to_determine_hangup = True
+    tm.hangup_judge = None
     tm.end_call_primary = False
     tm.conversation_ended = False
     tm.llm_latencies = SimpleNamespace(turn_latencies=[], other_latencies=[])

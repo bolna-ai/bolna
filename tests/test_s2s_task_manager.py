@@ -331,7 +331,9 @@ class TestBargeInAccounting:
 
     async def test_speech_over_agent_audio_counts_as_an_interruption(self):
         tm = make_tm()
-        await self._run_events(tm, [s2s_events.AudioDelta(data=_silence_pcm(4800)), s2s_events.Interrupted()])
+        # A frozen clock, so a pause between the two events (a CI garbage collection) cannot close the 0.2 s window.
+        with patch("time.time", return_value=1_000.0):
+            await self._run_events(tm, [s2s_events.AudioDelta(data=_silence_pcm(4800)), s2s_events.Interrupted()])
 
         tm.interruption_manager.on_interruption_triggered.assert_called_once()
 

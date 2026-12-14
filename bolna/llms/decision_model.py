@@ -3,7 +3,7 @@
 import asyncio
 import os
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 from bolna.enums import DecisionProvider
 from bolna.helpers.logger_config import configure_logger
@@ -27,22 +27,22 @@ class Decision:
     usage: dict
 
 
-def _keyed_question(instructions: str, choices: dict) -> dict:
-    return {_QUESTION: {"type": "choice", "instructions": instructions, "criteria": choices}}
+def _keyed_question(name: str, instructions, choices: dict) -> dict:
+    return {name: {"type": "choice", "instructions": instructions, "criteria": choices}}
 
 
-def _keyed_answer(body: dict) -> tuple:
-    answer = body["answers"][_QUESTION]
+def _keyed_answer(body: dict, name: str) -> tuple:
+    answer = body["answers"][name]
     return answer["choice"], answer.get("confidence")
 
 
-def _listed_question(instructions: str, choices: dict) -> list:
+def _listed_question(name: str, instructions, choices: dict) -> list:
     listed = [{"value": value, "description": meaning} for value, meaning in choices.items()]
-    return [{"type": "choice", "name": _QUESTION, "instructions": instructions, "choices": listed}]
+    return [{"type": "choice", "name": name, "instructions": instructions, "choices": listed}]
 
 
-def _listed_answer(body: dict) -> tuple:
-    answer = next(a for a in body["answers"] if a["name"] == _QUESTION)
+def _listed_answer(body: dict, name: str) -> tuple:
+    answer = next(a for a in body["answers"] if a["name"] == name)
     return answer["choice"], answer.get("confidence")
 
 
@@ -58,8 +58,8 @@ class _Api:
     headers: Callable[[str], dict]
     # The request field that carries the context.
     context_field: str
-    question: Callable[[str, dict], object]
-    answer: Callable[[dict], tuple]
+    question: Callable[[str, object, dict], object]
+    answer: Callable[[dict, str], tuple]
     # What the usage record puts before "input_tokens" and "output_tokens".
     usage_prefix: str = ""
 
@@ -121,19 +121,25 @@ class DecisionModel:
     def available(self) -> bool:
         return bool(self._key)
 
-    async def choose(self, context: str, instructions: str, choices: dict) -> Decision:
-        """Pick one of `choices`, which maps each value to what choosing it means."""
+    async def choose(
+        self,
+        context: Union[str, dict],
+        instructions: Union[str, dict],
+        choices: dict,
+        question_name: str = _QUESTION,
+    ) -> Decision:
+        """Pick one of `choices`, which maps each value to what choosing it means (a sentence, or a Jev criterion)."""
         request = {
             "model": self.model,
             self._api.context_field: context,
-            "questions": self._api.question(instructions, choices),
+            "questions": self._api.question(question_name, instructions, choices),
         }
         post = self._http.post(self._api.url, headers=self._api.headers(self._key), json=request)
         response = await asyncio.wait_for(post, DECISION_TIMEOUT_S)
         response.raise_for_status()
         body = response.json()
         try:
-            choice, confidence = self._api.answer(body)
+            choice, confidence = self._api.answer(body, question_name)
         except (KeyError, TypeError, StopIteration) as e:
             raise DecisionError(f"no choice in the answer: {e!r}") from e
         if choice not in choices:
