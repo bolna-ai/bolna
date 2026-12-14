@@ -32,6 +32,30 @@ class CreateAgentPayload(BaseModel):
     agent_prompts: Optional[Dict[str, Dict[str, str]]]
 
 
+async def _populate_extraction_schemas(tasks):
+    for task in tasks:
+        if task["task_type"] != "extraction":
+            continue
+
+        llm_agent = task["tools_config"]["llm_agent"]
+        llm_config = llm_agent.get("llm_config", llm_agent)
+        extraction_details = llm_config.get("extraction_details")
+        if not extraction_details:
+            continue
+
+        model = os.getenv("EXTRACTION_PROMPT_GENERATION_MODEL")
+        if not model:
+            raise HTTPException(status_code=500, detail="Extraction model not configured")
+
+        llm = LiteLLM(model=model, max_tokens=2000)
+        llm_config["extraction_json"] = await llm.generate(
+            messages=[
+                {"role": "system", "content": EXTRACTION_PROMPT_GENERATION_PROMPT},
+                {"role": "user", "content": extraction_details},
+            ]
+        )
+
+
 @app.get("/agent/{agent_id}")
 async def get_agent(agent_id: str):
     """Fetches an agent's information by ID."""
@@ -55,22 +79,7 @@ async def create_agent(agent_data: CreateAgentPayload):
     agent_prompts = agent_data.agent_prompts
     logger.info(f"Data for DB {data_for_db}")
 
-    if len(data_for_db["tasks"]) > 0:
-        logger.info("Setting up follow up tasks")
-        for index, task in enumerate(data_for_db["tasks"]):
-            if task["task_type"] == "extraction":
-                extraction_prompt_llm = os.getenv("EXTRACTION_PROMPT_GENERATION_MODEL")
-                extraction_prompt_generation_llm = LiteLLM(model=extraction_prompt_llm, max_tokens=2000)
-                extraction_prompt = await extraction_prompt_generation_llm.generate(
-                    messages=[
-                        {"role": "system", "content": EXTRACTION_PROMPT_GENERATION_PROMPT},
-                        {
-                            "role": "user",
-                            "content": data_for_db["tasks"][index]["tools_config"]["llm_agent"]["extraction_details"],
-                        },
-                    ]
-                )
-                data_for_db["tasks"][index]["tools_config"]["llm_agent"]["extraction_json"] = extraction_prompt
+    await _populate_extraction_schemas(data_for_db["tasks"])
 
     stored_prompt_file_path = f"{agent_uuid}/conversation_details.json"
     await asyncio.gather(
@@ -97,23 +106,7 @@ async def edit_agent(agent_id: str, agent_data: CreateAgentPayload = Body(...)):
 
         logger.info(f"Updating Agent {agent_id}: {new_data}")
 
-        for index, task in enumerate(new_data.get("tasks", [])):
-            if task.get("task_type") == "extraction":
-                extraction_prompt_llm = os.getenv("EXTRACTION_PROMPT_GENERATION_MODEL")
-                if not extraction_prompt_llm:
-                    raise HTTPException(status_code=500, detail="Extraction model not configured")
-
-                extraction_prompt_generation_llm = LiteLLM(model=extraction_prompt_llm, max_tokens=2000)
-                extraction_details = task["tools_config"]["llm_agent"].get("extraction_details", "")
-
-                extraction_prompt = await extraction_prompt_generation_llm.generate(
-                    messages=[
-                        {"role": "system", "content": EXTRACTION_PROMPT_GENERATION_PROMPT},
-                        {"role": "user", "content": extraction_details},
-                    ]
-                )
-
-                new_data["tasks"][index]["tools_config"]["llm_agent"]["extraction_json"] = extraction_prompt
+        await _populate_extraction_schemas(new_data["tasks"])
 
         stored_prompt_file_path = f"{agent_id}/conversation_details.json"
         await asyncio.gather(
