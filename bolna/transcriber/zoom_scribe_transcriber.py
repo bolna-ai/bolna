@@ -77,8 +77,10 @@ class ZoomScribeTranscriber(RealtimeTranscriber):
         config = {"model": self.model, "interim_results": True}
         if self.locale:
             config["language"] = self.locale
-        if self.locale == "ko-KR":
-            config["language_detection"] = {"mode": "continuous", "candidate_languages": [self.locale]}
+        if self.model == MULTILINGUAL:
+            config["language_detection"] = {"mode": "continuous"}
+            if self.locale == "ko-KR":
+                config["language_detection"]["candidate_languages"] = [self.locale]
         return {"type": "session.update", "config": config, "audio": {"format": "pcm16"}}
 
     def validate_session(self, event):

@@ -269,7 +269,7 @@ Set `tools_config.transcriber` to use Zoom Scribe Live. For English Pro, use a Z
 {"provider": "zoom_scribe", "model": "zoom-scribe-en-pro", "language": "en"}
 ```
 
-For automatic language detection, set `model` to `zoom-scribe-multilingual` and `language` to `auto`. For Korean, use that same model with `language` set to `ko`. The other language-specific models are `zoom-scribe-en`, `zoom-scribe-zh`, `zoom-scribe-fr`, `zoom-scribe-it`, `zoom-scribe-pt`, `zoom-scribe-ja`, `zoom-scribe-ar`, `zoom-scribe-de` and `zoom-scribe-es`.
+`zoom-scribe-multilingual` uses continuous language detection. Set `language` to `auto` to allow language changes during a call or to `ko` to limit detection to Korean. The other language-specific models are `zoom-scribe-en`, `zoom-scribe-zh`, `zoom-scribe-fr`, `zoom-scribe-it`, `zoom-scribe-pt`, `zoom-scribe-ja`, `zoom-scribe-ar`, `zoom-scribe-de` and `zoom-scribe-es`.
 
 </details>
 &nbsp;<br>
