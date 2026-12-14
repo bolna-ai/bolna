@@ -270,13 +270,16 @@ def float32_to_int16(float_audio):
 
 
 def wav_bytes_to_pcm(wav_bytes):
-    wav_buffer = io.BytesIO(wav_bytes)
-    rate, data = wavfile.read(wav_buffer)
-    if data.dtype == np.int16:
-        return data.tobytes()
-    if data.dtype == np.float32:
+    """Decode WAV samples as little-endian signed 16-bit PCM at the original rate."""
+    _, data = wavfile.read(io.BytesIO(wav_bytes))
+    if data.dtype.kind == "f":
         data = float32_to_int16(data)
-        return data.tobytes()
+    elif data.dtype == np.uint8:
+        data = (data.astype(np.int16) - 128) << 8
+    elif data.dtype.itemsize > 2:
+        # wavfile.read left-aligns signed PCM, including 24-bit samples held in int32.
+        data = data >> (8 * (data.dtype.itemsize - 2))
+    return data.astype("<i2", copy=False).tobytes()
 
 
 # def wav_bytes_to_pcm(wav_bytes):
