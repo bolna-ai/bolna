@@ -240,3 +240,31 @@ def test_indian_agents_keep_the_default_hints():
 def test_labels_soniox_rejects_as_hints_keep_the_default_hints(labels):
     # Soniox answers an unsupported hint with 400 Invalid language hint, which would mute the detector all call.
     assert SonioxLID.hints_for(labels) == SONIOX_DEFAULT_MULTILINGUAL_HINTS
+
+
+def test_the_tap_uses_the_calls_soniox_region_and_its_key(monkeypatch):
+    # Soniox keys are region-bound: the India key on the global host is refused with 401.
+    monkeypatch.setenv("SONIOX_API_KEY", "global-key")
+    monkeypatch.setenv("SONIOX_IN_API_KEY", "india-key")
+    monkeypatch.setenv("SONIOX_EU_API_KEY", "eu-key")
+    detector = SonioxLID(None, {"soniox_regions": ["in", "eu"]})
+    assert (detector._host, detector._api_key) == ("stt-rt.in.soniox.com", "india-key")
+
+
+def test_a_reconnect_moves_the_tap_to_the_calls_next_region(monkeypatch):
+    monkeypatch.setenv("SONIOX_IN_API_KEY", "india-key")
+    monkeypatch.setenv("SONIOX_EU_API_KEY", "eu-key")
+    detector = SonioxLID(None, {"soniox_regions": ["in", "eu"]})
+    detector._on_reconnect_reset()
+    assert (detector._host, detector._api_key) == ("stt-rt.eu.soniox.com", "eu-key")
+    detector._on_reconnect_reset()
+    assert detector._host == "stt-rt.in.soniox.com"
+
+
+def test_without_regions_the_tap_uses_the_env_host_and_key(monkeypatch):
+    monkeypatch.setenv("SONIOX_HOST", "stt-rt.in.soniox.com")
+    monkeypatch.setenv("SONIOX_API_KEY", "default-key")
+    detector = SonioxLID(None, {})
+    assert (detector._host, detector._api_key) == ("stt-rt.in.soniox.com", "default-key")
+    detector._on_reconnect_reset()
+    assert detector._host == "stt-rt.in.soniox.com"

@@ -2193,7 +2193,11 @@ class TaskManager(BaseManager):
                         else self.task_config.get("tools_config", {}).get("language_switch_lid_provider")
                         or os.getenv("LID_PROVIDER", "sarvam")
                     )
-                    lid_config = {"telephony_provider": provider, "labels": list(transcribers.keys())}
+                    lid_config = {
+                        "telephony_provider": provider,
+                        "labels": list(transcribers.keys()),
+                        "soniox_regions": self.kwargs.get("soniox_regions"),
+                    }
                     switch_enabled = self.__language_switch_enabled()
                     legacy_lid_heuristic = not switch_enabled and not locked
                     if switch_enabled:

@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 
 from dotenv import load_dotenv
 
@@ -8,12 +7,11 @@ from bolna.constants import (
     SONIOX_DEFAULT_MULTILINGUAL_HINTS,
     SONIOX_ENDPOINT_TOKEN,
     SONIOX_HINT_LANGUAGES,
-    SONIOX_WEBSOCKET_HOST,
 )
 from bolna.enums import TelephonyProvider
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import build_soniox_config, soniox_ws_url
+from bolna.helpers.utils import build_soniox_config, resolve_soniox_endpoints, soniox_ws_url
 
 from .base import LIDBackend
 
@@ -33,8 +31,10 @@ class SonioxLID(LIDBackend):
 
     def __init__(self, on_language, config):
         super().__init__(on_language, config)
-        self._api_key = config.get("soniox_api_key") or os.getenv("SONIOX_API_KEY", "")
-        self._host = config.get("soniox_host") or SONIOX_WEBSOCKET_HOST
+        # Keys are region-bound, so the tap uses the call's Soniox regions like the transcriber does.
+        self.endpoints = resolve_soniox_endpoints(config.get("soniox_regions"))
+        self.endpoint_index = 0
+        self.select_endpoint()
         self._telephony = config.get("telephony_provider", "")
         # Telephony streams 8kHz; Soniox accepts mulaw/pcm natively, no resampling.
         if self._telephony in TelephonyProvider.telephony_values():
@@ -110,9 +110,17 @@ class SonioxLID(LIDBackend):
         if self.on_language is not None and lang:
             asyncio.create_task(self.on_language(lang, None))  # legacy per-segment signal
 
+    def select_endpoint(self):
+        endpoint = self.endpoints[self.endpoint_index]
+        self._host = endpoint["host"]
+        self._api_key = endpoint["api_key"] or ""
+
     def _on_reconnect_reset(self):
         # The unconfirmed words were the dead socket's; the new one has heard nothing yet.
         self.hearing_speech = False
+        # A region that dropped or refused the session gets a turn off: try the next one, if the call has one.
+        self.endpoint_index = (self.endpoint_index + 1) % len(self.endpoints)
+        self.select_endpoint()
 
     def utterance_pending(self) -> bool:
         """An utterance is buffered only on <end>, which lands tens of ms after the main recognizer's final for
