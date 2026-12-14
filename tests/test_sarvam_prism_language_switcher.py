@@ -260,6 +260,17 @@ CASES = [
         "speaking Assamese",
     ),
     (
+        "bengali-answer-is-assamese-on-an-assamese-agent",
+        "মোৰ order কেতিয়া আহিব?",
+        "",
+        "en",
+        ["en", "as"],
+        _answers("bn"),
+        None,
+        "as",
+        "speaking Assamese",
+    ),
+    (
         "bengali-script-stays-bengali-when-the-agent-has-both",
         "আমার order কবে আসবে?",
         "",
@@ -870,12 +881,15 @@ async def test_a_timed_out_prism_turn_is_still_decided_inside_the_decide_cap(mon
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", 0).start()
-    monkeypatch.setenv("LANGUAGE_SWITCH_PRISM_TIMEOUT_S", "0.2")
     switcher = _switcher(monkeypatch)
     llm = _backup_llm(monkeypatch)
     api_base = f"http://127.0.0.1:{runner.addresses[0][1]}"
     try:
-        with patch(f"{MOD}.SARVAM_PRISM_API_BASE", api_base), patch(f"{BASE}.LiteLLM", return_value=llm):
+        with (
+            patch(f"{MOD}.SARVAM_PRISM_API_BASE", api_base),
+            patch(f"{MOD}.SARVAM_PRISM_TIMEOUT_S", 0.2),
+            patch(f"{BASE}.LiteLLM", return_value=llm),
+        ):
             with patch(REQUEST_LOG):
                 result = await asyncio.wait_for(switcher.decide("can you speak english", "", "hi"), timeout=1.0)
     finally:

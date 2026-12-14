@@ -839,7 +839,12 @@ def _spoken_language(a: dict, transcript: str, profile: PrismProfile = INDIAN_PR
     langs, script_to_lang = profile.langs, profile.script_to_lang
     if a.get("english_frame", 0) >= ENGLISH_FRAME_MIN:
         lang, lang_p = "en", a["english_frame"]
-    elif lang in langs and lang != "en" and script in script_to_lang and langs[lang]["script"] != script:
+    elif (
+        lang in langs
+        and lang != "en"
+        and script in script_to_lang
+        and (langs[lang]["script"] != script or lang not in supported)
+    ):
         in_script = [code for code in supported if code in langs and langs[code]["script"] == script]
         lang = in_script[0] if len(in_script) == 1 else script_to_lang[script]
     if lang in ("hi", "mr") and "hindi_or_marathi" in a:
@@ -1083,11 +1088,10 @@ class SarvamPrismLanguageSwitcher(LanguageSwitcher):
         return asyncio.create_task(_warm())
 
     async def _post(self, payload: dict) -> dict:
-        timeout_s = float(os.getenv("LANGUAGE_SWITCH_PRISM_TIMEOUT_S", str(SARVAM_PRISM_TIMEOUT_S)))
         async with self._http().post(
             f"{SARVAM_PRISM_API_BASE}/v2/systemone",
             json=criteria_as_text(payload),
-            timeout=aiohttp.ClientTimeout(total=timeout_s),
+            timeout=aiohttp.ClientTimeout(total=SARVAM_PRISM_TIMEOUT_S),
         ) as response:
             response.raise_for_status()
             return await response.json()
