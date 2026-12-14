@@ -300,6 +300,7 @@ class SonioxTranscriber(BaseTranscriber):
                     frame_seconds = self._audio_frame_seconds(len(data), measured=bool(ws_data_packet.get("keepalive")))
                     self.record_audio_frame(frame_seconds, timestamp_ms())
                     self.count_audio_sent(len(data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+                    self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
                 try:
                     await ws.send(data)
                 except ConnectionClosedError as e:
@@ -356,7 +357,7 @@ class SonioxTranscriber(BaseTranscriber):
             entry["is_final"] = False
         self.current_turn_interim_details[-1]["is_final"] = True
 
-    def _build_finalized_turn_latency(self, final_transcript):
+    def _build_finalized_turn_latency(self, final_transcript, speech_end_stamp):
         self._mark_last_interim_final()
         first_interim_to_final_ms, last_interim_to_final_ms = self.calculate_interim_to_final_latencies(
             self.current_turn_interim_details
@@ -371,6 +372,7 @@ class SonioxTranscriber(BaseTranscriber):
                 "interim_details": self.current_turn_interim_details,
                 "first_interim_to_final_ms": first_interim_to_final_ms,
                 "last_interim_to_final_ms": last_interim_to_final_ms,
+                **speech_end_stamp,
             }
         )
 
@@ -475,9 +477,11 @@ class SonioxTranscriber(BaseTranscriber):
                     final = self.final_transcript.strip()
                     if final and not self.is_transcript_sent_for_processing:
                         logger.info(f"Soniox endpoint reached, yielding transcript: {final}")
-                        self._build_finalized_turn_latency(final)
                         self.meta_info["user_stop_offset_ms"] = self.user_stop_offset_ms
-                        self.meta_info["user_stop_ts_wall"] = self.turn_speech_end_wall()
+                        speech_end_stamp = self.stamp_caller_speech_end(
+                            self._turn_first_speech_epoch_ms, provider_end_wall=self.turn_speech_end_wall()
+                        )
+                        self._build_finalized_turn_latency(final, speech_end_stamp)
                         if self._last_detected_language:
                             self.meta_info["transcriber_detected_language"] = self._last_detected_language
                         yield create_ws_data_packet({"type": "transcript", "content": final}, self.meta_info)
@@ -540,13 +544,16 @@ class SonioxTranscriber(BaseTranscriber):
             self._reset_turn_state()
             return
 
+        self.meta_info["user_stop_offset_ms"] = self.user_stop_offset_ms
+        # The last word received can't tell whether the caller stopped, so it is only the estimate.
+        speech_end_stamp = self.stamp_caller_speech_end(
+            self._turn_first_speech_epoch_ms, estimated_end_wall=self.turn_speech_end_wall()
+        )
         try:
-            self._build_finalized_turn_latency(transcript_to_send)
+            self._build_finalized_turn_latency(transcript_to_send, speech_end_stamp)
         except Exception as e:
             logger.error(f"Soniox force-finalize: error building turn latencies: {e}")
 
-        self.meta_info["user_stop_offset_ms"] = self.user_stop_offset_ms
-        self.meta_info["user_stop_ts_wall"] = self.turn_speech_end_wall()
         if self._last_detected_language:
             self.meta_info["transcriber_detected_language"] = self._last_detected_language
 
@@ -565,8 +572,9 @@ class SonioxTranscriber(BaseTranscriber):
                     and not self.is_transcript_sent_for_processing
                     and (self.final_transcript.strip() or self.current_turn_interim_details)
                 ):
-                    elapsed = time.time() - self.last_interim_time
-                    if elapsed > self.interim_timeout:
+                    now = time.time()
+                    elapsed = now - self.last_interim_time
+                    if self.should_force_finalize(elapsed, self.interim_timeout, now):
                         logger.warning(
                             f"Soniox utterance timeout: no endpoint for {elapsed:.1f}s, "
                             f"force-finalizing turn {self.current_turn_id}"

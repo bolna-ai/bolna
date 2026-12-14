@@ -195,7 +195,17 @@ class TestTurnTiming:
     @staticmethod
     def _chunk(synth, meta, characters, started, finished):
         synth._begin_turn_timing(meta, started)
-        synth._finish_chunk_timing(meta, characters, started, finished)
+        synth._finish_chunk_timing(meta, characters, started, finished, clip_received=True)
+
+    def test_a_render_that_returned_nothing_has_no_first_audio_until_one_does(self):
+        synth = _custom_tts()
+        synth._begin_turn_timing(self.META, 0.0)
+        synth._finish_chunk_timing(self.META, 10, 0.0, 0.4, clip_received=False)
+        assert synth.turn_latencies[0]["first_result_latency_ms"] is None
+
+        end = {**self.META, "end_of_llm_stream": True}
+        synth._finish_chunk_timing(end, 5, 0.5, 0.7, clip_received=True)
+        assert synth.turn_latencies[0]["first_result_latency_ms"] == 200
 
     def test_chunks_of_one_turn_make_one_record(self):
         synth = _custom_tts()

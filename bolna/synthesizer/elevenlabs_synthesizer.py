@@ -375,10 +375,6 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 await self.flush_synthesizer_stream()
                 return
 
-            # At the first push, so first-audio latency counts the hold.
-            if self.ws_send_time is None:
-                self.ws_send_time = time.perf_counter()
-                logger.info(f"WS send trace_id={self.ws_trace_id} first_text_sent")
             # Before any await, so pushes reach the buffer in order.
             units = self._take_flushable(text, sequence_id, end_of_llm_stream)
 
@@ -398,6 +394,10 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                         if self.pronunciation_dictionary_locators:
                             message["pronunciation_dictionary_locators"] = self.pronunciation_dictionary_locators
                         self.opened_context_id = self.context_id
+                    # At the first text actually sent on a ready socket, as the other providers start the clock.
+                    if self.ws_send_time is None:
+                        self.ws_send_time = time.perf_counter()
+                        logger.info(f"WS send trace_id={self.ws_trace_id} first_text_sent")
                     # Claim before sending: text lost into a socket that dies mid-send is still this turn's.
                     self.current_turn_socket = self.websocket
                     await self.websocket.send(json.dumps(message))
