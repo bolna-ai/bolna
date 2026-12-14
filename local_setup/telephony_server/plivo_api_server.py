@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import requests
@@ -16,12 +17,9 @@ plivo_auth_id = os.getenv("PLIVO_AUTH_ID")
 plivo_auth_token = os.getenv("PLIVO_AUTH_TOKEN")
 plivo_phone_number = os.getenv("PLIVO_PHONE_NUMBER")
 
-# Initialize Plivo client
-plivo_client = plivo.RestClient(os.getenv("PLIVO_AUTH_ID"), os.getenv("PLIVO_AUTH_TOKEN"))
-
 
 def populate_ngrok_tunnels():
-    response = requests.get("http://ngrok:4040/api/tunnels")  # ngrok interface
+    response = requests.get("http://ngrok:4040/api/tunnels", timeout=5)  # ngrok interface
     telephony_url, bolna_url = None, None
 
     if response.status_code == 200:
@@ -38,6 +36,25 @@ def populate_ngrok_tunnels():
         print(f"Error: Unable to fetch data. Status code: {response.status_code}")
 
 
+def _dial_call(agent_id, recipient_phone_number):
+    telephony_host, bolna_host = populate_ngrok_tunnels()
+
+    print(f"telephony_host: {telephony_host}")
+    print(f"bolna_host: {bolna_host}")
+
+    # The client maintains mutable retry state and HTTP sessions per call.
+    with plivo.RestClient(plivo_auth_id, plivo_auth_token) as client:
+        # Plivo can open a second websocket after hangup without this callback.
+        # https://github.com/bolna-ai/bolna/issues/148#issuecomment-2127980509
+        client.calls.create(
+            from_=plivo_phone_number,
+            to_=recipient_phone_number,
+            answer_url=f"{telephony_host}/plivo_connect?bolna_host={bolna_host}&agent_id={agent_id}",
+            hangup_url=f"{telephony_host}/plivo_hangup_callback",
+            answer_method="POST",
+        )
+
+
 @app.post("/call")
 async def make_call(request: Request):
     try:
@@ -50,20 +67,7 @@ async def make_call(request: Request):
         if not call_details or "recipient_phone_number" not in call_details:
             raise HTTPException(status_code=404, detail="Recipient phone number not provided")
 
-        telephony_host, bolna_host = populate_ngrok_tunnels()
-
-        print(f"telephony_host: {telephony_host}")
-        print(f"bolna_host: {bolna_host}")
-
-        # adding hangup_url since plivo opens a 2nd websocket once the call is cut.
-        # https://github.com/bolna-ai/bolna/issues/148#issuecomment-2127980509
-        call = plivo_client.calls.create(
-            from_=plivo_phone_number,
-            to_=call_details.get("recipient_phone_number"),
-            answer_url=f"{telephony_host}/plivo_connect?bolna_host={bolna_host}&agent_id={agent_id}",
-            hangup_url=f"{telephony_host}/plivo_hangup_callback",
-            answer_method="POST",
-        )
+        await asyncio.to_thread(_dial_call, agent_id, call_details["recipient_phone_number"])
 
         return PlainTextResponse("done", status_code=200)
 
