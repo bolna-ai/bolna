@@ -56,8 +56,11 @@ def decode_clip(blob):
     header = json.loads(blob[4 : 4 + header_len])
     chunks, offset = [], 4 + header_len
     for length, text in header["chunks"]:
-        chunks.append((blob[offset : offset + length], text))
-        offset += length
+        end = offset + length
+        if end > len(blob):
+            raise ValueError("Reply clip has a truncated audio payload")
+        chunks.append((blob[offset:end], text))
+        offset = end
     return header["format"], chunks
 
 
