@@ -176,23 +176,23 @@ async def get_all_agents():
 async def websocket_endpoint(agent_id: str, websocket: WebSocket, user_agent: str = Query(None)):
     logger.info("Connected to ws")
     await websocket.accept()
-    active_websockets.append(websocket)
-    agent_config, context_data = None, None
     try:
         retrieved_agent_config = await redis_client.get(agent_id)
         logger.info(f"Retrieved agent config: {retrieved_agent_config}")
         agent_config = json.loads(retrieved_agent_config)
-    except Exception as e:
+    except Exception:
         traceback.print_exc()
         raise HTTPException(status_code=404, detail="Agent not found")
 
     assistant_manager = AssistantManager(agent_config, websocket, agent_id)
-
+    active_websockets.append(websocket)
     try:
         async for index, task_output in assistant_manager.run(local=True):
             logger.info(task_output)
     except WebSocketDisconnect:
-        active_websockets.remove(websocket)
+        pass
     except Exception as e:
         traceback.print_exc()
         logger.error(f"error in executing {e}")
+    finally:
+        active_websockets.remove(websocket)
