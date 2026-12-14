@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+import re
 
+import pytest
 import websockets
+from pydantic import ValidationError
 
+from bolna.models import Transcriber
 from bolna.transcriber.realtime_transcriber import RealtimeTranscriber
 
 AUDIO = {"data": b"\x00" * 1600, "meta_info": {"io": "plivo", "sequence": 1, "call_sid": "c", "stream_sid": "s"}}
@@ -35,6 +39,112 @@ def test_session_uses_the_telephony_audio_as_it_arrives():
 
 def test_an_agents_endpointing_never_changes_the_servers_end_of_turn_silence():
     assert "silence_duration_ms" not in _input(_transcriber(endpointing=100))["turn_detection"]
+
+
+def test_an_agents_bolna_threshold_is_sent_to_the_server():
+    assert _input(_transcriber(bolna_config={"vad_threshold": 0.4}))["turn_detection"]["threshold"] == 0.4
+
+
+def test_no_threshold_is_sent_unless_the_agent_sets_one():
+    # The generic transcriber vad_threshold defaults to 0.5 for every agent; it must not override the server's.
+    assert "threshold" not in _input(_transcriber(vad_threshold=0.5, bolna_config=None))["turn_detection"]
+    assert "threshold" not in _input(_transcriber(bolna_config={"vad_threshold": None}))["turn_detection"]
+
+
+@pytest.mark.parametrize("threshold", [0.2, 0.8, -1])
+def test_a_threshold_the_servers_would_refuse_is_rejected_on_save(threshold):
+    with pytest.raises(ValidationError):
+        Transcriber(provider="bolna", bolna_config={"vad_threshold": threshold})
+
+
+@pytest.mark.parametrize(
+    "entry, path",
+    [
+        ({"provider": "bolna", "bolna_config": {"vad_threshold": 0.9}}, "multilingual.hi.bolna_config.vad_threshold"),
+        (
+            {"provider": "deepgram", "fallbacks": [{"provider": "bolna", "bolna_config": {"vad_threshold": 0.2}}]},
+            "multilingual.hi.fallbacks[0].bolna_config.vad_threshold",
+        ),
+    ],
+)
+def test_a_multilingual_threshold_the_servers_would_refuse_is_rejected_on_save(entry, path):
+    with pytest.raises(ValidationError, match=re.escape(path)):
+        Transcriber(provider="bolna", multilingual={"hi": entry})
+
+
+def test_a_bad_fallback_threshold_names_the_fallback_not_its_valid_leg():
+    entry = {
+        "provider": "bolna",
+        "bolna_config": {"vad_threshold": 0.5},
+        "fallbacks": [{"provider": "deepgram"}, {"provider": "bolna", "bolna_config": {"vad_threshold": 0.8}}],
+    }
+    with pytest.raises(ValidationError) as e:
+        Transcriber(provider="bolna", multilingual={"hi": entry})
+    message = str(e.value)
+    assert "multilingual.hi.fallbacks[1].bolna_config.vad_threshold" in message
+    assert "multilingual.hi.bolna_config" not in message
+
+
+def test_every_bad_multilingual_threshold_is_reported_at_once():
+    multilingual = {
+        "hi": {"provider": "bolna", "bolna_config": {"vad_threshold": 0.9}},
+        "ta": {"provider": "bolna", "bolna_config": {"vad_threshold": 0.1}},
+        "en": {"provider": "deepgram", "fallbacks": [{"provider": "bolna", "bolna_config": {"vad_threshold": 0.75}}]},
+    }
+    with pytest.raises(ValidationError) as e:
+        Transcriber(provider="bolna", multilingual=multilingual)
+    message = str(e.value)
+    for path in [
+        "multilingual.hi.bolna_config.vad_threshold",
+        "multilingual.ta.bolna_config.vad_threshold",
+        "multilingual.en.fallbacks[0].bolna_config.vad_threshold",
+    ]:
+        assert path in message
+
+
+def test_a_multilingual_threshold_in_range_saves():
+    entry = {"provider": "bolna", "bolna_config": {"vad_threshold": 0.4}, "fallbacks": [{"provider": "deepgram"}]}
+    assert Transcriber(provider="bolna", multilingual={"hi": entry}).multilingual["hi"] == entry
+
+
+def test_an_agents_bolna_end_of_turn_silence_is_sent_to_the_server():
+    td = _input(_transcriber(bolna_config={"silence_duration_ms": 300}))["turn_detection"]
+    assert td["silence_duration_ms"] == 300
+    assert "threshold" not in td
+
+
+def test_threshold_and_end_of_turn_silence_are_sent_together():
+    td = _input(_transcriber(bolna_config={"vad_threshold": 0.4, "silence_duration_ms": 600}))["turn_detection"]
+    assert (td["threshold"], td["silence_duration_ms"]) == (0.4, 600)
+
+
+def test_no_end_of_turn_silence_is_sent_unless_the_agent_sets_one():
+    assert "silence_duration_ms" not in _input(_transcriber(bolna_config={"vad_threshold": 0.4}))["turn_detection"]
+    assert (
+        "silence_duration_ms" not in _input(_transcriber(bolna_config={"silence_duration_ms": None}))["turn_detection"]
+    )
+
+
+@pytest.mark.parametrize("silence", [199, 701, 2000, 0, -500])
+def test_an_end_of_turn_silence_the_servers_would_refuse_is_rejected_on_save(silence):
+    with pytest.raises(ValidationError):
+        Transcriber(provider="bolna", bolna_config={"silence_duration_ms": silence})
+
+
+@pytest.mark.parametrize("silence", [200, 500, 700])
+def test_an_end_of_turn_silence_in_range_saves(silence):
+    assert (
+        Transcriber(provider="bolna", bolna_config={"silence_duration_ms": silence}).bolna_config.silence_duration_ms
+        == silence
+    )
+
+
+def test_a_multilingual_end_of_turn_silence_the_servers_would_refuse_is_rejected_on_save():
+    entry = {"provider": "deepgram", "fallbacks": [{"provider": "bolna", "bolna_config": {"silence_duration_ms": 100}}]}
+    with pytest.raises(
+        ValidationError, match=re.escape("multilingual.hi.fallbacks[0].bolna_config.silence_duration_ms")
+    ):
+        Transcriber(provider="bolna", multilingual={"hi": entry})
 
 
 def test_every_session_asks_for_eager_turns():
@@ -279,3 +389,17 @@ def test_a_server_without_speech_end_ms_falls_back_to_audio_end_ms():
     t.record_audio_frame(0.2, 1_000_000.0)
     t.handle_event({"type": "input_audio_buffer.speech_stopped", "item_id": "i1", "audio_end_ms": 100})
     assert abs(t.meta_info["user_stop_ts_wall"] - (1000.0 - 0.1)) < 1e-6
+
+
+def test_a_multilingual_bolna_config_is_kept_as_validated():
+    entry = {"provider": "bolna", "bolna_config": {"silence_duration_ms": "300", "vad_threshold": "0.4"}}
+    legs = Transcriber(provider="bolna", multilingual={"hi": entry}).multilingual
+    assert legs["hi"]["bolna_config"] == {"silence_duration_ms": 300, "vad_threshold": 0.4}
+
+
+def test_the_stuck_turn_timeout_grows_with_a_longer_end_of_turn_silence():
+    assert _transcriber().stuck_turn_s == 4.0
+    assert _transcriber(bolna_config={"silence_duration_ms": 500}).stuck_turn_s == 4.0
+    assert _transcriber(bolna_config={"silence_duration_ms": 700}).stuck_turn_s == pytest.approx(4.2)
+    # A shorter wait never shortens it below what the default wait gets.
+    assert _transcriber(bolna_config={"silence_duration_ms": 200}).stuck_turn_s == 4.0

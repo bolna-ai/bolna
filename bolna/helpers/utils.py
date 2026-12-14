@@ -32,6 +32,7 @@ from bolna.constants import (
     PRE_FUNCTION_CALL_MESSAGE,
     TRANSFERING_CALL_FILLER,
     END_CALL_FUNCTION_PREFIX,
+    UPDATE_MEMORY_FUNCTION_NAME,
 )
 from bolna.enums import LogComponent, LogDirection, NodeType, SynthesizerProvider, UsageSource
 from bolna.prompts import DATE_PROMPT
@@ -886,6 +887,38 @@ def calculate_audio_duration(size_bytes, sampling_rate, bit_depth=16, channels=1
     return duration_seconds
 
 
+# MPEG audio Layer III bitrates (kbps) by bitrate index, for MPEG-1 and for MPEG-2/2.5.
+MP3_BITRATES_KBPS = (
+    (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0),
+    (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+)
+# Sample rates (Hz) by the header's version bits (3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5) and rate index.
+MP3_SAMPLE_RATES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+
+
+def mp3_duration_s(data: bytes) -> float | None:
+    """Seconds of MP3 audio in data, from the bitrate in its first Layer III frame header: exact for the
+    constant-bitrate MP3 TTS providers return, approximate for variable bitrate. None when no frame is found."""
+    start = 0
+    if data[:3] == b"ID3" and len(data) >= 10:
+        start = 10 + ((data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14 | (data[8] & 0x7F) << 7 | (data[9] & 0x7F))
+    for i in range(start, len(data) - 3):
+        if data[i] != 0xFF or data[i + 1] & 0xE0 != 0xE0:
+            continue
+        version, layer = (data[i + 1] >> 3) & 0x3, (data[i + 1] >> 1) & 0x3
+        bitrate_index, rate_index = data[i + 2] >> 4, (data[i + 2] >> 2) & 0x3
+        if version == 1 or layer != 1 or bitrate_index in (0, 15) or rate_index == 3:
+            continue
+        bitrate = MP3_BITRATES_KBPS[0 if version == 3 else 1][bitrate_index] * 1000
+        frame_bytes = (144 if version == 3 else 72) * bitrate // MP3_SAMPLE_RATES[version][rate_index]
+        following = i + frame_bytes + ((data[i + 2] >> 1) & 0x1)
+        # A sync pattern inside audio data is not a frame: the next frame must start where this one ends.
+        if following + 1 < len(data) and (data[following] != 0xFF or data[following + 1] & 0xE0 != 0xE0):
+            continue
+        return (len(data) - i) * 8 / bitrate
+    return None
+
+
 def create_empty_wav_file(duration_seconds, sampling_rate=24000):
     total_frames = duration_seconds * sampling_rate
     wav_io = io.BytesIO()
@@ -1007,6 +1040,8 @@ def _request_log_row(message, usage_only=False):
             message["engine"],
         ]
         metadata = message.get("synthesizer_metadata", {})
+    elif message["component"] == LogComponent.CHAT_MESSAGE:
+        component_details = [data, None, None, None, None, False, None, None]
     elif message["component"] == LogComponent.FUNCTION_CALL:
         component_details = [data, None, None, None, message.get("latency", None), None, None, None]
         metadata = message.get("function_call_metadata", {})
@@ -1257,6 +1292,8 @@ def convert_to_request_log(
             log["latency"] = meta_info.get("transcriber_latency", None) if direction == LogDirection.RESPONSE else None
             if "is_final" in meta_info and meta_info["is_final"]:
                 log["is_final"] = True
+        case LogComponent.CHAT_MESSAGE:
+            log["latency"] = None
         case LogComponent.FUNCTION_CALL:
             log["latency"] = None
             if tool_name:
@@ -1505,8 +1542,10 @@ def build_soniox_config(model, audio_format, sample_rate, **extras):
 
 def compute_function_pre_call_message(language, function_name, api_tool_pre_call_message):
     """Select pre-function call message with language support."""
-    # Built-in tools that should switch silently — no audible filler.
-    if function_name and function_name == "switch_language":
+    # Built-in tools that run silently — no audible filler. An agent's own update_memory tool keeps its message.
+    if function_name == "switch_language" or (
+        function_name == UPDATE_MEMORY_FUNCTION_NAME and not api_tool_pre_call_message
+    ):
         return ""
 
     # No filler for end_call — LLM's textual response is the goodbye
