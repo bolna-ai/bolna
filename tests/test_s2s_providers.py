@@ -1049,6 +1049,11 @@ class TestLanguagePinning:
         setup = make_gemini()._build_setup()
         assert "languageCode" not in setup["generationConfig"]["speechConfig"]
 
+    @pytest.mark.parametrize("language", ["unknown", "multi", "auto"])
+    def test_gemini_omits_auto_detect_markers(self, language):
+        setup = make_gemini(language=language)._build_setup()
+        assert "languageCode" not in setup["generationConfig"]["speechConfig"]
+
     def test_language_is_exposed_on_both_provider_configs(self):
         assert OpenAIRealtimeConfig(language="hi").language == "hi"
         assert GeminiLiveConfig(language="hi-IN").language == "hi-IN"
