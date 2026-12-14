@@ -1,9 +1,11 @@
+import asyncio
 import os
 import json
 import requests
 import uuid
 from twilio.twiml.voice_response import VoiceResponse, Connect
 from twilio.rest import Client
+from twilio.http.http_client import TwilioHttpClient
 from dotenv import load_dotenv
 import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -17,12 +19,9 @@ twilio_account_sid = os.getenv("TWILIO_ACCOUNT_SID")
 twilio_auth_token = os.getenv("TWILIO_AUTH_TOKEN")
 twilio_phone_number = os.getenv("TWILIO_PHONE_NUMBER")
 
-# Initialize Twilio client
-twilio_client = Client(twilio_account_sid, twilio_auth_token)
-
 
 def populate_ngrok_tunnels():
-    response = requests.get("http://ngrok:4040/api/tunnels")  # ngrok interface
+    response = requests.get("http://ngrok:4040/api/tunnels", timeout=5)  # ngrok interface
     telephony_url, bolna_url = None, None
 
     if response.status_code == 200:
@@ -39,6 +38,28 @@ def populate_ngrok_tunnels():
         print(f"Error: Unable to fetch data. Status code: {response.status_code}")
 
 
+def _dial_call(agent_id, recipient_phone_number):
+    telephony_host, bolna_host = populate_ngrok_tunnels()
+
+    print(f"telephony_host: {telephony_host}")
+    print(f"bolna_host: {bolna_host}")
+
+    try:
+        # Each worker owns and closes its own Twilio HTTP session.
+        http_client = TwilioHttpClient(timeout=30)
+        with http_client.session:
+            client = Client(twilio_account_sid, twilio_auth_token, http_client=http_client)
+            client.calls.create(
+                to=recipient_phone_number,
+                from_=twilio_phone_number,
+                url=f"{telephony_host}/twilio_connect?bolna_host={bolna_host}&agent_id={agent_id}",
+                method="POST",
+                record=True,
+            )
+    except Exception as e:
+        print(f"make_call exception: {str(e)}")
+
+
 @app.post("/call")
 async def make_call(request: Request):
     try:
@@ -51,21 +72,7 @@ async def make_call(request: Request):
         if not call_details or "recipient_phone_number" not in call_details:
             raise HTTPException(status_code=404, detail="Recipient phone number not provided")
 
-        telephony_host, bolna_host = populate_ngrok_tunnels()
-
-        print(f"telephony_host: {telephony_host}")
-        print(f"bolna_host: {bolna_host}")
-
-        try:
-            call = twilio_client.calls.create(
-                to=call_details.get("recipient_phone_number"),
-                from_=twilio_phone_number,
-                url=f"{telephony_host}/twilio_connect?bolna_host={bolna_host}&agent_id={agent_id}",
-                method="POST",
-                record=True,
-            )
-        except Exception as e:
-            print(f"make_call exception: {str(e)}")
+        await asyncio.to_thread(_dial_call, agent_id, call_details["recipient_phone_number"])
 
         return PlainTextResponse("done", status_code=200)
 
