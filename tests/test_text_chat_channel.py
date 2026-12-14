@@ -11,6 +11,7 @@ from fastapi import WebSocketDisconnect
 from pydantic import ValidationError
 
 import bolna.agent_manager.task_manager as task_manager_module
+from bolna.agent_manager.models import ComponentLatencies
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.enums import ChatFirstTurn, HangupReason, LogComponent, LogDirection
 from bolna.helpers.conversation_history import ConversationHistory
@@ -46,6 +47,10 @@ def make_chat_tm():
     tm._chat_lid_turns = []
     tm._chat_reply_script = None
     tm._chat_lid_events = []
+    # A tool follow-up records its own LLM row.
+    tm.llm_latencies = ComponentLatencies()
+    tm.llm_config = {}
+    tm.conversation_start_init_ts = 0
     return tm
 
 
@@ -391,6 +396,7 @@ async def _generation_with_tool_call(textual_response, turn_based):
     tm.tools["input"] = MagicMock(reset_response_heard_by_user=MagicMock())
     tm._inject_language_instruction = lambda messages: messages
     tm.prompt_transcript_due = lambda speculative=False: False
+    tm.language_lock_reminder_due = lambda: False
     tm._TaskManager__store_into_history = MagicMock()
     tm._commit_staged_assistant_history = MagicMock()
     tm._TaskManager__execute_function_call = AsyncMock()

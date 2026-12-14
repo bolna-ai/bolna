@@ -432,6 +432,7 @@ class AssemblyAITranscriber(BaseTranscriber):
                         await self._send_pending_configuration(ws)
                         await ws.send(audio_data)
                         self.count_audio_sent(len(audio_data), self.sampling_rate)
+                        self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
                     except ConnectionClosedError as e:
                         logger.error(f"Connection closed while sending data: {e}")
                         break
@@ -505,6 +506,7 @@ class AssemblyAITranscriber(BaseTranscriber):
 
                             data = {"type": "transcript", "content": transcript}
                             try:
+                                speech_end_stamp = self.stamp_caller_speech_end(self._turn_start_epoch_ms)
                                 if self.current_turn_start_time is not None:
                                     total_stream_duration = time.perf_counter() - self.current_turn_start_time
                                     self.meta_info["transcriber_total_stream_duration"] = total_stream_duration
@@ -527,6 +529,7 @@ class AssemblyAITranscriber(BaseTranscriber):
                                         "asr_start_epoch_ms": self._turn_start_epoch_ms,
                                         "asr_finalized_epoch_ms": timestamp_ms(),
                                         "final_transcript": transcript,
+                                        **speech_end_stamp,
                                     }
                                     self.turn_latencies.append(turn_info)
 

@@ -155,6 +155,7 @@ async def _static_turn(is_silence_trigger=False, stage_history=None):
     tm._stage_assistant_history = stage_history or MagicMock()
     tm._inject_language_instruction = lambda messages: messages
     tm.prompt_transcript_due = lambda speculative=False: False
+    tm.language_lock_reminder_due = lambda: False
     tm._apply_node_interruption_threshold = lambda node: None
     tm._synthesize = AsyncMock()
 
