@@ -24,6 +24,7 @@ from bolna.transcriber.zoom_scribe_transcriber import MULTILINGUAL, ZoomScribeTr
         ("zoom-scribe-de", "de", "de-DE"),
         ("zoom-scribe-es", "es", "es-ES"),
         (MULTILINGUAL, "auto", None),
+        (MULTILINGUAL, "en", "en-US"),
     ],
 )
 def test_agent_configuration(model, language, locale):
@@ -32,9 +33,19 @@ def test_agent_configuration(model, language, locale):
     session = provider("default", model=config.model, language=config.language).session_update()
     assert session["config"]["model"] == model
     assert session["config"].get("language") == locale
-    assert session["config"].get("language_detection") == (
-        {"mode": "continuous", "candidate_languages": ["ko-KR"]} if language == "ko" else None
-    )
+    if model != MULTILINGUAL:
+        assert "language_detection" not in session["config"]
+    elif language == "ko":
+        assert session["config"]["language_detection"] == {"mode": "continuous", "candidate_languages": ["ko-KR"]}
+    else:
+        assert session["config"]["language_detection"] == {"mode": "continuous"}
+
+
+def test_multilingual_defaults_to_continuous_detection_without_a_language():
+    config = ZoomScribeTranscriber("default").session_update()["config"]
+    assert config["model"] == MULTILINGUAL
+    assert "language" not in config
+    assert config["language_detection"] == {"mode": "continuous"}
 
 
 @pytest.mark.parametrize(("model", "language"), [("whisper", "en"), (MULTILINGUAL, "hi"), ("zoom-scribe-en-pro", "zh")])
