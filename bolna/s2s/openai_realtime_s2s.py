@@ -6,6 +6,7 @@ from typing import AsyncGenerator, List, Optional
 
 import websockets
 
+from bolna.constants import AUTO_LANGUAGE_VALUES
 from bolna.helpers.logger_config import configure_logger
 from .base_s2s import MAX_RECONNECT_ATTEMPTS, RECONNECT_DELAY_S, BaseS2SProvider
 from .events import (
@@ -166,6 +167,8 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
             # How long the classifier lets a hesitant caller keep the floor.
             turn_detection["eagerness"] = self.eagerness
 
+        # OpenAI rejects session.update on a value like "unknown"; leaving it out auto-detects.
+        language = (self.language or "").strip()
         config: dict = {
             "type": "realtime",
             "output_modalities": ["audio"],
@@ -177,8 +180,8 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
                     # Without a language the model auto-detects per utterance and can
                     # transcribe a caller into the wrong script mid-call.
                     "transcription": (
-                        {"model": self.transcription_model, "language": self.language}
-                        if self.language
+                        {"model": self.transcription_model, "language": language}
+                        if language.lower() not in AUTO_LANGUAGE_VALUES
                         else {"model": self.transcription_model}
                     ),
                 },
