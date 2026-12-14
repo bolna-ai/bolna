@@ -204,7 +204,7 @@ SONIOX_HINT_LANGUAGES = frozenset(
         "th", "tr", "uk", "ur", "vi", "cy",
     }
 )  # fmt: skip
-SONIOX_AUTO_LANGUAGE_VALUES = {"", "multi", "auto", "multilingual", "unknown"}
+AUTO_LANGUAGE_VALUES = {"", "multi", "auto", "multilingual", "unknown"}
 # CJK Unified Ideographs and Extension A. Chinese has no spaces between words, so word counts treat
 # each of these characters as a word.
 HAN_CHARACTER_RANGES = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF))
