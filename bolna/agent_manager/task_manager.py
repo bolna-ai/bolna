@@ -124,6 +124,7 @@ from bolna.exceptions import BolnaComponentError, LLMError, SynthesizerError, Tr
 from bolna.prompts import *
 from bolna.helpers.language_detector import LanguageDetector
 from bolna.helpers.jev_language_switcher import DRIFT_MIN_SECONDS, SUBSTANTIVE_MIN, build_language_switcher
+from bolna.helpers.hangup_judge import HangupJudge, hangup_transcript
 from bolna.helpers.chat_language import (
     build_chat_language_switcher,
     build_chat_lid_record,
@@ -941,6 +942,8 @@ class TaskManager(BaseManager):
             self.synthesizer_voice = provider_config.get("voice")
             self.hangup_detail = None
             self.end_call_primary = False  # set below if task_config opts in
+            self.hangup_judge = None
+            self.hangup_condition = None
 
             self.handle_accumulated_message_task = None
             # self.initial_silence_task = None
@@ -1009,7 +1012,13 @@ class TaskManager(BaseManager):
                 self.use_fillers = (
                     self.conversation_config.get("use_fillers", False) and not self.turn_based_conversation
                 )
-                self.use_llm_to_determine_hangup = self.conversation_config.get("hangup_after_LLMCall", False)
+                # A speech-to-speech call never reaches the turn handler the judge runs in.
+                if not self.__is_s2s():
+                    self.hangup_judge = HangupJudge.from_config(self.conversation_config.get("hangup_judge"))
+                # The judge replaces both old ways to hang up: the prompt check and the end_call tool.
+                self.use_llm_to_determine_hangup = (
+                    self.conversation_config.get("hangup_after_LLMCall", False) and self.hangup_judge is None
+                )
                 self.check_for_completion_prompt = None
                 if self.use_llm_to_determine_hangup:
                     self.check_for_completion_prompt = self.conversation_config.get("call_cancellation_prompt", None)
@@ -5469,6 +5478,12 @@ class TaskManager(BaseManager):
         elif self.turn_based_conversation:
             self.history.append({"role": "user", "content": message["data"]})
         messages = self.conversation_history.get_copy()
+        hangup_verdict_task = None
+        if self.hangup_judge is not None and not self.turn_based_conversation:
+            # Asked on the caller's turn and run beside the reply, so the verdict adds no wait to it.
+            hangup_verdict_task = asyncio.create_task(
+                self.hangup_judge.decide(hangup_transcript(messages), dict(meta_info), self.run_id)
+            )
 
         # Request logs converted inside do_llm_generation for knowledgebase agent
         if not self.__is_knowledgebase_agent() and not self.__is_graph_agent():
@@ -5495,7 +5510,17 @@ class TaskManager(BaseManager):
         except asyncio.CancelledError:
             # On the eager stub or the completed entry.
             self.stamp_llm_cancelled(meta_info)
+            if hangup_verdict_task is not None:
+                hangup_verdict_task.cancel()
             raise
+        except Exception:
+            # A failed reply leaves no turn for the verdict to close.
+            if hangup_verdict_task is not None:
+                hangup_verdict_task.cancel()
+            raise
+
+        if hangup_verdict_task is not None and await self.hang_up_on_verdict(hangup_verdict_task, meta_info):
+            return
 
         # TODO : Write a better check for completion prompt
 
@@ -5574,6 +5599,35 @@ class TaskManager(BaseManager):
 
         self.llm_processed_request_ids.add(self.current_request_id)
         llm_response = ""
+
+    async def hang_up_on_verdict(self, verdict_task, meta_info) -> bool:
+        """Hang up once the reply has played if the judge picked an end reason; True when it did."""
+        if self.conversation_ended or self.has_transfer or self._trunk_transfer_ringing():
+            verdict_task.cancel()
+            return False
+        verdict = await verdict_task
+        self.llm_latencies.other_latencies.append(
+            {
+                "type": "hangup_check",
+                "ts_ms": round(time.time() * 1000 - self.conversation_start_init_ts, 2),
+                "latency_ms": verdict.latency_ms,
+                "model": self.hangup_judge.model,
+                "provider": self.hangup_judge.decision_model.provider.value,
+                "sequence_id": meta_info.get("sequence_id"),
+                "turn_id": meta_info.get("turn_id"),
+            }
+        )
+        if verdict.end_reason is None or self.hangup_triggered or self.conversation_ended:
+            return False
+        # The caller began a new turn while the verdict was on its way, so it no longer answers the last one.
+        if self.interruption_manager and self.interruption_manager.is_user_speaking():
+            logger.info(f"Hangup judge verdict dropped, the caller is speaking again | condition={verdict.end_reason}")
+            return False
+        logger.info(f"Hangup judge ended the call | condition={verdict.end_reason}")
+        self.hangup_condition = verdict.end_reason
+        self.hangup_detail = HangupReason.LLM_PROMPTED_HANGUP
+        await self.process_call_hangup()
+        return True
 
     def _enter_hangup_state(self):
         self.hangup_triggered = True
@@ -10998,6 +11052,7 @@ class TaskManager(BaseManager):
                         "synthesizer_chunk_marks": self.mark_event_meta_data.get_chunk_marks(),
                     },
                     "hangup_detail": self.hangup_detail,
+                    "hangup_judge_usage": self.hangup_judge.usage() if self.hangup_judge else None,
                     "has_transfer": self.has_transfer,
                 }
 
@@ -11033,6 +11088,7 @@ class TaskManager(BaseManager):
                     if self.hangup_triggered_at
                     else None,
                     "hangup_detail": self.hangup_detail.value if self.hangup_detail else None,
+                    "hangup_condition": self.hangup_condition,
                     "hangup_decision_ms": round(self.hangup_decision_at * 1000 - self.conversation_start_init_ts, 2)
                     if self.hangup_decision_at
                     else None,
