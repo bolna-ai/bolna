@@ -366,6 +366,7 @@ LANGUAGE_NAMES = {
     "th": "Thai",
     "vi": "Vietnamese",
     "od": "Odia",
+    "as": "Assamese",
     "zh": "Mandarin Chinese",
 }
 

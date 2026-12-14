@@ -984,6 +984,7 @@ class JevLanguageSwitcher(LanguageSwitcher):
         self.usage_totals = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "requests": 0}
         self.last_usage = None
         self.models_used: list = []
+        self.usage_by_model: dict = {}
         self._api_key = os.getenv("TYPESAFE_API_KEY", "").strip()
         self._api_base = (os.getenv("TYPESAFE_API_BASE") or DEFAULT_JEV_API_BASE).rstrip("/")
         self.has_credentials = bool(self._api_key)
