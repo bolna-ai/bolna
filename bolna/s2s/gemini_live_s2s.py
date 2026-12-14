@@ -7,7 +7,7 @@ from typing import AsyncGenerator, List, Optional
 
 import websockets
 
-from bolna.constants import SONIOX_AUTO_LANGUAGE_VALUES
+from bolna.constants import AUTO_LANGUAGE_VALUES
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import clean_gemini_schema
 from .base_s2s import MAX_RECONNECT_ATTEMPTS, RECONNECT_DELAY_S, BaseS2SProvider
@@ -159,8 +159,9 @@ class GeminiLiveS2S(BaseS2SProvider):
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self.voice}}},
         }
         # Gemini closes the session (1007) on a code that isn't BCP-47; leaving it out auto-detects.
-        if self.language and self.language not in SONIOX_AUTO_LANGUAGE_VALUES:
-            generation_config["speechConfig"]["languageCode"] = self.language
+        language = (self.language or "").strip()
+        if language.lower() not in AUTO_LANGUAGE_VALUES:
+            generation_config["speechConfig"]["languageCode"] = language
         if self.temperature is not None:
             generation_config["temperature"] = self.temperature
 

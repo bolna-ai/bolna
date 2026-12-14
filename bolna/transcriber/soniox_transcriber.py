@@ -16,7 +16,7 @@ from bolna.helpers.utils import build_soniox_config, create_ws_data_packet, soni
 from bolna.enums import TelephonyProvider
 from bolna.constants import (
     MEASURED_FRAME_PROVIDERS,
-    SONIOX_AUTO_LANGUAGE_VALUES,
+    AUTO_LANGUAGE_VALUES,
     SONIOX_DEFAULT_MULTILINGUAL_HINTS,
     SONIOX_ENDPOINT_TOKEN,
     SONIOX_FINALIZE_DISCARD_S,
@@ -143,7 +143,7 @@ class SonioxTranscriber(BaseTranscriber):
         if self.language_hints:
             return [h for h in self.language_hints if h]
         lang = (self.language or "").lower()
-        if lang in SONIOX_AUTO_LANGUAGE_VALUES:
+        if lang in AUTO_LANGUAGE_VALUES:
             return SONIOX_DEFAULT_MULTILINGUAL_HINTS
         if self.hinglish:
             return ["hi", "en"]

@@ -1041,6 +1041,11 @@ class TestLanguagePinning:
         transcription = make_openai()._build_session_config()["audio"]["input"]["transcription"]
         assert "language" not in transcription
 
+    @pytest.mark.parametrize("language", ["unknown", "Unknown", " multi ", "auto"])
+    def test_openai_omits_auto_detect_markers(self, language):
+        transcription = make_openai(language=language)._build_session_config()["audio"]["input"]["transcription"]
+        assert "language" not in transcription
+
     def test_gemini_sends_the_language_code(self):
         setup = make_gemini(language="hi-IN")._build_setup()
         assert setup["generationConfig"]["speechConfig"]["languageCode"] == "hi-IN"
@@ -1049,7 +1054,7 @@ class TestLanguagePinning:
         setup = make_gemini()._build_setup()
         assert "languageCode" not in setup["generationConfig"]["speechConfig"]
 
-    @pytest.mark.parametrize("language", ["unknown", "multi", "auto"])
+    @pytest.mark.parametrize("language", ["unknown", "Unknown", " multi ", "auto"])
     def test_gemini_omits_auto_detect_markers(self, language):
         setup = make_gemini(language=language)._build_setup()
         assert "languageCode" not in setup["generationConfig"]["speechConfig"]
