@@ -147,11 +147,14 @@ class OpenAICompatibleLLM(BaseLLM):
         return best
 
     @staticmethod
-    def _find_text_tool_call_start(text, offered):
+    def _find_text_tool_call_start(text, offered, tool_choice=None):
         """Earliest index where a narrated tool call begins: a `functions.` prefix, or an offered
         tool name that sits inside an unclosed { } wrapper (e.g. {type:transfer_call_..}). A bare
         tool name in plain text is left as speech, so a tool named like a common word ('book') never
-        triggers on an ordinary sentence. Returns -1 if none."""
+        triggers on an ordinary sentence. Under a forced function, a reply that opens with { is
+        the call's arguments written as text. Returns -1 if none."""
+        if isinstance(tool_choice, dict) and text.lstrip().startswith("{"):
+            return 0
         idx = -1
         m = re.search(r"functions\.\w", text)
         if m:
@@ -215,6 +218,24 @@ class OpenAICompatibleLLM(BaseLLM):
             logger.warning(f"Could not parse text tool call args for {func_name}: {raw[:100]}")
             return None
 
+    @staticmethod
+    def _parse_forced_arguments(text, tool_choice):
+        """(func_name, args_json_str) when a forced function's arguments come back as a bare JSON
+        object, or None. Constrained Gemma can pad whitespace after a value until max_tokens; an
+        object cut off in that padding is closed, as every value before the padding is whole."""
+        name = (tool_choice.get("function") or {}).get("name") if isinstance(tool_choice, dict) else None
+        body = text.strip()
+        if not name or not body.startswith("{"):
+            return None
+        candidates = [body, body.rstrip(",") + "}"] if text[-1:].isspace() and body != "{" else [body]
+        for candidate in candidates:
+            try:
+                if isinstance(json.loads(candidate), dict):
+                    return name, candidate
+            except json.JSONDecodeError:
+                pass
+        return None
+
     def _try_rescue_text_tool_call(self, text, model_args, meta_info, answer, latency_data):
         """Attempt to execute a tool call that was output as plain text instead of delta.tool_calls.
 
@@ -231,7 +252,7 @@ class OpenAICompatibleLLM(BaseLLM):
         if isinstance(offered, str):
             offered = json.loads(offered)
 
-        parsed = self._parse_text_tool_call(text)
+        parsed = self._parse_text_tool_call(text) or self._parse_forced_arguments(text, model_args.get("tool_choice"))
         if parsed:
             func_name, args_str = parsed
             args_recovered = False
