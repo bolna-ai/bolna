@@ -96,6 +96,7 @@ class TtsResponseCache:
         """A stored reply's (audio_format, chunks) when this process holds it; otherwise load it in the background, None."""
         blob = recall_clip(object_key)
         if blob is None:
+            logger.info(f"Reply clip {object_key} is not in this process yet, synthesizing live")
             self._load(object_key)
             return None
         try:
@@ -114,12 +115,18 @@ class TtsResponseCache:
         task.add_done_callback(_background.discard)
 
     async def _load_clip(self, object_key):
+        started = time.perf_counter()
         try:
             blob = await self._read(object_key)
+            elapsed_ms = (time.perf_counter() - started) * 1000
             if blob and decode_clip(blob)[1]:
                 remember_clip(object_key, blob)
+                logger.info(f"Loaded reply clip {object_key} in {elapsed_ms:.0f} ms ({len(blob)} bytes)")
+            else:
+                logger.info(f"Reply clip {object_key} read back empty in {elapsed_ms:.0f} ms")
         except Exception as e:
-            logger.error(f"Could not load reply clip {object_key}: {e}")
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            logger.error(f"Could not load reply clip {object_key} in {elapsed_ms:.0f} ms: {e}")
         finally:
             _loading.discard(object_key)
 
@@ -161,8 +168,13 @@ class TtsResponseCache:
     async def _load_manifest(self, prefix, manifest):
         try:
             cutoff = time.time() - self.max_age_s
-            manifest.keys = {key for key, modified in await self._list(prefix) if modified >= cutoff}
-            logger.info(f"Loaded {len(manifest.keys)} reply clips under {prefix}")
+            started = time.perf_counter()
+            listed = await self._list(prefix)
+            manifest.keys = {key for key, modified in listed if modified >= cutoff}
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            logger.info(
+                f"Loaded {len(manifest.keys)} of {len(listed)} reply clips under {prefix} in {elapsed_ms:.0f} ms"
+            )
         except Exception as e:
             logger.error(f"Could not list reply clips under {prefix}: {e}")
         finally:
