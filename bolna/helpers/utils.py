@@ -473,7 +473,10 @@ async def store_raw_audio_bytes(audio, filename, agent_name=None, audio_format="
     if not local:
         etag = await put_s3_file_if(BUCKET_NAME, file_key, audio, IfNoneMatch="*")
         return None if etag is None else bool(etag)
-    if os.path.isfile(os.path.join(PREPROCESS_DIR, file_key)):
+    path = os.path.realpath(os.path.join(PREPROCESS_DIR, file_key))
+    if not path.startswith(os.path.realpath(PREPROCESS_DIR) + os.sep):
+        raise ValueError(f"Clip path {file_key} is outside {PREPROCESS_DIR}")
+    if os.path.isfile(path):
         return False
     return await store_file(file_key=file_key, file_data=audio, content_type=audio_format, local=True)
 

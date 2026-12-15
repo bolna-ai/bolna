@@ -313,3 +313,11 @@ async def test_clips_round_trip_through_local_storage(tmp_path, monkeypatch):
     )
 
     assert await utils.get_raw_audio_bytes("abc", "agent", "mulaw", local=True) == MULAW_CLIP
+
+
+@pytest.mark.asyncio
+async def test_a_local_clip_path_outside_the_clip_directory_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(utils, "PREPROCESS_DIR", str(tmp_path / "agent_data"))
+    with pytest.raises(ValueError):
+        await utils.store_raw_audio_bytes(MULAW_CLIP, "abc", agent_name="..", audio_format="mulaw", local=True)
+    assert not list(tmp_path.rglob("*.mulaw"))
