@@ -251,12 +251,26 @@ def test_the_tap_uses_the_calls_soniox_region_and_its_key(monkeypatch):
     assert (detector._host, detector._api_key) == ("stt-rt.in.soniox.com", "india-key")
 
 
-def test_a_reconnect_moves_the_tap_to_the_calls_next_region(monkeypatch):
+@pytest.mark.parametrize("error_code", [401, 429])
+def test_a_region_that_refuses_the_session_moves_the_tap_to_the_calls_next_region(monkeypatch, error_code):
+    monkeypatch.setenv("SONIOX_IN_API_KEY", "india-key")
+    monkeypatch.setenv("SONIOX_EU_API_KEY", "eu-key")
+    detector = SonioxLID(None, {"soniox_regions": ["in", "eu"]})
+    with pytest.raises(ConnectionError):
+        detector._handle_message({"error_code": error_code, "error_message": "refused"})
+    detector._on_reconnect_reset()
+    assert (detector._host, detector._api_key) == ("stt-rt.eu.soniox.com", "eu-key")
+
+
+def test_a_dropped_socket_reconnects_to_the_same_region(monkeypatch):
+    # A network blip on an India call shouldn't send the rest of the call abroad.
     monkeypatch.setenv("SONIOX_IN_API_KEY", "india-key")
     monkeypatch.setenv("SONIOX_EU_API_KEY", "eu-key")
     detector = SonioxLID(None, {"soniox_regions": ["in", "eu"]})
     detector._on_reconnect_reset()
-    assert (detector._host, detector._api_key) == ("stt-rt.eu.soniox.com", "eu-key")
+    assert detector._host == "stt-rt.in.soniox.com"
+    with pytest.raises(ConnectionError):
+        detector._handle_message({"error_code": 500, "error_message": "internal"})
     detector._on_reconnect_reset()
     assert detector._host == "stt-rt.in.soniox.com"
 
@@ -266,5 +280,3 @@ def test_without_regions_the_tap_uses_the_env_host_and_key(monkeypatch):
     monkeypatch.setenv("SONIOX_API_KEY", "default-key")
     detector = SonioxLID(None, {})
     assert (detector._host, detector._api_key) == ("stt-rt.in.soniox.com", "default-key")
-    detector._on_reconnect_reset()
-    assert detector._host == "stt-rt.in.soniox.com"

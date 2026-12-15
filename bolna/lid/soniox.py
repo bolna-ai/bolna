@@ -34,6 +34,7 @@ class SonioxLID(LIDBackend):
         # Keys are region-bound, so the tap uses the call's Soniox regions like the transcriber does.
         self.endpoints = resolve_soniox_endpoints(config.get("soniox_regions"))
         self.endpoint_index = 0
+        self.refused_by_region = False
         self.select_endpoint()
         self._telephony = config.get("telephony_provider", "")
         # Telephony streams 8kHz; Soniox accepts mulaw/pcm natively, no resampling.
@@ -118,9 +119,11 @@ class SonioxLID(LIDBackend):
     def _on_reconnect_reset(self):
         # The unconfirmed words were the dead socket's; the new one has heard nothing yet.
         self.hearing_speech = False
-        # A region that dropped or refused the session gets a turn off: try the next one, if the call has one.
-        self.endpoint_index = (self.endpoint_index + 1) % len(self.endpoints)
-        self.select_endpoint()
+        # Only a refusal (bad key, over capacity) moves to the next region; a dropped socket retries the same one.
+        if self.refused_by_region:
+            self.refused_by_region = False
+            self.endpoint_index = (self.endpoint_index + 1) % len(self.endpoints)
+            self.select_endpoint()
 
     def utterance_pending(self) -> bool:
         """An utterance is buffered only on <end>, which lands tens of ms after the main recognizer's final for
@@ -129,6 +132,7 @@ class SonioxLID(LIDBackend):
 
     def _handle_message(self, data: dict):
         if data.get("error_code") is not None:
+            self.refused_by_region = str(data.get("error_code")) in ("401", "429")
             raise ConnectionError(f"{data.get('error_code')}: {data.get('error_message')}")
         tokens = data.get("tokens", [])
         self.hearing_speech = any(
