@@ -5,6 +5,7 @@ from bolna.agent_manager.task_manager import TaskManager
 from bolna.enums import LogComponent, LogDirection
 
 REPLY = "Sure, which day works best for you?"
+NUDGE = "Are you still there?"
 
 
 class ScriptedSynthesizer:
@@ -44,6 +45,7 @@ def synthesizer_response_rows(packets):
     tm.yield_chunks = False
     tm.buffered_output_queue = asyncio.Queue()
     tm._response_captures = {}
+    tm._synthesizer_turn_ended = False
     tm.interruption_manager = MagicMock()
     tm.interruption_manager.is_valid_sequence.return_value = True
     output = MagicMock()
@@ -70,3 +72,9 @@ def test_a_chunk_without_text_writes_no_response_row():
     packets = [chunk(3), eos(3, text=""), chunk(4), eos(4, text="")]
 
     assert synthesizer_response_rows(packets) == [(3, REPLY), (4, REPLY)]
+
+
+def test_a_fixed_line_said_twice_gets_a_row_each_time():
+    packets = [chunk(-1, NUDGE, request_id="a"), chunk(-1, NUDGE, request_id="a"), chunk(-1, NUDGE, request_id="b")]
+
+    assert synthesizer_response_rows(packets) == [(-1, NUDGE), (-1, NUDGE)]

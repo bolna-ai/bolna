@@ -11,8 +11,9 @@ import asyncio
 import base64
 import json
 from collections import deque
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 import websockets
 from websockets.exceptions import ConnectionClosedError
 
@@ -304,3 +305,48 @@ def test_a_turn_retired_while_the_socket_reconnects_leaves_no_flush_to_mute_the_
     packets = asyncio.run(scenario())
 
     assert [(p["data"] == EOS, p["meta_info"]["sequence_id"]) for p in packets] == [(False, 5), (True, 5)]
+
+
+async def barge_in(synth):
+    synth.abandon_open_turn()
+    await synth.handle_interruption()
+
+
+async def next_push_alone(synth):
+    """A new final transcript cancels the reply without the interruption cleanup; the next push abandons it."""
+
+
+@pytest.mark.parametrize("cut", [barge_in, next_push_alone])
+def test_a_turn_cut_before_its_flush_does_not_open_the_next_reply(cut):
+    """Sarvam holds a turn's text until a flush, so a turn cut before its own flush would open the next reply."""
+
+    async def scenario():
+        retired = set()
+        synth = sarvam(retired)
+        synth.websocket = FinalsSocket([audio_frame(), FINAL_FRAME, audio_frame(), FINAL_FRAME])
+        await push(synth, 3, tts_start_ms=1.0, flush=False)
+        retired.add(3)
+        await cut(synth)
+        await push(synth, 4, tts_start_ms=2.0)
+        packets = synth.generate()
+        return synth, [await packets.__anext__() for _ in range(3)]
+
+    synth, packets = asyncio.run(scenario())
+
+    assert [(p["data"] == EOS, p["meta_info"]["sequence_id"]) for p in packets] == [(True, 3), (False, 4), (True, 4)]
+    # The cut turn's flush goes out ahead of the next turn's text.
+    assert [json.loads(m)["type"] for m in synth.websocket.sent] == ["text", "flush", "text", "flush"]
+
+
+def test_a_cut_turns_flush_on_a_closing_socket_is_no_connection_error():
+    async def scenario():
+        synth = sarvam(set())
+        synth.websocket = FinalsSocket([])
+        await push(synth, 3, tts_start_ms=1.0, flush=False)
+        synth.websocket.send = AsyncMock(side_effect=ConnectionClosedError(None, None))
+        synth.abandon_open_turn()
+        await synth.cut_turn_flush
+        return synth
+
+    # Its text closes with the socket and monitor_connection redials; a connection_error would end the call.
+    assert asyncio.run(scenario()).connection_error is None

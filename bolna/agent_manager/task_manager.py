@@ -8956,7 +8956,8 @@ class TaskManager(BaseManager):
                                     self._turn_audio_flushed.set()
 
                             # Every chunk of a reply carries its text; a later turn can repeat a reply word for word.
-                            response_key = (sequence_id, current_text)
+                            # Fixed lines all share sequence -1, so request_id tells a line said twice apart.
+                            response_key = (sequence_id, meta_info.get("request_id"), current_text)
                             if current_text and response_key not in logged_responses:
                                 logged_responses.add(response_key)
                                 logger.info(f"Writing response to log {meta_info.get('text')}")
