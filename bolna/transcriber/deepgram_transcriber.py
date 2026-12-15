@@ -34,6 +34,8 @@ class DeepgramTranscriber(BaseTranscriber):
     # one without words may never get an UtteranceEnd. With no words by then it stays recorded as unheard, unless
     # words the caller began speaking before it closed arrive ahead of the next SpeechStarted or UtteranceEnd.
     unheard_speech_timeout_ms = 3000
+    # Nova's SpeechStarted voice activity event, measured 0.42-0.54s after onset; Flux overrides it.
+    speech_onset_lag_s = 0.6
 
     @property
     def is_english(self):
@@ -138,6 +140,12 @@ class DeepgramTranscriber(BaseTranscriber):
         # Flux model support
         self.is_flux_model = model.startswith("flux-")
         self.is_flux_multi = model == "flux-general-multi"
+        # Read by task_manager: a nova final can land at a pause inside the caller's sentence (endpointing), and
+        # UtteranceEnd reports the end of their speech after it. Flux finalizes whole turns.
+        self.finalizes_at_pauses = not self.is_flux_model
+        if self.is_flux_model:
+            # Flux reports a turn start along with its first words.
+            self.speech_onset_lag_s = 1.0
         _eot_threshold = kwargs.get("eot_threshold")
         self.eot_threshold = _eot_threshold if _eot_threshold is not None else DEEPGRAM_FLUX_EOT_THRESHOLD
         self.eager_eot_threshold = kwargs.get("eager_eot_threshold")

@@ -37,6 +37,8 @@ class SmallestTranscriber(BaseTranscriber):
 
     # Attribution tag sent to Smallest AI so requests are tracked as bolna traffic.
     SOURCE = "bolna"
+    # Its speech_started marks the first audio of the call, so onset shows up as the first transcript.
+    speech_onset_lag_s = 1.0
 
     def __init__(
         self,

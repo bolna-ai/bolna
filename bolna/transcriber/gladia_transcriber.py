@@ -37,6 +37,9 @@ class GladiaTranscriber(BaseTranscriber):
     - Code-switching support for multilingual conversations
     """
 
+    # Gladia's speech_begin voice activity event reports onset like Deepgram's SpeechStarted.
+    speech_onset_lag_s = 0.6
+
     def __init__(
         self,
         telephony_provider: str,

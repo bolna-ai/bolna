@@ -18,6 +18,9 @@ load_dotenv()
 
 
 class AzureTranscriber(BaseTranscriber):
+    # No voice activity event: onset shows up as the first recognizing (partial) result.
+    speech_onset_lag_s = 1.0
+
     def __init__(
         self,
         telephony_provider,

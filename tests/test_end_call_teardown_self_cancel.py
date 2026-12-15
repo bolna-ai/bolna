@@ -42,6 +42,8 @@ def _make_task_manager(input_handler):
     task_manager.hangup_message_queued = False
     task_manager.turn_based_conversation = False
     task_manager.llm_task = None
+    task_manager._end_call_hangup_task = None
+    task_manager._hangup_processing = False
     task_manager.tools = {"input": input_handler, "output": _FakeOutputHandler()}
     task_manager.voicemail_handler = SimpleNamespace(cancel_task=lambda: None)
 
@@ -81,6 +83,31 @@ async def test_a_concurrent_llm_task_is_still_cancelled():
     assert stray.cancelled()
 
 
+async def test_a_goodbye_still_playing_out_is_cancelled_when_the_call_ends_another_way():
+    handler = _RecordingInputHandler()
+    task_manager = _make_task_manager(handler)
+    goodbye = asyncio.create_task(asyncio.sleep(30))
+    task_manager._end_call_hangup_task = goodbye
+
+    await _end_of_conversation(task_manager)
+    await asyncio.gather(goodbye, return_exceptions=True)
+
+    assert goodbye.cancelled()
+    assert handler.stop_calls == 1
+
+
+async def test_teardown_from_inside_the_goodbye_task_still_stops_the_input_handler():
+    handler = _RecordingInputHandler()
+    task_manager = _make_task_manager(handler)
+
+    teardown = asyncio.create_task(_end_of_conversation(task_manager))
+    task_manager._end_call_hangup_task = teardown
+    await asyncio.gather(teardown, return_exceptions=True)
+
+    assert not teardown.cancelled(), "teardown cancelled the task it was running on"
+    assert handler.stop_calls == 1
+
+
 async def test_end_call_hangup_teardown_is_not_awaited_inline():
     """The end_call tool is handled inside __do_llm_generation's own LLM_GENERATION_TIMEOUT_S
     window. process_call_hangup's teardown can legitimately outlast that window, so it must be
@@ -88,6 +115,7 @@ async def test_end_call_hangup_teardown_is_not_awaited_inline():
     gets cancelled mid-way by the same timeout meant to catch a hung LLM. BOLNA-2563."""
     tm = TaskManager.__new__(TaskManager)
     tm.run_id = "test-run"
+    tm.conversation_ended = False
     tm.conversation_history = MagicMock()
     tm.hangup_decision_at = None
     tm.interruption_manager = MagicMock()
@@ -96,23 +124,23 @@ async def test_end_call_hangup_teardown_is_not_awaited_inline():
     tm.tools = {"input": MagicMock(input_stream_ended=False)}
 
     hangup_started = asyncio.Event()
+    hangup_finished = asyncio.Event()
 
     async def _slow_teardown():
         hangup_started.set()
         await asyncio.sleep(0.2)
+        hangup_finished.set()
 
     tm.process_call_hangup = AsyncMock(side_effect=_slow_teardown)
 
     meta_info = {"request_id": "r1", "turn_id": 1, "response_uid": "u1"}
     resp = {"model_response": [], "tool_call_id": "tc1", "textual_response": "Goodbye!"}
 
-    start = asyncio.get_event_loop().time()
     await TaskManager._TaskManager__execute_function_call(
         tm, None, None, None, None, None, None, meta_info, None, END_CALL_FUNCTION_PREFIX, **resp
     )
-    elapsed = asyncio.get_event_loop().time() - start
 
-    assert elapsed < 0.1  # returned well before the mocked 0.2s teardown finished
+    assert not hangup_finished.is_set()  # returned before the mocked 0.2s teardown finished
     await asyncio.wait_for(hangup_started.wait(), timeout=1.0)  # the detached task did start
 
 
@@ -122,6 +150,7 @@ async def test_end_call_hangup_failure_is_logged_not_swallowed(caplog):
     surface it instead."""
     tm = TaskManager.__new__(TaskManager)
     tm.run_id = "test-run"
+    tm.conversation_ended = False
     tm.conversation_history = MagicMock()
     tm.hangup_decision_at = None
     tm.interruption_manager = MagicMock()
