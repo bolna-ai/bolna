@@ -20,6 +20,7 @@ import aiohttp
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
+from .base_synthesizer import handshake_rejection, raise_if_rejected
 from .elevenlabs_synthesizer import split_flushable
 from .stream_synthesizer import StreamSynthesizer
 from bolna.helpers.logger_config import configure_logger
@@ -504,10 +505,8 @@ class NavanaSynthesizer(StreamSynthesizer):
         except asyncio.TimeoutError:
             logger.error("Timeout while connecting to Navana TTS websocket")
         except InvalidHandshake as e:
-            error_msg = str(e)
             logger.error(f"Navana TTS handshake failed: {e}")
-            if "401" in error_msg or "403" in error_msg:
-                self.connection_error = error_msg
+            self.connection_error = handshake_rejection("Navana", e) or self.connection_error
         except ConnectionClosed as e:
             logger.error(f"Navana TTS closed the socket before ready: {e}")
         except Exception as e:
@@ -545,10 +544,12 @@ class NavanaSynthesizer(StreamSynthesizer):
                 ) as response:
                     if response.status == 200:
                         return await response.read()
+                    detail = (await response.text())[:300]
                     logger.error(
                         f"Navana TTS HTTP error: {response.status} request_id={response.headers.get('X-Request-Id')}"
-                        f" - {(await response.text())[:300]}"
+                        f" - {detail}"
                     )
+                    raise_if_rejected("Navana", response.status, detail)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.error(f"Navana TTS HTTP request failed: {e!r}")
         return None
