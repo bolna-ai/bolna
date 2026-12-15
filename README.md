@@ -263,6 +263,8 @@ These are the current supported ASRs Providers:
 | Zoom Scribe Live | `ZOOM_AI_API_KEY` |
 | Bolna (self-hosted, OpenAI Realtime transcription protocol) | `REALTIME_TRANSCRIBER_URL` (`{model}` is replaced by the model), `REALTIME_TRANSCRIBER_KEY` |
 
+[Test Zoom Scribe Live with a microphone or WAV file](examples/zoom_scribe_live.md).
+
 Set `tools_config.transcriber` to use Zoom Scribe Live. For English Pro, use a Zoom AI Services key with premium model access.
 
 ```json
