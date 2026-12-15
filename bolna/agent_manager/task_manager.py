@@ -529,6 +529,8 @@ class TaskManager(BaseManager):
         self.tts_response_cache_config = self.kwargs.pop("tts_response_cache", None)
         self.tts_response_cache = None
         self._response_captures = {}
+        # Whether the synthesizer's last item ended a turn, so its next audio opens the next turn.
+        self._synthesizer_turn_ended = True
         self._synth_pushed_sequences = set()
         self._replayed_reply_keys = set()
         # Characters played from stored audio instead of being synthesized: billed, but not rendered.
@@ -8638,13 +8640,17 @@ class TaskManager(BaseManager):
                     return original[: index + 1]
         return self.update_transcript_for_interruption(original, rendered)
 
-    def __capture_reply_audio(self, message):
-        """Keep a learning reply's live audio; at its end, hand the whole clip to the cache."""
+    def __capture_reply_audio(self, message, follows_turn_end):
+        """Keep a learning reply's live audio; at its end, hand the whole clip to the cache.
+
+        follows_turn_end: the synthesizer's previous item ended a turn."""
         meta_info = message["meta_info"]
         capture = self._response_captures.get(meta_info.get("sequence_id"))
         if capture is None:
             return
         if message["data"] != b"\x00":
+            if not capture.chunks:
+                capture.opened_its_turn = follows_turn_end
             capture.chunks.append((message["data"], meta_info.get("text_synthesized", "")))
             capture.audio_format = meta_info.get("format")
         if not meta_info.get("end_of_synthesizer_stream"):
@@ -8653,7 +8659,11 @@ class TaskManager(BaseManager):
         if capture.chunks:
             seconds = sum(wire_seconds(audio, capture.wire_format == "mulaw") for audio, _ in capture.chunks)
             finished_for = meta_info.get("turn_audio_complete_for")
-            provider_finished = finished_for is not None and finished_for == meta_info["sequence_id"]
+            # Audio between the previous turn's end and this reply's first chunk was this reply's opening, tagged
+            # with leftover text of the reply before it, so the provider's finish does not vouch for this capture.
+            provider_finished = (
+                capture.opened_its_turn and finished_for is not None and finished_for == meta_info["sequence_id"]
+            )
             self.tts_response_cache.finish_capture(capture, seconds, provider_finished)
 
     def __language_directive(self, label: str) -> str:
@@ -9033,6 +9043,8 @@ class TaskManager(BaseManager):
 
                         is_first_message = meta_info.get("is_first_message", False)
                         sequence_id = meta_info.get("sequence_id", None)
+                        follows_turn_end = self._synthesizer_turn_ended
+                        self._synthesizer_turn_ended = bool(meta_info.get("end_of_synthesizer_stream"))
 
                         # Check if the message is valid to process
                         if is_first_message or (
@@ -9058,7 +9070,7 @@ class TaskManager(BaseManager):
                                 self.__enqueue_synthesized(message)
                                 if meta_info.get("synthesis_failed"):
                                     self.__keep_rendered_text(meta_info)
-                                self.__capture_reply_audio(message)
+                                self.__capture_reply_audio(message, follows_turn_end)
                             else:
                                 # Non-streaming output
                                 logger.info("Stream not enabled, sending entire audio")

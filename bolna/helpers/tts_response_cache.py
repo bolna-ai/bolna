@@ -46,6 +46,8 @@ class Capture:
     chunks: list = field(default_factory=list)
     audio_format: str | None = None
     wire_format: str | None = None
+    # Its first audio came straight after the previous turn's end, so none of its opening went to another sequence.
+    opened_its_turn: bool = False
 
 
 _manifests: dict[str, Manifest] = {}
