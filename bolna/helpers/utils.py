@@ -30,6 +30,8 @@ from bolna.constants import (
     HAN_CHARACTER_RANGES,
     PREPROCESS_DIR,
     PRE_FUNCTION_CALL_MESSAGE,
+    SONIOX_REGION_HOSTS,
+    SONIOX_WEBSOCKET_HOST,
     TRANSFERING_CALL_FILLER,
     END_CALL_FUNCTION_PREFIX,
     UPDATE_MEMORY_FUNCTION_NAME,
@@ -1523,6 +1525,25 @@ def soniox_ws_url(host):
     """Soniox realtime WS endpoint — single source of truth for transcriber + LID tap."""
     protocol = os.getenv("SONIOX_HOST_PROTOCOL", "wss")
     return f"{protocol}://{host}/transcribe-websocket"
+
+
+def resolve_soniox_endpoints(regions, transcriber_key=None):
+    """The regions, in order, whose key is in env, else the env host; a customer key always uses the env host."""
+    if regions and not transcriber_key:
+        endpoints = [
+            {"label": region, "host": SONIOX_REGION_HOSTS[region], "api_key": api_key}
+            for region in regions
+            if region in SONIOX_REGION_HOSTS and (api_key := os.getenv(f"SONIOX_{region.upper()}_API_KEY"))
+        ]
+        if endpoints:
+            return endpoints
+    return [
+        {
+            "label": "default",
+            "host": os.getenv("SONIOX_HOST", SONIOX_WEBSOCKET_HOST),
+            "api_key": transcriber_key or os.getenv("SONIOX_API_KEY"),
+        }
+    ]
 
 
 def build_soniox_config(model, audio_format, sample_rate, **extras):
