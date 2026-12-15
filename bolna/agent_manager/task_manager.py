@@ -5687,7 +5687,9 @@ class TaskManager(BaseManager):
                     run_id=self.run_id,
                 )
                 followup_meta_info = self._spawn_followup_meta_info(meta_info)
-                await self.generate_followup(messages, followup_meta_info, next_step, should_trigger_function_call=False)
+                await self.generate_followup(
+                    messages, followup_meta_info, next_step, should_trigger_function_call=False
+                )
         except BaseException:
             # No goodbye is left to barge into.
             self._hangup_interruptible_window = False
@@ -5871,8 +5873,7 @@ class TaskManager(BaseManager):
         self.call_hangup_message_config = None
         # Detached, not awaited: process_call_hangup's teardown (goodbye playout wait, hangup-chunk
         # wait, stop_handler) can legitimately take a long time and must not be cancelled mid-way
-        # with the task that armed it - same failure mode as BOLNA-2563, reached via a goodbye
-        # instead of the hangup-decision check. Held on self, not _usage_tasks, so a reference
+        # with the task that armed it. Held on self, not _usage_tasks, so a reference
         # survives (see _usage_tasks' own comment) without an unrelated cleanup sweep
         # ever cancelling this specific task. Done callback so a raised exception doesn't
         # just vanish with the task (mirrors _s2s_on_task_done, same reasoning).
