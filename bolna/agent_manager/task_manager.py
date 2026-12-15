@@ -5687,9 +5687,7 @@ class TaskManager(BaseManager):
                     run_id=self.run_id,
                 )
                 followup_meta_info = self._spawn_followup_meta_info(meta_info)
-                await self.__do_llm_generation(
-                    messages, followup_meta_info, next_step, should_trigger_function_call=False
-                )
+                await self.generate_followup(messages, followup_meta_info, next_step, should_trigger_function_call=False)
         except BaseException:
             # No goodbye is left to barge into.
             self._hangup_interruptible_window = False

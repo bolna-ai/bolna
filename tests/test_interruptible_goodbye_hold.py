@@ -107,6 +107,8 @@ def _task_manager():
     tm._end_call_hangup_task = None
     tm.function_call_in_flight = True
     tm.run_id = "run"
+    tm.task_config = {"tools_config": {}}
+    tm.llm_latencies = SimpleNamespace(turn_latencies=[])
 
     tm.stream = True
     tm.transcriber_output_queue = asyncio.Queue()
