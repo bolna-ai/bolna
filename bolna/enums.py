@@ -104,6 +104,14 @@ class TranscriberProvider(str, Enum):
         return [provider.value for provider in cls]
 
 
+class SpeechTimeSource(str, Enum):
+    """Where an ASR turn's caller speech start or end time came from."""
+
+    PROVIDER = "provider"  # the ASR provider's own timing
+    ENERGY = "energy"  # the inbound frames' energy: the caller's voiced audio
+    ESTIMATED = "estimated"  # neither: e.g. a forced final's last received word, the first transcript's arrival
+
+
 class LLMProvider(str, Enum):
     """Enum for LLM providers."""
 

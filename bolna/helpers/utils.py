@@ -18,8 +18,9 @@ import aiofiles
 import scipy.signal
 from scipy.io import wavfile
 from botocore.exceptions import BotoCoreError, ClientError
+from aiobotocore.config import AioConfig
 from aiobotocore.session import AioSession
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import contextmanager
 from enum import Enum
 from dotenv import load_dotenv
 from pydantic import create_model
@@ -30,6 +31,8 @@ from bolna.constants import (
     HAN_CHARACTER_RANGES,
     PREPROCESS_DIR,
     PRE_FUNCTION_CALL_MESSAGE,
+    SONIOX_REGION_HOSTS,
+    SONIOX_WEBSOCKET_HOST,
     TRANSFERING_CALL_FILLER,
     END_CALL_FUNCTION_PREFIX,
     UPDATE_MEMORY_FUNCTION_NAME,
@@ -44,6 +47,10 @@ load_dotenv()
 BUCKET_NAME = os.getenv("BUCKET_NAME")
 RECORDING_BUCKET_NAME = os.getenv("RECORDING_BUCKET_NAME")
 RECORDING_BUCKET_URL = os.getenv("RECORDING_BUCKET_URL")
+# Requests one process may have open to S3 at once, shared by every call it serves.
+S3_MAX_CONNECTIONS = 50
+# Each event loop's S3 client, as a future so concurrent first uses share one.
+_s3_clients = {}
 
 _LOG_DIR = "./logs"
 os.makedirs(_LOG_DIR, exist_ok=True)
@@ -300,53 +307,89 @@ def raw_to_mulaw(raw_bytes):
     return mulaw_encoded
 
 
-async def get_s3_file(bucket_name=BUCKET_NAME, file_key=""):
-    session = AioSession()
+async def s3_client():
+    """This event loop's S3 client, made once and kept: making one blocks the loop for tens of milliseconds."""
+    loop = asyncio.get_running_loop()
+    for closed in [other for other in _s3_clients if other.is_closed()]:
+        del _s3_clients[closed]
+    client = _s3_clients.get(loop)
+    if client is None or client.cancelled():
+        client = _s3_clients[loop] = asyncio.ensure_future(_open_s3_client())
+    try:
+        return await asyncio.shield(client)
+    except Exception:
+        if _s3_clients.get(loop) is client:
+            del _s3_clients[loop]
+        raise
 
-    async with AsyncExitStack() as exit_stack:
-        s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-        try:
-            response = await s3_client.get_object(Bucket=bucket_name, Key=file_key)
-        except ClientError as error:
-            if error.response.get("Error", {}).get("Code") == "NoSuchKey":
-                logger.info("No S3 object at the requested key")
-            else:
-                logger.error(error)
-        except BotoCoreError as error:
-            logger.error(error)
+
+async def _open_s3_client():
+    config = AioConfig(max_pool_connections=S3_MAX_CONNECTIONS)
+    return await AioSession().create_client("s3", config=config).__aenter__()
+
+
+async def get_s3_file(bucket_name=BUCKET_NAME, file_key=""):
+    s3 = await s3_client()
+    try:
+        response = await s3.get_object(Bucket=bucket_name, Key=file_key)
+        async with response["Body"] as body:
+            return await body.read()
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") == "NoSuchKey":
+            logger.info("No S3 object at the requested key")
         else:
-            file_content = await response["Body"].read()
-            return file_content
+            logger.error(error)
+    except BotoCoreError as error:
+        logger.error(error)
 
 
 async def delete_s3_file_by_prefix(bucket_name, file_key):
-    session = AioSession()
-    async with AsyncExitStack() as exit_stack:
-        s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-        try:
-            paginator = s3_client.get_paginator("list_objects")
-            async for result in paginator.paginate(Bucket=bucket_name, Prefix=file_key):
-                tasks = []
-                for file in result.get("Contents", []):
-                    tasks.append(s3_client.delete_object(Bucket=bucket_name, Key=file["Key"]))
-                await asyncio.gather(*tasks)
-            return True
-        except (BotoCoreError, ClientError) as error:
-            logger.error(error)
-            return error
+    s3 = await s3_client()
+    try:
+        paginator = s3.get_paginator("list_objects")
+        async for result in paginator.paginate(Bucket=bucket_name, Prefix=file_key):
+            tasks = []
+            for file in result.get("Contents", []):
+                tasks.append(s3.delete_object(Bucket=bucket_name, Key=file["Key"]))
+            await asyncio.gather(*tasks)
+        return True
+    except (BotoCoreError, ClientError) as error:
+        logger.error(error)
+        return error
 
 
 async def list_s3_objects(bucket_name, prefix):
-    """(key, last-modified epoch seconds) for every object under prefix."""
-    session = AioSession()
-    async with AsyncExitStack() as exit_stack:
-        s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-        objects = []
-        paginator = s3_client.get_paginator("list_objects_v2")
-        async for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
-            for item in page.get("Contents", []):
-                objects.append((item["Key"], item["LastModified"].timestamp()))
-        return objects
+    """(key, last-modified epoch seconds, ETag) for every object under prefix."""
+    s3 = await s3_client()
+    objects = []
+    paginator = s3.get_paginator("list_objects_v2")
+    async for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
+        for item in page.get("Contents", []):
+            objects.append((item["Key"], item["LastModified"].timestamp(), item["ETag"]))
+    return objects
+
+
+async def put_s3_file_if(bucket_name, file_key, file_data, **condition):
+    """Write file_data only under condition (IfNoneMatch="*" or IfMatch=<ETag>): the written object's ETag, False when
+    the condition failed, None while a conflicting conditional write of the key is still in progress."""
+    s3 = await s3_client()
+    try:
+        response = await s3.put_object(Bucket=bucket_name, Key=file_key, Body=file_data, **condition)
+        return response["ETag"]
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code == "PreconditionFailed":
+            return False
+        if code == "ConditionalRequestConflict":
+            return None
+        raise
+
+
+async def s3_file_version(bucket_name, file_key):
+    """(last-modified epoch seconds, ETag) of a stored object."""
+    s3 = await s3_client()
+    stored = await s3.head_object(Bucket=bucket_name, Key=file_key)
+    return stored["LastModified"].timestamp(), stored["ETag"]
 
 
 async def store_file(
@@ -354,23 +397,16 @@ async def store_file(
 ):
     """Write file_data to S3, or under PREPROCESS_DIR when local; True once it is written."""
     if not local:
-        session = AioSession()
-
-        async with AsyncExitStack() as exit_stack:
-            s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-            data = None
-            if content_type == "json":
-                data = json.dumps(file_data)
-            else:
-                data = file_data
-            try:
-                await s3_client.put_object(Bucket=bucket_name, Key=file_key, Body=data)
-                return True
-            except (BotoCoreError, ClientError) as error:
-                logger.error(error)
-            except Exception as e:
-                logger.error("Exception occurred while s3 put object: {}".format(e))
-            return False
+        s3 = await s3_client()
+        data = json.dumps(file_data) if content_type == "json" else file_data
+        try:
+            await s3.put_object(Bucket=bucket_name, Key=file_key, Body=data)
+            return True
+        except (BotoCoreError, ClientError) as error:
+            logger.error(error)
+        except Exception as e:
+            logger.error("Exception occurred while s3 put object: {}".format(e))
+        return False
     if local:
         dir_name = PREPROCESS_DIR if preprocess_dir is None else preprocess_dir
         directory_path = os.path.join(dir_name, os.path.dirname(file_key))
@@ -431,11 +467,18 @@ async def get_raw_audio_bytes(
 
 
 async def store_raw_audio_bytes(audio, filename, agent_name=None, audio_format="mp3", assistant_id=None, local=False):
-    """Store a clip where get_raw_audio_bytes reads it back."""
+    """Store a clip where get_raw_audio_bytes reads it back unless one is already there: True when this one is stored,
+    False when another is, None while another write of it is still landing."""
     file_key = agent_audio_key(filename, audio_format, agent_name=agent_name, assistant_id=assistant_id, local=local)
-    await store_file(
-        bucket_name=BUCKET_NAME, file_key=file_key, file_data=audio, content_type=audio_format, local=local
-    )
+    if not local:
+        etag = await put_s3_file_if(BUCKET_NAME, file_key, audio, IfNoneMatch="*")
+        return None if etag is None else bool(etag)
+    path = os.path.realpath(os.path.join(PREPROCESS_DIR, file_key))
+    if not path.startswith(os.path.realpath(PREPROCESS_DIR) + os.sep):
+        raise ValueError(f"Clip path {file_key} is outside {PREPROCESS_DIR}")
+    if os.path.isfile(path):
+        return False
+    return await store_file(file_key=file_key, file_data=audio, content_type=audio_format, local=True)
 
 
 def scalar_fields(data, max_len=120):
@@ -885,6 +928,38 @@ def calculate_audio_duration(size_bytes, sampling_rate, bit_depth=16, channels=1
     total_samples = size_bytes / bytes_per_sample
     duration_seconds = total_samples / sampling_rate
     return duration_seconds
+
+
+# MPEG audio Layer III bitrates (kbps) by bitrate index, for MPEG-1 and for MPEG-2/2.5.
+MP3_BITRATES_KBPS = (
+    (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0),
+    (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+)
+# Sample rates (Hz) by the header's version bits (3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5) and rate index.
+MP3_SAMPLE_RATES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+
+
+def mp3_duration_s(data: bytes) -> float | None:
+    """Seconds of MP3 audio in data, from the bitrate in its first Layer III frame header: exact for the
+    constant-bitrate MP3 TTS providers return, approximate for variable bitrate. None when no frame is found."""
+    start = 0
+    if data[:3] == b"ID3" and len(data) >= 10:
+        start = 10 + ((data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14 | (data[8] & 0x7F) << 7 | (data[9] & 0x7F))
+    for i in range(start, len(data) - 3):
+        if data[i] != 0xFF or data[i + 1] & 0xE0 != 0xE0:
+            continue
+        version, layer = (data[i + 1] >> 3) & 0x3, (data[i + 1] >> 1) & 0x3
+        bitrate_index, rate_index = data[i + 2] >> 4, (data[i + 2] >> 2) & 0x3
+        if version == 1 or layer != 1 or bitrate_index in (0, 15) or rate_index == 3:
+            continue
+        bitrate = MP3_BITRATES_KBPS[0 if version == 3 else 1][bitrate_index] * 1000
+        frame_bytes = (144 if version == 3 else 72) * bitrate // MP3_SAMPLE_RATES[version][rate_index]
+        following = i + frame_bytes + ((data[i + 2] >> 1) & 0x1)
+        # A sync pattern inside audio data is not a frame: the next frame must start where this one ends.
+        if following + 1 < len(data) and (data[following] != 0xFF or data[following + 1] & 0xE0 != 0xE0):
+            continue
+        return (len(data) - i) * 8 / bitrate
+    return None
 
 
 def create_empty_wav_file(duration_seconds, sampling_rate=24000):
@@ -1491,6 +1566,25 @@ def soniox_ws_url(host):
     """Soniox realtime WS endpoint — single source of truth for transcriber + LID tap."""
     protocol = os.getenv("SONIOX_HOST_PROTOCOL", "wss")
     return f"{protocol}://{host}/transcribe-websocket"
+
+
+def resolve_soniox_endpoints(regions, transcriber_key=None):
+    """The regions, in order, whose key is in env, else the env host; a customer key always uses the env host."""
+    if regions and not transcriber_key:
+        endpoints = [
+            {"label": region, "host": SONIOX_REGION_HOSTS[region], "api_key": api_key}
+            for region in regions
+            if region in SONIOX_REGION_HOSTS and (api_key := os.getenv(f"SONIOX_{region.upper()}_API_KEY"))
+        ]
+        if endpoints:
+            return endpoints
+    return [
+        {
+            "label": "default",
+            "host": os.getenv("SONIOX_HOST", SONIOX_WEBSOCKET_HOST),
+            "api_key": transcriber_key or os.getenv("SONIOX_API_KEY"),
+        }
+    ]
 
 
 def build_soniox_config(model, audio_format, sample_rate, **extras):
