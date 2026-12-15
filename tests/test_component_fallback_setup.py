@@ -9,6 +9,7 @@ import bolna.agent_manager.task_manager as tmmod
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.helpers.fallbacks import FallbackRecorder
 from bolna.llms.fallback_llm import FallbackLLM
+from bolna.models import tts_audio_identity
 
 
 def bind(tm, *names):
@@ -36,6 +37,7 @@ def setup_tm(task_config, kwargs=None, provider_api_keys=None):
     tm.provider_api_keys = provider_api_keys or {}
     tm.unhealthy_providers = {}
     tm.fixed_line_voices = {}
+    tm.static_audio_identities = {}
     tm.llm_latencies = MagicMock(turn_latencies=[])
     tm.fallback_recorder = FallbackRecorder(0, lambda: tm.llm_latencies.turn_latencies)
     bind(
@@ -49,6 +51,7 @@ def setup_tm(task_config, kwargs=None, provider_api_keys=None):
         "_TaskManager__build_synthesizer_leg",
         "_TaskManager__synthesizer_fallback_entries",
         "_TaskManager__set_synthesizer_identity",
+        "_TaskManager__leg_static_identity",
         "_TaskManager__plays_at_web_rate",
         "_TaskManager__leg_voice_identity",
     )
@@ -326,7 +329,8 @@ async def test_a_tts_switch_names_both_voices_as_request_logs_do_and_the_call_sp
         {"provider": "sarvam", "model": "bulbul:v3"},
     )
     assert event["served_usage"] == {"characters": 310}
-    assert (tm.synthesizer_provider, tm.synthesizer_voice_id) == ("sarvam", "priya")
+    assert tm.synthesizer_provider == "sarvam"
+    assert tm.static_audio_identities["hi"][0] == tts_audio_identity("sarvam", config["provider_config"])
 
 
 def test_clips_rendered_after_a_tts_switch_are_stored_under_the_fallback_voice():
@@ -460,7 +464,8 @@ def test_a_voice_marked_unhealthy_is_passed_over_and_the_call_speaks_as_its_fall
     pool_kwargs = pool.call_args.kwargs
     assert pool_kwargs["synthesizers"]["hi"].model == "bulbul:v3"
     assert pool_kwargs["multilingual_config"]["hi"]["provider"] == "sarvam"
-    assert (tm.synthesizer_provider, tm.synthesizer_voice_id) == ("sarvam", "anushka")
+    assert tm.synthesizer_provider == "sarvam"
+    assert tm.static_audio_identities == {"hi": (tts_audio_identity("sarvam", sarvam["provider_config"]), "")}
     (last_resort,) = pool_kwargs["fallbacks"]["hi"]
     assert last_resort.provider == "cartesia"
     assert [event["reason"] for event in tm.fallback_recorder.events] == ["provider_unhealthy"]
