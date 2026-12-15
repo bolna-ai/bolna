@@ -4,6 +4,7 @@ import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from botocore.exceptions import ReadTimeoutError
 
 from bolna.helpers import utils
 
@@ -69,3 +70,26 @@ async def test_get_s3_file_reads_through_the_shared_client():
         assert await utils.get_s3_file("bucket", "b") == b"clip"
     assert [call.kwargs["Key"] for call in client.get_object.await_args_list] == ["a", "b"]
     assert body.__aexit__.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_closed_loop_s_client_is_dropped_while_this_loop_keeps_its_own():
+    closed = asyncio.new_event_loop()
+    closed.close()
+    opener = AsyncMock(side_effect=lambda: object())
+    with patch.object(utils, "_open_s3_client", opener):
+        mine = await utils.s3_client()
+        utils._s3_clients[closed] = asyncio.get_running_loop().create_future()
+        assert await utils.s3_client() is mine
+    assert list(utils._s3_clients) == [asyncio.get_running_loop()]
+
+
+@pytest.mark.asyncio
+async def test_an_error_reading_the_body_reads_as_missing():
+    body = AsyncMock()
+    body.__aenter__.return_value = body
+    body.read.side_effect = ReadTimeoutError(endpoint_url="https://s3")
+    client = AsyncMock()
+    client.get_object.return_value = {"Body": body}
+    with patch.object(utils, "_open_s3_client", AsyncMock(return_value=client)):
+        assert await utils.get_s3_file("bucket", "a") is None

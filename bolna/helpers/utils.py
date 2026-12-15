@@ -308,10 +308,10 @@ def raw_to_mulaw(raw_bytes):
 async def s3_client():
     """This event loop's S3 client, made once and kept: making one blocks the loop for tens of milliseconds."""
     loop = asyncio.get_running_loop()
+    for closed in [other for other in _s3_clients if other.is_closed()]:
+        del _s3_clients[closed]
     client = _s3_clients.get(loop)
     if client is None or client.cancelled():
-        for closed in [other for other in _s3_clients if other.is_closed()]:
-            del _s3_clients[closed]
         client = _s3_clients[loop] = asyncio.ensure_future(_open_s3_client())
     try:
         return await asyncio.shield(client)
@@ -330,6 +330,8 @@ async def get_s3_file(bucket_name=BUCKET_NAME, file_key=""):
     s3 = await s3_client()
     try:
         response = await s3.get_object(Bucket=bucket_name, Key=file_key)
+        async with response["Body"] as body:
+            return await body.read()
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") == "NoSuchKey":
             logger.info("No S3 object at the requested key")
@@ -337,9 +339,6 @@ async def get_s3_file(bucket_name=BUCKET_NAME, file_key=""):
             logger.error(error)
     except BotoCoreError as error:
         logger.error(error)
-    else:
-        async with response["Body"] as body:
-            return await body.read()
 
 
 async def delete_s3_file_by_prefix(bucket_name, file_key):

@@ -115,15 +115,18 @@ class TtsResponseCache:
         task.add_done_callback(_background.discard)
 
     async def _load_clip(self, object_key):
+        started = time.perf_counter()
         try:
-            started = time.perf_counter()
             blob = await self._read(object_key)
+            elapsed_ms = (time.perf_counter() - started) * 1000
             if blob and decode_clip(blob)[1]:
                 remember_clip(object_key, blob)
-                elapsed_ms = (time.perf_counter() - started) * 1000
                 logger.info(f"Loaded reply clip {object_key} in {elapsed_ms:.0f} ms ({len(blob)} bytes)")
+            else:
+                logger.info(f"Reply clip {object_key} read back empty in {elapsed_ms:.0f} ms")
         except Exception as e:
-            logger.error(f"Could not load reply clip {object_key}: {e}")
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            logger.error(f"Could not load reply clip {object_key} in {elapsed_ms:.0f} ms: {e}")
         finally:
             _loading.discard(object_key)
 
