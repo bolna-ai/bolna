@@ -208,6 +208,25 @@ async def test_a_clip_this_process_lacks_goes_live_and_loads_for_later():
 
 
 @pytest.mark.asyncio
+async def test_a_take_stored_while_the_listing_is_in_flight_is_kept():
+    cache = _cache()
+    prefix = cache.prefix("voice", "mulaw")
+    manifest = cache_module._manifests[prefix] = cache_module.Manifest(keys={})
+    key = f"{prefix}new.clip"
+
+    async def listing_that_misses_the_write(bucket, listed_prefix):
+        manifest.keys[key] = '"a"'
+        tts_clips.remember_clip(key, encode_clip("mulaw", CHUNKS))
+        return []
+
+    with patch.object(cache_module, "list_s3_objects", listing_that_misses_the_write):
+        await cache._load_manifest(prefix, manifest)
+
+    assert manifest.keys == {key: '"a"'}
+    assert tts_clips.recall_clip(key) is not None
+
+
+@pytest.mark.asyncio
 async def test_manifest_drops_clips_older_than_max_age():
     cache = _cache()
     prefix = cache.prefix("voice", "mulaw")

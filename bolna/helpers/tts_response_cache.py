@@ -179,13 +179,16 @@ class TtsResponseCache:
         try:
             cutoff = self._cutoff()
             started = time.perf_counter()
+            held = dict(manifest.keys)
             listed = await self._list(prefix)
             keys = {key: version for key, modified, version in listed if modified >= cutoff}
-            for key in manifest.keys.keys() | keys.keys():
+            # Takes this process stored while the listing was in flight are newer than the listing.
+            stored = {key: version for key, version in manifest.keys.items() if held.get(key) != version}
+            for key in (held.keys() | keys.keys()) - stored.keys():
                 # A held take that was replaced or expired is dropped, so the next play loads the stored one.
-                if manifest.keys.get(key) != keys.get(key):
+                if held.get(key) != keys.get(key):
                     forget_clip(key)
-            manifest.keys = keys
+            manifest.keys = keys | stored
             elapsed_ms = (time.perf_counter() - started) * 1000
             logger.info(
                 f"Loaded {len(manifest.keys)} of {len(listed)} reply clips under {prefix} in {elapsed_ms:.0f} ms"
