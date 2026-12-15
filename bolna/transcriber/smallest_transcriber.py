@@ -697,6 +697,7 @@ class SmallestTranscriber(BaseTranscriber):
                 smallest_ws = await self.smallest_connect()
             except (ValueError, ConnectionError) as e:
                 logger.error(f"Failed to establish Smallest AI connection: {e}")
+                self.connection_error = str(e)
                 await self.toggle_connection()
                 return
 
@@ -729,9 +730,11 @@ class SmallestTranscriber(BaseTranscriber):
 
         except (ValueError, ConnectionError) as e:
             logger.error(f"Connection error in transcribe: {e}")
+            self.connection_error = str(e)
             await self.toggle_connection()
         except Exception as e:
             logger.error(f"Unexpected error in transcribe: {e}")
+            self.connection_error = str(e)
             await self.toggle_connection()
         finally:
             if smallest_ws is not None:
