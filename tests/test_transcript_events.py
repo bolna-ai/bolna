@@ -3,7 +3,7 @@
 import pytest
 
 from bolna.helpers.conversation_history import ConversationHistory
-from bolna.helpers.transcript_events import CALLER_INTERIM, TranscriptEvents, reply_interim_key
+from bolna.helpers.transcript_events import CALLER_INTERIM, MAX_TEXT_BYTES, TranscriptEvents, reply_interim_key
 from bolna.helpers.utils import format_messages
 
 
@@ -233,3 +233,14 @@ def test_a_held_reply_goes_out_when_released_marked_interrupted_only_if_it_was_c
         ("Sure. Your booking", True),
         ("Anything else?", None),
     ]
+
+
+def test_a_line_too_long_for_one_client_event_is_cut_to_fit():
+    events = TranscriptEvents(clock=FakeClock())
+    long_reply = "नमस्ते आपका ऑर्डर कल तक पहुँच जाएगा। " * 600
+
+    [event] = events.diff([{"role": "assistant", "content": long_reply}])
+
+    assert len(event["text"].encode()) <= MAX_TEXT_BYTES + len("…".encode())
+    assert event["text"].endswith("…")
+    assert long_reply.startswith(event["text"][:-1])

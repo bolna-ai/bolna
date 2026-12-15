@@ -370,3 +370,58 @@ async def test_a_line_saved_just_before_the_call_ends_still_goes_out():
         await tm.client_events_task
 
     assert [event["text"] for event in _sent(output)] == ["Thanks for calling, goodbye."]
+
+
+async def test_a_reply_that_plays_on_without_new_heard_text_keeps_its_line(monkeypatch):
+    """A long sentence: nothing new is heard for longer than an interim line lives, while the reply still plays."""
+    monkeypatch.setattr(transcript_events, "INTERIM_TTL_S", 0.05)
+    tm, output = _task_manager("interim")
+    _playback(tm, heard={"r1": "Sure."})
+    tm._start_client_events()
+    tm.live_transcript.reply_playing({"response_uid": "r1", "sequence_id": 3})
+    await _until(lambda: len(_sent(output)) >= 1)
+
+    await asyncio.sleep(0.2)
+
+    assert [(e["id"], e.get("text"), e.get("removed")) for e in _sent(output)] == [(1, "Sure.", None)]
+    tm.client_events_task.cancel()
+
+
+async def test_the_barge_in_cleanup_holds_the_cut_reply_until_sync_history_trims_it():
+    """Drives TaskManager's own barge-in cleanup, so the interruption around sync_history is covered."""
+    tm, _ = _task_manager("interim")
+    tm.tools["input"] = MagicMock(io_provider="freeswitch", response_heard_by_response={})
+    tm.tools["input"].is_audio_being_played_to_user.return_value = False
+    tm.tools["input"].welcome_message_played.return_value = True
+    tm.tools["output"].handle_interruption = AsyncMock()
+    tm.tools["synthesizer"] = MagicMock(handle_interruption=AsyncMock(), flush_synthesizer_stream=AsyncMock())
+    tm.mark_event_meta_data = MagicMock(heard_text_by_response={})
+    tm.mark_event_meta_data._mark_stats.per_sequence = {}
+    tm.mark_event_meta_data.fetch_cleared_mark_event_data.return_value = {}
+    tm.interruption_manager = MagicMock()
+    tm.voicemail_handler = MagicMock()
+    tm._hangup_interruptible_window = False
+    tm._cancel_in_flight_llm_response = lambda: None
+    tm.regen_settle_armed = lambda: False
+    tm._drop_all_staged_assistant_history = lambda reason: None
+    tm._TaskManager__process_output_loop = AsyncMock()
+    tm.output_task = tm.llm_task = tm.eager_llm_task = tm.first_message_task = None
+    tm.synthesizer_tasks = []
+    tm.buffered_output_queue = asyncio.Queue()
+    tm._turn_audio_flushed = asyncio.Event()
+    held_during_trim = []
+
+    async def sync_history(*args, **kwargs):
+        held_during_trim.append(tm.live_transcript.cut_pending)
+
+    tm.sync_history = sync_history
+    tm._start_client_events()
+    tm.live_transcript.reply_playing({"response_uid": "r1", "sequence_id": 3})
+
+    await tm._TaskManager__cleanup_downstream_tasks()
+
+    assert held_during_trim == [True]
+    assert tm.live_transcript.cut_pending is False
+    assert tm.live_transcript.playing_uid is None
+    tm.output_task.cancel()
+    tm.client_events_task.cancel()

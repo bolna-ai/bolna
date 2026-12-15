@@ -13,6 +13,8 @@ POLL_S = 0.25
 INTERIM_TTL_S = 10.0
 HEARD_GRACE_S = 2.0
 CALLER_INTERIM = "caller"
+# FreeSWITCH drops a client event over 16 KB; this leaves room for the JSON around the text
+MAX_TEXT_BYTES = 12000
 
 
 def reply_interim_key(response_uid) -> tuple:
@@ -26,6 +28,13 @@ def interim_key(message: dict):
     if message.get("role") == ChatRole.ASSISTANT and message.get("response_uid") is not None:
         return reply_interim_key(message["response_uid"])
     return None
+
+
+def fit_text(text: str) -> str:
+    raw = text.encode()
+    if len(raw) <= MAX_TEXT_BYTES:
+        return text
+    return raw[:MAX_TEXT_BYTES].decode(errors="ignore").rstrip() + "…"
 
 
 def transcript_line(message: dict) -> tuple[str, str] | None:
@@ -64,6 +73,11 @@ class TranscriptEvents:
             interim = self.interims[key] = {"id": self.last_line_id, "role": role, "sent_text": None}
         interim["text"] = text
         interim["updated"] = self.clock()
+
+    def touch(self, key):
+        """An interim line still being spoken, unchanged: it must not expire."""
+        if key in self.interims:
+            self.interims[key]["updated"] = self.clock()
 
     def interim_text(self, key) -> str | None:
         interim = self.interims.get(key)
@@ -127,6 +141,8 @@ class TranscriptEvents:
 
     def _event(self, line_id: int, role: str, **fields) -> dict:
         self.seq += 1
+        if "text" in fields:
+            fields["text"] = fit_text(fields["text"])
         return {
             "type": "transcript",
             "seq": self.seq,
@@ -270,6 +286,8 @@ class LiveTranscript:
         # the played-share estimate can run ahead while audio is still arriving, so a line only grows
         if heard and (shown is None or len(heard) > len(shown)):
             self.events.set_interim(key, ChatRole.ASSISTANT.value, heard)
+        else:
+            self.events.touch(key)
 
     def _forget_cut_reply(self):
         response_uid, self.playing_uid = self.playing_uid, None
