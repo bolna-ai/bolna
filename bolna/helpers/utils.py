@@ -1047,6 +1047,9 @@ def _request_log_row(message, usage_only=False):
         metadata = message.get("synthesizer_metadata", {})
     elif message["component"] == LogComponent.CHAT_MESSAGE:
         component_details = [data, None, None, None, None, False, None, None]
+    elif message["component"] == LogComponent.VOICE_TEXT:
+        # No character count: billing splits text-to-speech usage by the synthesizer rows alone.
+        component_details = [data, None, None, None, None, False, None, message.get("engine")]
     elif message["component"] == LogComponent.FUNCTION_CALL:
         component_details = [data, None, None, None, message.get("latency", None), None, None, None]
         metadata = message.get("function_call_metadata", {})

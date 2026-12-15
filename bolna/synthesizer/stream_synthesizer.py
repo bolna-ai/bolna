@@ -26,7 +26,8 @@ import websockets
 from .base_synthesizer import BaseSynthesizer
 from bolna.helpers import expression_tags
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.utils import create_ws_data_packet
+from bolna.enums import LogComponent, LogDirection
+from bolna.helpers.utils import convert_to_request_log, create_ws_data_packet
 
 logger = configure_logger(__name__)
 
@@ -194,6 +195,7 @@ class StreamSynthesizer(BaseSynthesizer):
             self.synthesized_characters += len(spoken) - len(piece)
             self.current_sequence_chars += len(spoken) - len(piece)
             self.current_text = spoken
+            self._log_voice_text(text, meta_info)
             if not text and not end_of_llm_stream:
                 return  # the whole piece is an unfinished tag: it goes out with the next piece
         self.sender_task = asyncio.create_task(
@@ -228,6 +230,20 @@ class StreamSynthesizer(BaseSynthesizer):
         pauses_left -= sum(isinstance(s, expression_tags.Pause) for s in kept)
         self._pause_budget = (reply, pauses_left, expression_tags.ends_with_pause(kept, after_pause))
         return self._format_tags(kept), expression_tags.words_only(kept)
+
+    def _log_voice_text(self, text, meta_info):
+        """The piece in this voice's own tags, as sent to it, for the call's execution log."""
+        run_id = getattr(self.task_manager_instance, "run_id", None)
+        if text and text.strip() and isinstance(run_id, str):
+            convert_to_request_log(
+                message=text,
+                meta_info=meta_info,
+                model=self.provider_name,
+                component=LogComponent.VOICE_TEXT,
+                direction=LogDirection.REQUEST,
+                engine=self.get_engine(),
+                run_id=run_id,
+            )
 
     def expression_capabilities(self):
         """Provider hook: the tags this voice performs. By default, the capability table's entry for its model."""

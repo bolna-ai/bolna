@@ -13,16 +13,19 @@ from dataclasses import dataclass, replace
 _NAME = r"[a-z][a-z '\-]*?"  # one word or several: "warm", "soft tone", "clears throat"
 # No two neighbouring quantifiers may match the same spaces (catastrophic backtracking on crafted text): names and
 # span words keep their surrounding spaces, and parse() trims them.
+_SPAN_NAMES = r"slow|fast|loud|soft|spell|stress"
 _TAG = re.compile(
     rf"<<\s*(?P<span>{_NAME}):(?P<span_words>[^<>]+)>>"
     rf"|<<\s*(?P<mood>{_NAME})>>"
     r"|\[\[\s*pause(?:\s+(?P<pause>\d+(?:\.\d+)?)(?:\s*(?P<unit>ms|s))?)?\s*\]\]"
     rf"|\[\[\s*(?P<sound>{_NAME})\]\]"
     r"|\^\^(?P<stress>[^^]+?)\^\^"
+    r"|(?P<phonemes><<[^<>\n|]*\|[^<>\n]*>>)"  # Cartesia's pronunciation: IPA symbols between bars, <<k|ɑ|ɹ>>
     r"|(?P<malformed><<[^<>\n]*>>|\[\[[^\[\]\n]*\]\])"  # any other complete tag: dropped, never spoken
+    rf"|<\s*(?P<lone_span>{_SPAN_NAMES})\s*:(?P<lone_words>[^<>]+)>"  # a span written with single brackets
     # A provider tag written directly in the text: <break time="1s"/>, [calm]. Text like "<5" or "[1]" is not one.
     r"|(?P<raw_xml></?(?P<xml_name>[A-Za-z][\w:-]*)(?:\s[^<>]*)?/?>)"
-    r"|(?P<raw_bracket>\[[A-Za-z][A-Za-z ,'-]{0,40}\])",
+    r"|(?P<raw_bracket>\[[A-Za-z][^\[\]<>\n]{0,79}\])",
     re.IGNORECASE,
 )
 _SPACES = re.compile(r"[ \t]{2,}")
@@ -58,6 +61,11 @@ class RawTag:
 
 
 @dataclass(frozen=True)
+class Phonemes:
+    text: str  # Cartesia's <<k|ɑ|ɹ|…>>, sent as written
+
+
+@dataclass(frozen=True)
 class Capabilities:
     """What one voice can perform. Anything else is dropped before the voice sees it."""
 
@@ -69,11 +77,14 @@ class Capabilities:
     raw_xml: frozenset[str] = frozenset()  # provider <name …/> tags written in the text that this voice performs
     raw_brackets: bool = False  # whether this voice performs any provider [bracket] tag written in the text
     raw_bracket_words: frozenset[str] = frozenset()  # the [bracket] tags it performs when it doesn't perform all
-    drops_brackets: bool = False  # the voice itself skips any other [bracketed] text, words included
+    drops_brackets: bool = False  # any other [bracketed] text goes, words included: the voice skips it or would read it
+    open_tags: bool = False  # performs any tone or sound word, not only the ones listed
+    phonemes: bool = False  # performs Cartesia's <<k|ɑ|ɹ|…>> pronunciations
     ends_without_sound: bool = False  # a sound as the very last thing of a reply can leave the voice silent
 
 
 NO_TAGS = Capabilities()
+_BRACKETS_ARE_TAGS = replace(NO_TAGS, drops_brackets=True)
 
 # Words that make bracketed text an expressive tag rather than text: "[warmly]" is removed on a voice that doesn't
 # perform bracket tags, while "[Gold]" keeps its word. The providers' documented tags and emotions plus common delivery
@@ -131,6 +142,8 @@ def _pause_ms(value, unit):
 def is_expressive_word(text):
     """Whether bracketed text is an expressive tag ("warmly", "warm and friendly", "French accent") rather than words."""
     phrase = " ".join(text.lower().split())
+    if re.search(r"\d", phrase):
+        return False  # "[Happy 2025]", "[Calm 2.0]": a name with a number is text, whatever its words
     if phrase in EXPRESSIVE_WORDS or phrase.endswith(" accent"):
         return True
     words = re.findall(r"[a-z']+", phrase)
@@ -148,6 +161,10 @@ def parse(text):
             words = m["malformed"][2:-2].strip().split(None, 1)[1:]
             if words:
                 segments.append(Words(words[0]))
+        elif m["phonemes"]:
+            segments.append(Phonemes(m["phonemes"]))
+        elif m["lone_span"]:
+            segments.append(Words(m["lone_words"].strip(), m["lone_span"].lower()))
         elif m["raw_xml"]:
             segments.append(RawTag(m["raw_xml"], m["xml_name"].lower()))
         elif m["raw_bracket"]:
@@ -263,7 +280,10 @@ def segments(
                 kept.append(Pause(min(max(s.ms, low), high)))
                 pauses_left -= 1
         elif isinstance(s, Mood):
-            if mood_ok and s.name in caps.moods:
+            if mood_ok and (caps.open_tags or s.name in caps.moods):
+                kept.append(s)
+        elif isinstance(s, Phonemes):
+            if caps.phonemes:
                 kept.append(s)
         elif isinstance(s, RawTag):
             inner = s.text[1:-1]
@@ -274,7 +294,7 @@ def segments(
                 kept.append(s)
             elif not caps.drops_brackets and not is_expressive_word(inner):
                 kept.append(Words(inner))  # "[Gold]" is real text: keep the word, drop the brackets
-        elif s.name in caps.sounds:
+        elif caps.open_tags or s.name in caps.sounds:
             kept.append(s)
     return _without_trailing_sound(kept) if end_of_reply and caps.ends_without_sound else kept
 
@@ -296,7 +316,10 @@ def _without_trailing_sound(segments):
 
 # A lone "<" opens a tag only before an SSML tag name, so text like "x<y" is never held back as one.
 _SSML_NAMES = r"break|speed|volume|emotion|spell|prosody|emphasis|say-as|phoneme|sub|lang|voice|speak|audio|mstts"
-_OPENER = re.compile(rf"<<|\[\[|\^\^|</?(?=(?:{_SSML_NAMES})\b)|\[(?=[A-Za-z])", re.IGNORECASE)
+_OPENER = re.compile(
+    rf"<<|\[\[|\^\^|</?(?=(?:{_SSML_NAMES})\b)|<(?=\s*(?:{_SPAN_NAMES})\s*:)|\[(?=[A-Za-z])", re.IGNORECASE
+)
+_LONE_SPAN_HEAD = re.compile(rf"<\s*(?:{_SPAN_NAMES})\s*:", re.IGNORECASE)
 _CLOSER = {"<<": ">>", "[[": "]]", "^^": "^^", "<": ">", "</": ">", "[": "]"}
 
 
@@ -327,7 +350,8 @@ def split_unfinished(text, final=False):
             return done + head, held
         done += head
         if m.group() in ("<", "</"):
-            text = ""  # an SSML tag cut off inside its attributes has no words worth keeping
+            span = _LONE_SPAN_HEAD.match(held)
+            text = held[span.end() :] if span else ""  # an SSML tag cut off inside its attributes has no words
         elif m.group() == "[":
             text = held[1:]  # most likely a bracket in the text, not a tag: keep its words
         else:
@@ -348,12 +372,14 @@ def kept_text(segments):
 _GAP_BEFORE_PUNCTUATION = re.compile(r"(?<!\s)\s+(?=[.,!?;:।])")
 
 
-def remove_tags(text):
-    """The text without any expressive tag, for transcripts: bracketed text that isn't a tag keeps its words."""
+def remove_tags(text, brackets=False):
+    """The text without any expressive tag, for transcripts: bracketed text that isn't a tag keeps its words, unless
+    `brackets`, for a voice that takes every bracketed text as a tag."""
     ready = split_unfinished(text, final=True)[0]  # a tag an interruption cut off loses its head too
     if ready == text and all(isinstance(s, Words) and not s.delivery for s in parse(text)):
         return text  # nothing to remove: the text stays exactly as written
-    return _GAP_BEFORE_PUNCTUATION.sub("", words_only(segments(ready, NO_TAGS))).strip()
+    view = _BRACKETS_ARE_TAGS if brackets else NO_TAGS
+    return _GAP_BEFORE_PUNCTUATION.sub("", words_only(segments(ready, view))).strip()
 
 
 def has_tags(text):
@@ -369,9 +395,13 @@ def _ratio(speed):
     return round(min(max(speed, 0.6), 1.5), 2)  # Cartesia takes 0.6-1.5
 
 
-def format_cartesia(segments, speed=1.0):
-    """Cartesia's SSML. Its <speed> is absolute, so a slow or fast span is set against the agent's own speed and
-    returns to it, rather than to 1.0."""
+def _volume(volume):
+    return round(min(max(volume, 0.5), 2.0), 2)  # Cartesia takes 0.5-2.0
+
+
+def format_cartesia(segments, speed=1.0, volume=1.0):
+    """Cartesia's SSML. Its <speed> and <volume> are absolute, so a span is set against the agent's own speed or
+    volume and returns to it, rather than to 1.0."""
     out = []
     for s in segments:
         if isinstance(s, Pause):
@@ -383,7 +413,12 @@ def format_cartesia(segments, speed=1.0):
         elif isinstance(s, Words) and s.delivery in ("slow", "fast"):
             factor = 0.8 if s.delivery == "slow" else 1.2
             out.append(f' <speed ratio="{_ratio(speed * factor)}"/> {s.text} <speed ratio="{_ratio(speed)}"/> ')
-        elif isinstance(s, (Words, RawTag)):
+        elif isinstance(s, Words) and s.delivery in ("loud", "soft"):
+            factor = 1.5 if s.delivery == "loud" else 0.6
+            out.append(f' <volume ratio="{_volume(volume * factor)}"/> {s.text} <volume ratio="{_volume(volume)}"/> ')
+        elif isinstance(s, Mood):
+            out.append(f'<emotion value="{_CARTESIA_TONES.get(s.name, s.name)}"/> ')
+        elif isinstance(s, (Words, RawTag, Phonemes)):
             out.append(s.text)
     return _SPACES.sub(" ", "".join(out))
 
@@ -405,7 +440,7 @@ def format_eleven_ssml(segments):
 _AUDIO_MOODS = {"warm": "[warmly]", "calm": "[calm]", "apologetic": "[apologetic]", "sympathetic": "[sympathetic]",
                 "excited": "[excited]"}  # fmt: skip
 _AUDIO_SOUNDS = {"laugh": "[laughs]", "sigh": "[sighs]"}
-_AUDIO_SPEEDS = {"slow": "[slowly]", "fast": "[quickly]"}
+_AUDIO_DELIVERIES = {"slow": "[slowly]", "fast": "[quickly]", "loud": "[loudly]", "soft": "[softly]"}
 
 
 def format_audio_tags(segments):
@@ -415,13 +450,13 @@ def format_audio_tags(segments):
         if isinstance(s, Pause):
             out.append(" [short pause] " if s.ms < 1000 else " [long pause] ")
         elif isinstance(s, Mood):
-            out.append(f"{_AUDIO_MOODS[s.name]} " if s.name in _AUDIO_MOODS else "")
+            out.append(f"{_AUDIO_MOODS.get(s.name, f'[{s.name}]')} ")
         elif isinstance(s, Sound):
-            out.append(f" {_AUDIO_SOUNDS[s.name]} ")
+            out.append(f" {_AUDIO_SOUNDS.get(s.name, f'[{s.name}]')} ")
         elif isinstance(s, Words) and s.delivery == "spell":
             out.append(_spelled(s.text))
-        elif isinstance(s, Words) and s.delivery in _AUDIO_SPEEDS:
-            out.append(f" {_AUDIO_SPEEDS[s.delivery]} {s.text} ")
+        elif isinstance(s, Words) and s.delivery in _AUDIO_DELIVERIES:
+            out.append(f" {_AUDIO_DELIVERIES[s.delivery]} {s.text} ")
         elif isinstance(s, Words) and s.delivery == "stress":
             out.append(s.text.upper())
         elif isinstance(s, (Words, RawTag)):
@@ -438,18 +473,36 @@ _MOOD_MOMENTS = {
 }
 
 
+# Tones beyond the five moments, offered on voices that perform them.
+_MORE_TONES = ("happy", "sad", "grateful", "curious", "surprised", "confident", "hesitant", "determined")
+
+
 def prompt_guide(caps):
     """Instructions for the agent's LLM, offering only the tags this voice performs; empty when it performs none."""
     lines = []
     moments = "; ".join(f"<<{m}>> {_MOOD_MOMENTS[m]}" for m in sorted(caps.moods) if m in _MOOD_MOMENTS)
     if moments:
         lines.append(f"Start a sentence with a tone that fits the moment: {moments}. It lasts until the next tone tag.")
+    more = ", ".join(f"<<{m}>>" for m in _MORE_TONES if caps.open_tags or m in caps.moods)
+    if more:
+        lines.append(f"Other tones work the same way when the moment clearly calls for one: {more}.")
     if caps.pause_ms:
         lines.append("Put [[pause 400]] between two separate facts or steps, so the caller can take each one in.")
     if "slow" in caps.deliveries:
         lines.append(
             "Wrap a number, amount or date the caller must note down in <<slow: …>>. "
             "Write codes and IDs as they are; they are spelled out automatically."
+        )
+    if {"loud", "soft"} <= caps.deliveries:
+        lines.append("Wrap something to celebrate in <<loud: …>>, and something private or secret in <<soft: …>>.")
+    if caps.open_tags:
+        lines.append(
+            "<<whispers>> for a secret or a private detail; [[sigh]] once when sharing disappointing news; "
+            "[[gasps]] at a real surprise."
+        )
+        lines.append(
+            "Only if the caller asks for it: an accent such as <<strong British accent>>, singing with <<sings>>, "
+            "a sound effect such as [[applause]], or crying with <<crying>>."
         )
     if "laugh" in caps.sounds:
         lines.append("Use [[laugh]] only when the caller says something genuinely funny; at most one in a reply.")
@@ -467,40 +520,68 @@ def prompt_guide(caps):
         + "".join(f"- {line}\n" for line in lines)
         + f"Example: {example}\n"
         "Write exactly the words you would say without tags: a tag never adds, removes or rewords anything. "
-        "Short, routine replies need no tag. Never write any other tag or bracketed text."
+        "Use a tone only in the moments above; most replies need none. Don't write other tags or bracketed text unless "
+        "your instructions ask for them."
     )
 
 
-# Tags each model is known to perform without reading them aloud. A model or tag that isn't listed gets words only.
+# Cartesia's emotions, from its docs (beta; documented for English, sent in every language).
+CARTESIA_EMOTIONS = frozenset(
+    {
+        "neutral", "happy", "excited", "enthusiastic", "elated", "euphoric", "triumphant", "amazed", "surprised",
+        "flirtatious", "curious", "content", "peaceful", "serene", "calm", "grateful", "affectionate", "trust",
+        "sympathetic", "anticipation", "mysterious", "angry", "mad", "outraged", "frustrated", "agitated", "threatened",
+        "disgusted", "contempt", "envious", "sarcastic", "ironic", "sad", "dejected", "melancholic", "disappointed",
+        "hurt", "guilty", "bored", "tired", "rejected", "nostalgic", "wistful", "apologetic", "hesitant", "insecure",
+        "confused", "resigned", "anxious", "panicked", "alarmed", "scared", "proud", "confident", "distant",
+        "skeptical", "contemplative", "determined",
+    }
+)  # fmt: skip
+_CARTESIA_TONES = {"warm": "content"}  # a guide tone Cartesia has no emotion of its own for
+
+# Every tag each current model's provider documents. Deprecated, sunset and unknown models get words only.
 _CARTESIA = Capabilities(
-    pause_ms=(100, 3000),
-    deliveries=frozenset({"slow", "fast", "spell"}),
+    pause_ms=(100, 30_000),
+    deliveries=frozenset({"slow", "fast", "loud", "soft", "spell"}),
+    moods=CARTESIA_EMOTIONS | frozenset(_CARTESIA_TONES),
     sounds=frozenset({"laugh"}),
-    raw_xml=frozenset({"break", "speed", "spell"}),
+    raw_xml=frozenset({"break", "speed", "volume", "emotion", "spell"}),
     raw_bracket_words=frozenset({"laughter"}),
     drops_brackets=True,
+    phonemes=True,
 )
-_ELEVEN_SSML = Capabilities(pause_ms=(100, 3000), deliveries=frozenset({"spell"}), raw_xml=frozenset({"break"}))
-_ELEVEN_V4 = Capabilities(
+_ELEVEN_SSML = Capabilities(
+    pause_ms=(100, 3000), deliveries=frozenset({"spell"}), raw_xml=frozenset({"break"}), drops_brackets=True
+)
+_ELEVEN_AUDIO = Capabilities(
     pause_ms=(100, 3000),
-    deliveries=frozenset({"spell", "slow", "fast", "stress"}),
-    moods=frozenset({"warm", "calm", "apologetic", "sympathetic", "excited"}),
+    deliveries=frozenset({"spell", "slow", "fast", "loud", "soft", "stress"}),
+    moods=frozenset({"warm", "calm", "apologetic", "sympathetic", "excited"}),  # the tones the guide offers
     sounds=frozenset({"laugh", "sigh"}),
+    open_tags=True,
     raw_brackets=True,
     ends_without_sound=True,  # a reply that ends on [laughs] after other tags can come back silent
 )
 
 _CAPABILITIES = {
-    ("cartesia", "sonic-3"): _CARTESIA,
-    ("cartesia", "sonic-3.5"): _CARTESIA,
-    ("cartesia", "sonic-3.6"): replace(_CARTESIA, raw_xml=_CARTESIA.raw_xml | {"volume"}),
-    ("elevenlabs", "eleven_turbo_v2_5"): _ELEVEN_SSML,
+    **{
+        ("cartesia", model): _CARTESIA
+        for model in (
+            "sonic-3",
+            "sonic-3.5",
+            "sonic-3.6",
+            "sonic-3-2026-01-12",
+            "sonic-3.5-2026-05-04",
+            "sonic-3.6-2026-08-27",
+        )
+    },
     ("elevenlabs", "eleven_flash_v2_5"): _ELEVEN_SSML,
     ("elevenlabs", "eleven_multilingual_v2"): _ELEVEN_SSML,
-    ("elevenlabs", "eleven_v4_turbo"): _ELEVEN_V4,
-    ("elevenlabs", "eleven_v3_conversational"): replace(
-        _ELEVEN_V4, deliveries=frozenset({"spell", "slow", "stress"}), sounds=frozenset({"laugh"})
-    ),
+    ("elevenlabs", "eleven_flash_v2"): replace(_ELEVEN_SSML, raw_xml=frozenset({"break", "phoneme"})),
+    **{
+        ("elevenlabs", model): _ELEVEN_AUDIO
+        for model in ("eleven_v3", "eleven_v3_conversational", "eleven_v4", "eleven_v4_turbo")
+    },
 }
 
 

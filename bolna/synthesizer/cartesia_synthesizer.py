@@ -106,7 +106,9 @@ class CartesiaSynthesizer(StreamSynthesizer):
         self.context_finalized = meta_info.get("end_of_llm_stream", False)
 
     def _format_tags(self, segments):
-        return expression_tags.format_cartesia(segments, speed=float(self.speed or 1.0))
+        # The volume the voice is actually at: the agent's own only on models that take it.
+        volume = self._generation_config().get("volume", 1.0)
+        return expression_tags.format_cartesia(segments, speed=float(self.speed or 1.0), volume=volume)
 
     def _update_context(self, meta_info):
         self.context_id = str(uuid.uuid4())

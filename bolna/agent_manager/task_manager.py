@@ -2604,6 +2604,8 @@ class TaskManager(BaseManager):
     def __synthesizer_fallback_entries(self, fallbacks, synthesizer_kwargs):
         entries = []
         for entry in fallbacks or []:
+            # The agent's setting, so a streaming backup voice removes the tags the LLM keeps writing.
+            entry = {**entry, "expressive_tags": self.expressive_tags}
             build = partial(self.__build_synthesizer_leg, entry, synthesizer_kwargs, fallback=True)
             model = (entry.get("provider_config") or {}).get("model")
             entries.append(FallbackEntry(entry["provider"], model, build, config=entry))
@@ -2814,6 +2816,8 @@ class TaskManager(BaseManager):
             injected_cfg["execution_id"] = self.run_id
 
             llm_agent = GraphAgent(injected_cfg, wrap_llm=self.__with_llm_fallbacks)
+            # Node prompts are built per turn inside the graph agent, so it carries the guide itself.
+            llm_agent.expression_guide = self.__with_expressive_tags_note("").strip()
             logger.info("Graph agent created with rag-proxy-server support")
         elif agent_type == "knowledgebase_agent":
             logger.info("Setting up knowledge agent with rag-proxy-server support")
@@ -3085,8 +3089,8 @@ class TaskManager(BaseManager):
 
         if self.expressive_tags:
             # What the voice spoke has no tags (or its own), so compare words with words.
-            original_stream = expression_tags.remove_tags(original_stream)
-            heard_text = expression_tags.remove_tags(heard_text)
+            original_stream = self.__words_only(original_stream)
+            heard_text = self.__words_only(heard_text)
         heard_text = heard_text.strip()
 
         # Try exact match
@@ -3111,7 +3115,7 @@ class TaskManager(BaseManager):
 
     def __billed_characters(self, text):
         """Characters billed for a line: with expressive tags on, the spoken words only, as a live reply is billed."""
-        return len(expression_tags.remove_tags(text) if self.expressive_tags else text)
+        return len(self.__words_only(text) if self.expressive_tags else text)
 
     def __output_messages(self, history):
         """The call's messages for the transcript; with expressive tags on, the agent's lines without their tags."""
@@ -3119,8 +3123,22 @@ class TaskManager(BaseManager):
         if self.expressive_tags:
             for message in messages:  # copies: the LLM's own history keeps the tags it wrote
                 if message.get("role") == "assistant" and isinstance(message.get("content"), str):
-                    message["content"] = expression_tags.remove_tags(message["content"])
+                    message["content"] = self.__words_only(message["content"], whole_call=True)
         return messages
+
+    def __words_only(self, text, whole_call=False):
+        """The agent's line without tags, as its voice speaks it. Bracketed text goes too when the voice takes it as a
+        tag or skips it; for the whole call's transcript, only when every voice the call had does."""
+        synth = self.tools.get("synthesizer")
+        if not isinstance(synth, SynthesizerPool):
+            voices = [synth]
+        elif whole_call:
+            voices = [*synth.retired, *synth.synthesizers.values()]
+        else:
+            voices = [synth.synthesizers.get(synth.active_label)]
+        caps = [getattr(v, "expression_capabilities", lambda: expression_tags.NO_TAGS)() for v in voices]
+        brackets = bool(caps) and all(c.raw_brackets or c.drops_brackets for c in caps)
+        return expression_tags.remove_tags(text, brackets=brackets)
 
     def __with_expressive_tags_note(self, notes):
         """The prompt notes plus a guide to the tags the agent's voice performs, when expressive tags are on.

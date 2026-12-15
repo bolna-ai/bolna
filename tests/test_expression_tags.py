@@ -98,23 +98,136 @@ def test_releasing_one_open_tag_still_catches_the_next():
     assert tags.split_unfinished("<<warm Sorry [[pause", final=True) == (" Sorry ", "")
 
 
-def test_voices_get_only_their_confirmed_tags():
-    for model in ("sonic-3", "sonic-3.5", "sonic-3.6"):
+CARTESIA_MODELS = (
+    "sonic-3",
+    "sonic-3.5",
+    "sonic-3.6",
+    "sonic-3-2026-01-12",
+    "sonic-3.5-2026-05-04",
+    "sonic-3.6-2026-08-27",
+)
+ELEVEN_V3_V4 = ("eleven_v3", "eleven_v3_conversational", "eleven_v4", "eleven_v4_turbo")
+
+
+def test_current_models_get_every_tag_their_provider_documents():
+    for model in CARTESIA_MODELS:
         sonic = tags.capabilities_for("cartesia", model)
-        assert sonic.pause_ms and {"slow", "fast", "spell"} <= sonic.deliveries and sonic.sounds == {"laugh"}
-        assert {"break", "speed", "spell"} <= sonic.raw_xml and sonic.drops_brackets and not sonic.moods
-    for model in ("eleven_turbo_v2_5", "eleven_flash_v2_5", "eleven_multilingual_v2"):
+        assert sonic.pause_ms == (100, 30000) and {"slow", "fast", "loud", "soft", "spell"} <= sonic.deliveries
+        assert {"break", "speed", "volume", "emotion", "spell"} <= sonic.raw_xml and sonic.phonemes
+        assert tags.CARTESIA_EMOTIONS <= sonic.moods and sonic.sounds == {"laugh"} and sonic.drops_brackets
+        assert sonic.mood_languages is None, model  # every language, whatever the provider's docs say
+    assert len(tags.CARTESIA_EMOTIONS) == 58
+    for model in ("eleven_flash_v2_5", "eleven_multilingual_v2"):
         ssml = tags.capabilities_for("elevenlabs", model)
-        assert ssml.pause_ms and ssml.raw_xml == {"break"} and not ssml.moods and not ssml.sounds
-        assert not ssml.raw_brackets
-    v4 = tags.capabilities_for("elevenlabs", "eleven_v4_turbo")
-    assert v4.raw_brackets and {"slow", "fast", "stress"} <= v4.deliveries and v4.sounds == {"laugh", "sigh"}
-    assert v4.moods == {"warm", "calm", "apologetic", "sympathetic", "excited"}
-    v3 = tags.capabilities_for("elevenlabs", "eleven_v3_conversational")
-    assert "fast" not in v3.deliveries and v3.sounds == {"laugh"}  # v3 performs neither [quickly] nor [sighs]
-    # A model without confirmed tag support, or a provider without tags: words only.
-    assert tags.capabilities_for("cartesia", "sonic-4") == tags.NO_TAGS
-    assert tags.capabilities_for("sarvam", "bulbul:v3") == tags.NO_TAGS
+        assert ssml.raw_xml == {"break"} and ssml.drops_brackets and not ssml.moods and not ssml.raw_brackets
+    assert tags.capabilities_for("elevenlabs", "eleven_flash_v2").raw_xml == {"break", "phoneme"}
+    for model in ELEVEN_V3_V4:
+        audio = tags.capabilities_for("elevenlabs", model)
+        assert audio.raw_brackets and audio.open_tags, model
+        assert {"slow", "fast", "loud", "soft", "stress", "spell"} <= audio.deliveries, model
+        assert audio.moods == {"warm", "calm", "apologetic", "sympathetic", "excited"}, model  # the guide's tones
+
+
+def test_deprecated_sunset_and_unknown_models_get_words_only():
+    for provider, model in (
+        ("elevenlabs", "eleven_turbo_v2_5"),
+        ("elevenlabs", "eleven_turbo_v2"),
+        ("elevenlabs", "eleven_multilingual_v1"),
+        ("cartesia", "sonic-2"),
+        ("cartesia", "sonic-turbo"),
+        ("cartesia", "sonic-3-2025-10-27"),
+        ("cartesia", "sonic-english"),
+        ("cartesia", "sonic-preview"),
+        ("cartesia", "sonic-latest"),
+        ("cartesia", "sonic-4"),
+        ("sarvam", "bulbul:v3"),
+    ):
+        assert tags.capabilities_for(provider, model) == tags.NO_TAGS, model
+
+
+def test_cartesia_tones_become_its_emotion_tag_in_every_language():
+    sonic = tags.capabilities_for("cartesia", "sonic-3.6")
+    for language in ("en", "hi", "ta"):
+        kept = tags.segments("<<excited>> Great! <<warm>> Hi <<thrilled>> ok", sonic, language=language)
+        assert tags.format_cartesia(kept) == '<emotion value="excited"/> Great! <emotion value="content"/> Hi ok'
+
+
+def test_cartesia_keeps_its_own_emotion_volume_and_pronunciation_tags():
+    text = (
+        'Hi <emotion value="sad"/> sorry <volume ratio="1.5"/> loud <volume ratio="1.0"/> '
+        "Welcome to <<k|ɑ|ɹ|ˈ|t|i|ʒ|ə>> support."
+    )
+    for model in ("sonic-3", "sonic-3.5", "sonic-3.6"):
+        assert tags.format_cartesia(tags.segments(text, tags.capabilities_for("cartesia", model))) == text, model
+    # Elsewhere a pronunciation has no words to fall back to, and a voice never reads its symbols aloud.
+    assert tags.words_only(tags.segments(text, tags.NO_TAGS)) == "Hi sorry loud Welcome to support."
+
+
+def test_loud_and_soft_spans_in_each_voices_own_syntax():
+    reply = "<<loud: Hello>> and <<soft: thanks>>."
+    sonic = tags.segments(reply, tags.capabilities_for("cartesia", "sonic-3.6"))
+    assert tags.format_cartesia(sonic, volume=1.2) == (
+        ' <volume ratio="1.8"/> Hello <volume ratio="1.2"/> and <volume ratio="0.72"/> thanks <volume ratio="1.2"/> .'
+    )
+    assert '<volume ratio="2.0"/>' in tags.format_cartesia(sonic, volume=1.9)  # inside Cartesia's 0.5-2.0
+    v4 = tags.segments(reply, tags.capabilities_for("elevenlabs", "eleven_v4"))
+    assert tags.format_audio_tags(v4) == " [loudly] Hello and [softly] thanks ."
+    flash = tags.segments(reply, tags.capabilities_for("elevenlabs", "eleven_flash_v2_5"))
+    assert tags.format_eleven_ssml(flash) == "Hello and thanks."
+
+
+def test_elevenlabs_v3_and_v4_take_any_tone_sound_and_delivery():
+    for model in ELEVEN_V3_V4:
+        kept = tags.segments(
+            "<<thrilled>> Wow [[gasps]] ok <<fast: one two>> [[sigh]] fine", tags.capabilities_for("elevenlabs", model)
+        )
+        assert tags.format_audio_tags(kept) == "[thrilled] Wow [gasps] ok [quickly] one two [sighs] fine", model
+
+
+def test_every_documented_elevenlabs_audio_tag_reaches_v3_and_v4_as_written():
+    text = (
+        "[laughs] [whispers] [sighs] [sarcastic] [curious] [excited] [crying] [gunshot] [applause] [clapping] "
+        "[explosion] [swallows] [gulps] [strong French accent] [sings] [woo] [short pause] [long pause] Hi… I'm SO happy "
+        "[speaking softly in a strong British accent while smiling] ok"
+    )
+    for model in ELEVEN_V3_V4:
+        assert tags.format_audio_tags(tags.segments(text, tags.capabilities_for("elevenlabs", model))) == text, model
+
+
+def test_phoneme_is_kept_on_flash_v2_and_elsewhere_its_word_is_spoken():
+    text = 'Say <phoneme alphabet="ipa" ph="təˈmɑːtoʊ">tomato</phoneme> now.'
+    flash_v2 = tags.segments(text, tags.capabilities_for("elevenlabs", "eleven_flash_v2"))
+    assert tags.format_eleven_ssml(flash_v2) == text
+    for model in ("eleven_flash_v2_5", "eleven_multilingual_v2"):
+        assert tags.format_eleven_ssml(tags.segments(text, tags.capabilities_for("elevenlabs", model))) == (
+            "Say tomato now."
+        )
+    assert tags.format_audio_tags(tags.segments(text, tags.capabilities_for("elevenlabs", "eleven_v4"))) == (
+        "Say tomato now."
+    )
+
+
+def test_elevenlabs_v2_models_never_read_a_bracketed_tag_aloud():
+    flash = tags.capabilities_for("elevenlabs", "eleven_flash_v2_5")
+    assert (
+        tags.words_only(tags.segments("[gunshot] Hi [Gold] there [laughs] [2nd floor]", flash))
+        == " Hi there [2nd floor]"
+    )
+
+
+def test_a_span_written_with_single_brackets_keeps_its_words():
+    sonic = tags.capabilities_for("cartesia", "sonic-3.6")
+    for text in ("pincode <slow: चार पाँच शून्य> है?", "pincode <slow:चार पाँच शून्य> है?"):
+        kept = tags.segments(text, sonic)
+        assert tags.Words("चार पाँच शून्य", "slow") in kept, text
+        assert tags.words_only(tags.segments(text, tags.NO_TAGS)) == "pincode चार पाँच शून्य है?"
+    assert tags.split_unfinished("pincode <slow: चार") == ("pincode ", "<slow: चार")
+
+
+def test_the_transcript_drops_bracketed_tags_when_the_voice_treats_brackets_as_tags():
+    text = "[gunshot] Pick [Gold] now [speaking softly in a strong British accent while smiling] ok."
+    assert tags.remove_tags(text, brackets=True) == "Pick now ok."
+    assert tags.remove_tags("Press [1] now", brackets=True) == "Press [1] now"  # not a tag: no letter first
 
 
 def test_every_tag_spelling_is_handled_never_left_as_text():
@@ -229,13 +342,13 @@ def _format(provider, model, fn, **kw):
 
 def test_cartesia_gets_its_own_ssml_with_speed_back_to_the_agents_speed():
     assert _format("cartesia", "sonic-3.6", tags.format_cartesia, speed=1.25) == (
-        ' Sorry. <break time="400ms"/> Your ID <spell>BK4821</spell> is <speed ratio="1.0"/> 98765 43210 '
+        '<emotion value="apologetic"/> Sorry. <break time="400ms"/> Your ID <spell>BK4821</spell> is <speed ratio="1.0"/> 98765 43210 '
         '<speed ratio="1.25"/> ok now [laughter] '
     )
 
 
 def test_elevenlabs_v2_gets_ssml_breaks_and_spelled_out_codes():
-    assert _format("elevenlabs", "eleven_turbo_v2_5", tags.format_eleven_ssml) == (
+    assert _format("elevenlabs", "eleven_flash_v2_5", tags.format_eleven_ssml) == (
         ' Sorry. <break time="0.4s" /> Your ID B K 4 8 2 1 is 98765 43210 ok now '
     )
 
@@ -258,8 +371,10 @@ def test_a_slow_or_fast_span_stays_inside_cartesias_speed_range():
 def test_the_prompt_guide_offers_only_what_the_voice_performs():
     v4 = tags.prompt_guide(tags.capabilities_for("elevenlabs", "eleven_v4_turbo"))
     assert "[[pause" in v4 and "<<slow:" in v4 and "<<warm>>" in v4 and "[[laugh]]" in v4
-    turbo = tags.prompt_guide(tags.capabilities_for("elevenlabs", "eleven_turbo_v2_5"))
-    assert "[[pause" in turbo and "<<warm>>" not in turbo and "[[laugh]]" not in turbo and "<<slow:" not in turbo
+    flash = tags.prompt_guide(tags.capabilities_for("elevenlabs", "eleven_flash_v2_5"))
+    assert "[[pause" in flash and "<<warm>>" not in flash and "[[laugh]]" not in flash and "<<slow:" not in flash
+    sonic = tags.prompt_guide(tags.capabilities_for("cartesia", "sonic-3.6"))
+    assert "<<apologetic>>" in sonic and "<<warm>>" in sonic and "[[laugh]]" in sonic
     assert tags.prompt_guide(tags.NO_TAGS) == ""
 
 
@@ -267,8 +382,11 @@ def test_every_voice_gets_an_example_with_only_the_tags_it_performs():
     for provider, model in (
         ("cartesia", "sonic-3"),
         ("cartesia", "sonic-3.6"),
-        ("elevenlabs", "eleven_turbo_v2_5"),
+        ("elevenlabs", "eleven_flash_v2_5"),
+        ("elevenlabs", "eleven_flash_v2"),
+        ("elevenlabs", "eleven_v3"),
         ("elevenlabs", "eleven_v3_conversational"),
+        ("elevenlabs", "eleven_v4"),
         ("elevenlabs", "eleven_v4_turbo"),
     ):
         caps = tags.capabilities_for(provider, model)
@@ -278,9 +396,9 @@ def test_every_voice_gets_an_example_with_only_the_tags_it_performs():
             if isinstance(s, tags.Pause):
                 assert caps.pause_ms, model
             elif isinstance(s, tags.Mood):
-                assert s.name in caps.moods, (model, s)
+                assert caps.open_tags or s.name in caps.moods, (model, s)
             elif isinstance(s, tags.Sound):
-                assert s.name in caps.sounds, (model, s)
+                assert caps.open_tags or s.name in caps.sounds, (model, s)
             elif isinstance(s, tags.Words) and s.delivery:
                 assert s.delivery in caps.deliveries, (model, s)
 
@@ -332,10 +450,14 @@ def test_crafted_text_cannot_stall_the_parser():
         "<<warm>> Hello" + "\n" * 40000 + "there",  # a long run of line breaks, no punctuation after it
         "[[pause 1]] Hi" + " \n" * 20000 + "x",
         "[[" + " " * 40000,
+        "<<k|" + "ɑ|" * 20000,  # a pronunciation that never closes
+        "Hi <slow:" + " x" * 20000,  # a single-bracket span that never closes
+        "[a" + "b" * 20000 + "]",  # a bracket far longer than any tag
     ]
     for text in crafted:
         started = time.perf_counter()
         tags.remove_tags(text)
+        tags.remove_tags(text, brackets=True)
         tags.has_tags(text)
         assert time.perf_counter() - started < 0.5, text[:12]
 
@@ -377,3 +499,63 @@ def test_a_sound_at_the_very_end_of_a_reply_is_dropped_on_elevenlabs_v3_and_v4()
     # Cartesia plays a trailing laugh fine, so it keeps it.
     sonic = tags.capabilities_for("cartesia", "sonic-3.6")
     assert tags.Sound("laugh") in tags.segments("See you. [[laugh]]", sonic, end_of_reply=True)
+
+
+def test_the_guide_lets_the_customers_own_prompt_ask_for_other_tags():
+    guide = tags.prompt_guide(tags.capabilities_for("elevenlabs", "eleven_v4_turbo"))
+    assert "Never write any other tag" not in guide
+    assert "unless your instructions ask for them" in guide
+
+
+def test_a_single_bracket_span_that_never_closes_keeps_its_words():
+    assert tags.split_unfinished("pincode <slow: चार पाँच", final=True) == ("pincode  चार पाँच", "")
+
+
+def test_a_bracketed_name_with_a_number_keeps_its_words():
+    assert tags.remove_tags("Use code [Happy 2025] today. Plan [Calm 2.0] is live.") == (
+        "Use code Happy 2025 today. Plan Calm 2.0 is live."
+    )
+    assert tags.remove_tags("[warmly] Hi [Short Pause] there.") == "Hi there."
+
+
+def test_a_voice_text_log_row_has_the_same_columns_as_a_text_to_speech_row():
+    from datetime import datetime
+
+    from bolna.enums import LogComponent
+    from bolna.helpers.utils import _request_log_row
+
+    def row(component):
+        message = {
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f"),
+            "component": component,
+            "direction": "request",
+            "leg_id": "-",
+            "sequence_id": 1,
+            "model": "elevenlabs",
+            "data": "[calm] Hi.",
+            "cached": False,
+            "engine": "eleven_v4_turbo",
+            "latency": None,
+        }
+        return _request_log_row(message)
+
+    voice, tts = row(LogComponent.VOICE_TEXT), row(LogComponent.SYNTHESIZER)
+    assert len(voice) == len(tts) and voice[6] == "[calm] Hi." and voice[-2] == "eleven_v4_turbo"
+    assert LogComponent.VOICE_TEXT.display_name == "Text-to-speech, as sent to the voice"
+
+
+def test_the_guide_offers_more_expression_where_the_voice_has_it():
+    v4 = tags.prompt_guide(tags.capabilities_for("elevenlabs", "eleven_v4_turbo"))
+    for offer in ("<<curious>>", "<<loud: …>>", "<<soft: …>>", "<<whispers>>", "[[sigh]]", "[[gasps]]"):
+        assert offer in v4, offer
+    assert "Only if the caller asks for it" in v4 and "<<strong British accent>>" in v4 and "[[applause]]" in v4
+    sonic = tags.prompt_guide(tags.capabilities_for("cartesia", "sonic-3.6"))
+    assert "<<happy>>" in sonic and "<<loud: …>>" in sonic
+    assert "<<whispers>>" not in sonic and "[[sigh]]" not in sonic and "accent" not in sonic
+    flash = tags.prompt_guide(tags.capabilities_for("elevenlabs", "eleven_flash_v2_5"))
+    assert "<<loud" not in flash and "<<curious>>" not in flash and "<<whispers>>" not in flash
+
+
+def test_the_guide_keeps_tones_for_their_moments():
+    guide = tags.prompt_guide(tags.capabilities_for("elevenlabs", "eleven_v4_turbo"))
+    assert "most replies need none" in guide

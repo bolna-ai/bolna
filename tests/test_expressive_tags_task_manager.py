@@ -76,8 +76,8 @@ def _voice(cls, model):
 def test_the_llm_is_taught_only_the_tags_its_voice_performs():
     v4 = _tm(True, _voice(ElevenlabsV3Synthesizer, "eleven_v4_turbo"))._TaskManager__with_expressive_tags_note("")
     assert v4.startswith("### Note:\n") and "<<warm>>" in v4 and "[[pause" in v4
-    turbo = _tm(True, _voice(ElevenlabsSynthesizer, "eleven_turbo_v2_5"))._TaskManager__with_expressive_tags_note("x\n")
-    assert turbo.startswith("x\n") and "[[pause" in turbo and "<<warm>>" not in turbo
+    flash = _tm(True, _voice(ElevenlabsSynthesizer, "eleven_flash_v2_5"))._TaskManager__with_expressive_tags_note("x\n")
+    assert flash.startswith("x\n") and "[[pause" in flash and "<<warm>>" not in flash
     assert (
         _tm(False, _voice(ElevenlabsSynthesizer, "eleven_v4_turbo"))._TaskManager__with_expressive_tags_note("") == ""
     )
@@ -141,3 +141,28 @@ async def test_a_line_rendered_ahead_of_time_with_tags_is_spoken_live():
     await tm._synthesize({"data": welcome, "meta_info": meta})
     tm._TaskManager__send_preprocessed_audio.assert_not_called()
     assert synth.push.await_args.args[0]["data"] == welcome
+
+
+def test_the_transcript_drops_bracketed_tags_on_a_voice_that_treats_brackets_as_tags():
+    history = [{"role": "assistant", "content": "[gunshot] Hello [Gold]."}]
+    v4 = _tm(True, _voice(ElevenlabsV3Synthesizer, "eleven_v4_turbo"))
+    assert v4._TaskManager__output_messages(history)[-1]["content"] == "Hello."
+    assert v4._TaskManager__billed_characters("[gunshot] Hello [Gold].") == len("Hello.")
+    hindi = SarvamSynthesizer(
+        model="bulbul:v3", voice_id="v", language="hi-IN", synthesizer_key="k", task_manager_instance=MagicMock()
+    )
+    assert _tm(True, hindi)._TaskManager__output_messages(history)[-1]["content"] == "gunshot Hello Gold."
+
+
+def test_a_language_pool_keeps_bracketed_words_a_voice_of_the_call_spoke():
+    hindi = SarvamSynthesizer(
+        model="bulbul:v3", voice_id="v", language="hi-IN", synthesizer_key="k", task_manager_instance=MagicMock()
+    )
+    v4 = _voice(ElevenlabsV3Synthesizer, "eleven_v4_turbo")
+    history = [{"role": "assistant", "content": "आपका प्लान [Gold Plus] है।"}]
+    mixed = SynthesizerPool(synthesizers={"en": v4, "hi": hindi}, active_label="en", multilingual_config={})
+    assert _tm(True, mixed)._TaskManager__output_messages(history)[-1]["content"] == "आपका प्लान Gold Plus है।"
+    # Mid-call billing follows the voice speaking now; a one-voice pool is how agents with backup voices run.
+    alone = SynthesizerPool(synthesizers={"en": v4}, active_label="en", multilingual_config={})
+    assert _tm(True, alone)._TaskManager__output_messages(history)[-1]["content"] == "आपका प्लान है।"
+    assert _tm(True, mixed)._TaskManager__billed_characters("[gunshot] Hi.") == len("Hi.")

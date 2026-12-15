@@ -16,7 +16,7 @@ from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 
 VOICES = {
     "cartesia": lambda **kw: CartesiaSynthesizer(voice_id="v", voice="v", language="en", model="sonic-3.6", **kw),
-    "elevenlabs_v2_5": lambda **kw: ElevenlabsSynthesizer(voice="v", voice_id="v", model="eleven_turbo_v2_5", **kw),
+    "elevenlabs_v2_5": lambda **kw: ElevenlabsSynthesizer(voice="v", voice_id="v", model="eleven_flash_v2_5", **kw),
     "elevenlabs_v4": lambda **kw: ElevenlabsV3Synthesizer(voice="v", voice_id="v", model="eleven_v4_turbo", **kw),
     "sarvam": lambda **kw: SarvamSynthesizer(model="bulbul:v3", voice_id="v", language="hi-IN", **kw),
     "deepgram": lambda **kw: DeepgramSynthesizer(voice_id="zeus", voice="zeus", **kw),
@@ -92,7 +92,7 @@ REPLY = ["<<apologetic>> Sorry for the wait. [[pause", "400]] Your ID BK4821 is 
         (
             "cartesia",
             [
-                " Sorry for the wait. ",
+                '<emotion value="apologetic"/> Sorry for the wait. ',
                 ' <break time="400ms"/> Your ID <spell>BK4821</spell> is ready. Thanks [laughter] ',
             ],
         ),
@@ -153,12 +153,12 @@ async def test_billing_and_end_of_turn_matching_count_only_the_spoken_words():
 def test_elevenlabs_v2_5_parses_ssml_only_with_the_setting_on():
     tm = MagicMock()
     off = ElevenlabsSynthesizer(
-        voice="v", voice_id="v", model="eleven_turbo_v2_5", synthesizer_key="k", task_manager_instance=tm
+        voice="v", voice_id="v", model="eleven_flash_v2_5", synthesizer_key="k", task_manager_instance=tm
     )
     on = ElevenlabsSynthesizer(
         voice="v",
         voice_id="v",
-        model="eleven_turbo_v2_5",
+        model="eleven_flash_v2_5",
         synthesizer_key="k",
         task_manager_instance=tm,
         expressive_tags=True,
@@ -209,7 +209,7 @@ async def test_after_a_language_switch_the_new_voice_never_speaks_a_tag():
     pool.active_label = "hi"  # the language switch
     await pool.push({"data": reply, "meta_info": {"sequence_id": 2, "end_of_llm_stream": True}})
     await hindi.sender_task
-    assert english.sender.await_args.args[0] == ' Hi there <break time="1s"/> friend. '
+    assert english.sender.await_args.args[0] == '<emotion value="content"/> Hi there <break time="1s"/> friend. '
     assert hindi.sender.await_args.args[0] == " Hi there friend."
 
 
@@ -243,3 +243,49 @@ async def test_elevenlabs_v4_never_gets_a_reply_that_ends_on_a_sound():
     pieces = ["<<warm>> Your booking is confirmed. [[pause 400]] See you", "on Monday. [[laugh]]"]
     sent = await _sent(_voice("elevenlabs_v4", expressive_tags=True), pieces)
     assert "[laughs]" not in sent[-1] and sent[-1].strip().endswith("Monday.")
+
+
+def test_a_fallback_voice_gets_the_agents_setting_so_it_never_speaks_a_tag():
+    tm = MagicMock()
+    tm.expressive_tags = True
+    entries = tmmod.TaskManager._TaskManager__synthesizer_fallback_entries.__get__(tm, tmmod.TaskManager)(
+        [{"provider": "sarvam", "provider_config": {"voice": "v", "voice_id": "v"}, "expressive_tags": False}], {}
+    )
+    assert entries[0].config["expressive_tags"] is True
+
+
+async def test_cartesia_volume_spans_return_to_the_volume_the_voice_is_at():
+    current = _voice("cartesia", expressive_tags=True, volume=1.4)
+    dated = CartesiaSynthesizer(
+        voice_id="v",
+        voice="v",
+        language="en",
+        model="sonic-3.6-2026-08-27",
+        volume=1.4,
+        synthesizer_key="k",
+        stream=True,
+        task_manager_instance=MagicMock(),
+        expressive_tags=True,
+    )  # a model that doesn't take the agent's volume plays at Cartesia's default
+    dated.sender = AsyncMock()
+    assert (await _sent(current, ["<<soft: thanks>> for calling."]))[0].endswith('<volume ratio="1.4"/> for calling. ')
+    assert (await _sent(dated, ["<<soft: thanks>> for calling."]))[0].endswith('<volume ratio="1.0"/> for calling. ')
+
+
+async def test_the_execution_log_gets_the_text_each_voice_was_sent(monkeypatch):
+    import bolna.synthesizer.stream_synthesizer as ssmod
+    from bolna.enums import LogComponent
+
+    rows = []
+    monkeypatch.setattr(ssmod, "convert_to_request_log", lambda **kw: rows.append(kw))
+    on = _voice("elevenlabs_v4", expressive_tags=True)
+    on.task_manager_instance.run_id = "run-1"
+    await _sent(on, ["<<calm>> Your OTP is <<slow: 482913>>. [[pause 400]] Anything else?"])
+    assert [(r["component"], r["message"], r["run_id"]) for r in rows] == [
+        (LogComponent.VOICE_TEXT, "[calm] Your OTP is [slowly] 482913 . [short pause] Anything else?", "run-1")
+    ]
+    rows.clear()
+    off = _voice("elevenlabs_v4")
+    off.task_manager_instance.run_id = "run-2"
+    await _sent(off, ["<<calm>> Hi."])
+    assert rows == []  # only agents with Expressive voice on get the row
