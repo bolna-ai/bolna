@@ -184,7 +184,7 @@ from ..helpers.tts_audio_monitor import TtsAudioMonitor
 from ..helpers.tts_clips import clip_pieces, load_fixed_line_clip, recall_clip, render_clip, wire_seconds
 from ..helpers.tts_response_cache import Capture, TtsResponseCache
 from ..helpers.observable_variable import ObservableVariable
-from bolna.models import MemoryVariable, S2SConfig, WebSearchConfig, tts_audio_identity, tts_render_settings
+from bolna.models import MemoryVariable, S2SConfig, WebSearchConfig, tts_audio_identity
 from bolna.helpers.web_search import SEARCH_UNAVAILABLE, run_web_search
 from bolna.helpers.call_memory import CallMemory
 from .models import ComponentLatencies, TranscriberLatencies
