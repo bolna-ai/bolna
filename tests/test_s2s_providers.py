@@ -1,5 +1,6 @@
 """The OpenAI Realtime and Gemini Live speech-to-speech providers: session config, event mapping, reconnects."""
 
+import asyncio
 import base64
 import json
 
@@ -23,6 +24,8 @@ from bolna.s2s.events import (
     SessionExpiring,
     SessionReady,
     SessionResumed,
+    SpeechStarted,
+    SpeechStopped,
     TranscriptDelta,
 )
 
@@ -272,6 +275,29 @@ class TestOpenAIEventMapping:
         events = await drain(provider)
         assert next(e for e in events if isinstance(e, ResponseDone)).transcript == "your balance is"
 
+    async def test_late_audio_of_a_response_the_caller_cancelled_is_marked(self):
+        # OpenAI can still send audio of the response the caller's speech cancelled; it must not open a reply.
+        provider = make_openai()
+        pcm = base64.b64encode(b"pcm").decode()
+        provider._ws = FakeWS(
+            [
+                {"type": "response.created", "response": {"id": "r1"}},
+                {"type": "response.output_audio.delta", "response_id": "r1", "delta": pcm},
+                {"type": "input_audio_buffer.speech_started"},
+                {"type": "response.output_audio.delta", "response_id": "r1", "delta": pcm},
+                {"type": "response.done", "response": {"id": "r1", "status": "cancelled"}},
+                {"type": "response.created", "response": {"id": "r2"}},
+                {"type": "response.output_audio.delta", "response_id": "r2", "delta": pcm},
+                {"type": "response.done", "response": {"id": "r2", "status": "completed"}},
+            ]
+        )
+        events = await drain(provider)
+
+        audio = [e.from_cancelled_response for e in events if isinstance(e, AudioDelta)]
+        done = [e.cancelled for e in events if isinstance(e, ResponseDone)]
+        assert audio == [False, True, False]
+        assert done == [True, False]
+
     async def test_beta_audio_event_is_no_longer_understood(self):
         # The Realtime beta is gone, so its event aliases would be dead code.
         provider = make_openai()
@@ -460,6 +486,43 @@ class TestGeminiTranscriptBoundaries:
         )
         finals = [e for e in await drain(provider) if isinstance(e, InputTranscript) and e.is_final]
         assert [e.content for e in finals] == ["hello?"]
+
+    async def test_a_late_caller_fragment_while_the_model_answers_gets_no_speech_start_or_stop(self):
+        # Its stop would be paired with a later reply (an idle prompt) as a stale end-to-end latency.
+        provider = make_gemini()
+        attach_ws(
+            provider,
+            [
+                {"serverContent": {"inputTranscription": {"text": "book a table"}}},
+                {"serverContent": {"outputTranscription": {"text": "Sure, "}}},
+                {"serverContent": {"inputTranscription": {"text": " please"}}},
+                {"serverContent": {"outputTranscription": {"text": "for when?"}}},
+                {"serverContent": {"turnComplete": True}},
+            ],
+        )
+        events = await drain(provider)
+
+        assert sum(isinstance(e, SpeechStarted) for e in events) == 1
+        assert sum(isinstance(e, SpeechStopped) for e in events) == 1
+        finals = [e.content for e in events if isinstance(e, InputTranscript) and e.is_final]
+        assert finals == ["book a table", "please"]  # the text split is unchanged
+
+    async def test_caller_speech_after_a_barge_in_is_timed_again(self):
+        provider = make_gemini()
+        attach_ws(
+            provider,
+            [
+                {"serverContent": {"inputTranscription": {"text": "hi"}}},
+                {"serverContent": {"outputTranscription": {"text": "Hello, how "}}},
+                {"serverContent": {"interrupted": True}},
+                {"serverContent": {"inputTranscription": {"text": "wait"}}},
+                {"serverContent": {"outputTranscription": {"text": "Yes?"}}},
+            ],
+        )
+        events = await drain(provider)
+
+        assert sum(isinstance(e, SpeechStarted) for e in events) == 2
+        assert sum(isinstance(e, SpeechStopped) for e in events) == 2
 
     async def test_barged_in_agent_turn_is_still_recorded(self):
         provider = make_gemini()
@@ -691,6 +754,168 @@ class TestGeminiClientMessages:
         assert provider._ws.sent == []
 
 
+class TestGeminiToolCallInputGate:
+    """Caller speech or a keypad turn cancels a pending Gemini tool call, so both wait for its result."""
+
+    @staticmethod
+    def _audio_sent(ws):
+        return [base64.b64decode(m["realtimeInput"]["audio"]["data"]) for m in ws.sent if "realtimeInput" in m]
+
+    @staticmethod
+    def _kinds(ws):
+        return [next(iter(m)) for m in ws.sent]
+
+    async def _with_pending_call(self, call_id="c1"):
+        provider = make_gemini()
+        attach_ws(provider, [{"toolCall": {"functionCalls": [{"name": "search", "id": call_id, "args": {}}]}}])
+        await drain(provider)
+        provider._closed = False
+        provider._ws = FakeWS()
+        return provider
+
+    @staticmethod
+    async def _answer_audio_arrives(provider):
+        provider._ws.incoming.append(
+            {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": _b64(b"a")}}]}}}
+        )
+        provider._ws.on_drain = lambda: setattr(provider, "_closed", True)
+        await drain(provider)
+        provider._closed = False
+
+    async def test_caller_audio_is_replaced_by_silence_and_held(self):
+        provider = await self._with_pending_call()
+        await provider.send_audio(b"\x01\x02" * 160)
+
+        assert self._audio_sent(provider._ws) == [b"\x00" * 320]
+        assert [chunk for chunk, _ in provider._held_audio] == [b"\x01\x02" * 160]
+
+    async def test_held_audio_follows_the_result_in_order(self):
+        provider = await self._with_pending_call()
+        await provider.send_audio(b"a" * 320)
+        await provider.send_audio(b"b" * 320)
+        await provider.send_function_result("c1", "search", '{"ok":true}')
+        await provider.commit_function_results()
+        await self._answer_audio_arrives(provider)
+        await provider.send_audio(b"c" * 320)
+
+        assert self._kinds(provider._ws) == ["realtimeInput"] * 2 + ["toolResponse"] + ["realtimeInput"] * 3
+        assert self._audio_sent(provider._ws)[2:] == [b"a" * 320, b"b" * 320, b"c" * 320]
+
+    async def test_after_the_result_held_audio_waits_for_the_answer_to_be_audible(self):
+        # Replayed sooner, it cuts the answer off before the model has said the result.
+        provider = await self._with_pending_call()
+        await provider.send_audio(b"a" * 320)
+        await provider.send_function_result("c1", "search", "{}")
+        await provider.commit_function_results()
+        await provider.send_audio(b"b" * 320)
+        assert self._audio_sent(provider._ws) == [b"\x00" * 320, b"\x00" * 320]
+
+        await self._answer_audio_arrives(provider)
+        await provider.send_audio(b"c" * 320)
+        assert self._audio_sent(provider._ws)[2:] == [b"a" * 320, b"b" * 320, b"c" * 320]
+
+    async def test_an_answer_without_audio_releases_the_caller_after_the_cap(self, monkeypatch):
+        monkeypatch.setattr("bolna.s2s.gemini_live_s2s.ANSWER_HOLD_MAX_S", 0.05)
+        provider = await self._with_pending_call()
+        await provider.send_audio(b"a" * 320)
+        await provider.send_function_result("c1", "search", "{}")
+        await provider.commit_function_results()
+        await asyncio.sleep(0.1)
+        await provider.send_audio(b"b" * 320)
+
+        assert self._audio_sent(provider._ws)[1:] == [b"a" * 320, b"b" * 320]
+
+    async def test_keypad_digits_wait_for_the_result_and_follow_the_held_audio(self):
+        provider = await self._with_pending_call()
+        await provider.send_audio(b"a" * 320)
+        await provider.send_dtmf("1")
+        await provider.send_dtmf("2")
+        assert "clientContent" not in self._kinds(provider._ws)
+
+        await provider.send_function_result("c1", "search", "{}")
+        await provider.commit_function_results()
+        await self._answer_audio_arrives(provider)
+        await provider.send_audio(b"b" * 320)
+
+        sent = provider._ws.sent[2:]
+        assert [next(iter(m)) for m in sent] == ["realtimeInput", "clientContent", "clientContent", "realtimeInput"]
+        digits = [m["clientContent"]["turns"][0]["parts"][0]["text"] for m in sent if "clientContent" in m]
+        assert ["1" in digits[0], "2" in digits[1]] == [True, True]
+
+    async def test_cancellation_releases_the_caller(self):
+        provider = await self._with_pending_call()
+        await provider.send_audio(b"a" * 320)
+        attach_ws(provider, [{"toolCallCancellation": {"ids": ["c1"]}}])
+        await drain(provider)
+        provider._ws = FakeWS()
+        await provider.send_audio(b"b" * 320)
+
+        assert self._audio_sent(provider._ws) == [b"a" * 320, b"b" * 320]
+
+    async def test_a_finished_tool_task_releases_the_caller(self):
+        provider = await self._with_pending_call()
+        await provider.send_audio(b"a" * 320)
+        provider.tool_call_finished("c1")
+        await provider.send_audio(b"b" * 320)
+
+        assert self._audio_sent(provider._ws)[1:] == [b"a" * 320, b"b" * 320]
+
+    async def test_the_caller_stays_held_until_every_pending_call_is_answered(self):
+        provider = await self._with_pending_call("c1")
+        provider._pending_tool_calls.add("c2")
+        provider.tool_call_finished("c1")
+        await provider.send_audio(b"a" * 320)
+
+        assert self._audio_sent(provider._ws) == [b"\x00" * 320]
+
+    async def test_a_resumed_session_releases_the_caller(self, monkeypatch):
+        provider = await self._with_pending_call()
+        await provider.send_audio(b"a" * 320)
+        resumed = FakeWS()
+
+        async def fake_open():
+            provider._ws = resumed
+
+        monkeypatch.setattr(provider, "_open_session", fake_open)
+        await provider._resume_session()
+        await provider.send_audio(b"b" * 320)
+
+        assert self._audio_sent(resumed) == [b"a" * 320, b"b" * 320]
+
+    async def test_held_audio_keeps_the_most_recent_ten_seconds(self):
+        provider = await self._with_pending_call()
+        one_second = 16000 * 2
+        for i in range(12):
+            await provider.send_audio(bytes([i + 1]) * one_second)
+        provider.tool_call_finished("c1")
+        provider._ws = FakeWS()
+        await provider.send_audio(b"")
+
+        replayed = self._audio_sent(provider._ws)[:-1]
+        assert [chunk[0] for chunk in replayed] == list(range(3, 13))
+
+    async def test_disconnect_drops_held_input(self):
+        provider = await self._with_pending_call()
+        await provider.send_audio(b"a" * 320)
+        await provider.send_dtmf("1")
+        await provider.disconnect()
+
+        assert not provider._pending_tool_calls and not provider._held_audio and not provider._held_dtmf
+
+    async def test_openai_forwards_caller_audio_during_a_tool_call(self):
+        provider = make_openai()
+        provider._ws = FakeWS(
+            [{"type": "response.function_call_arguments.done", "name": "search", "call_id": "c1", "arguments": "{}"}]
+        )
+        await drain(provider)
+        provider._ws = FakeWS()
+        await provider.send_audio(b"a" * 320)
+        await provider.send_dtmf("1")
+
+        assert base64.b64decode(provider._ws.sent_of_type("input_audio_buffer.append")[0]["audio"]) == b"a" * 320
+        assert provider._ws.sent_of_type("conversation.item.create")
+
+
 class TestS2SConfigModel:
     def test_provider_selects_its_config_class(self):
         assert isinstance(
@@ -769,7 +994,8 @@ class TestTurnLatencyRecords:
         assert turn["model"] == provider.model
         assert "total_stream_duration_ms" in turn
 
-    async def test_barge_in_drops_the_turn_instead_of_recording_a_partial(self):
+    async def test_barge_in_records_the_response_once_as_cancelled(self):
+        # Dropping it hid every response the caller cut off; the cancelled response.done adds no second row.
         provider = make_openai()
         attach_ws(
             provider,
@@ -781,7 +1007,10 @@ class TestTurnLatencyRecords:
         )
         await drain(provider)
 
-        assert provider.turn_latencies == []
+        assert len(provider.turn_latencies) == 1
+        turn = provider.turn_latencies[0]
+        assert turn["cancelled_at_epoch_ms"] >= turn["llm_start_epoch_ms"]
+        assert "total_stream_duration_ms" not in turn
 
     async def test_sequence_ids_increment_across_turns(self):
         provider = make_openai()
@@ -812,12 +1041,22 @@ class TestLanguagePinning:
         transcription = make_openai()._build_session_config()["audio"]["input"]["transcription"]
         assert "language" not in transcription
 
+    @pytest.mark.parametrize("language", ["unknown", "Unknown", " multi ", "auto"])
+    def test_openai_omits_auto_detect_markers(self, language):
+        transcription = make_openai(language=language)._build_session_config()["audio"]["input"]["transcription"]
+        assert "language" not in transcription
+
     def test_gemini_sends_the_language_code(self):
         setup = make_gemini(language="hi-IN")._build_setup()
         assert setup["generationConfig"]["speechConfig"]["languageCode"] == "hi-IN"
 
     def test_gemini_omits_language_when_unset(self):
         setup = make_gemini()._build_setup()
+        assert "languageCode" not in setup["generationConfig"]["speechConfig"]
+
+    @pytest.mark.parametrize("language", ["unknown", "Unknown", " multi ", "auto"])
+    def test_gemini_omits_auto_detect_markers(self, language):
+        setup = make_gemini(language=language)._build_setup()
         assert "languageCode" not in setup["generationConfig"]["speechConfig"]
 
     def test_language_is_exposed_on_both_provider_configs(self):

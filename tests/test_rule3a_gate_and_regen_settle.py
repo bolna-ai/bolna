@@ -22,6 +22,7 @@ from bolna.helpers.utils import safe_log_text
         "21, 65, 11, 69. Hello.",
         "B1 21 65",
         "9 8 7 6 5",
+        "A1234 好",
     ],
 )
 def test_readouts_are_vetoed(text):
@@ -36,6 +37,7 @@ def test_readouts_are_vetoed(text):
         "Is she. Yes.",
         "మీరు తెలుగులో మాట్లాడతారా?",
         "मेरा number 98765 hai na call karo",  # code embedded in a real frame -> judge's call
+        "我要订3张票，明天下午的",  # Chinese has no spaces: each character is a word, not one token
         "",
         "okay",
     ],

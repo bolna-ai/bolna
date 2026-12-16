@@ -54,6 +54,7 @@ def language_switch_tm(monkeypatch):
         # Corroboration is per-segment: prob and duration must describe the same utterance.
         pool.lid_buffer_segments.return_value = [{"lang": "mr", "prob": 0.9, "audio_s": 2.0}]
         pool.take_lid_transcript.return_value = ("mala samajla nahi", "mr")
+        pool.lid_utterance_pending.return_value = False
         synth = MagicMock(spec=SynthesizerPool)
         synth.labels = ["hi", "mr"]
         tm.tools = {"transcriber": pool, "synthesizer": synth, "input": MagicMock()}
@@ -75,6 +76,7 @@ def language_switch_tm(monkeypatch):
             attr = f"_TaskManager__{name}"
             setattr(tm, attr, getattr(TaskManager, attr).__get__(tm, TaskManager))
         tm._TaskManager__detector_corroborates = TaskManager._TaskManager__detector_corroborates
+        tm._TaskManager__detector_still_settling = TaskManager._TaskManager__detector_still_settling
         return tm
 
     return _build

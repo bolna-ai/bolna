@@ -265,6 +265,11 @@ class LIDBackend:
         """Per-segment detections {lang, prob, text, audio_s, ts} for the turn (peek, no drain)."""
         return list(self._buffer_segments)
 
+    def utterance_pending(self) -> bool:
+        """Whether the detector is still in an utterance it has not buffered yet. Backends that buffer each
+        utterance as soon as it is recognized have nothing pending."""
+        return False
+
     def take_turn_transcript(self):
         """Return (transcript, detected_lang) accumulated so far and clear the buffer.
 

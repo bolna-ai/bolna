@@ -12,6 +12,7 @@ from bolna.helpers.function_calling_helpers import guard_llm_base_url
 from bolna.helpers.utils import format_messages
 from bolna.providers import SUPPORTED_LLM_PROVIDERS
 from bolna.llms import AzureLLM, OpenAiLLM
+from bolna.llms.llm import BaseLLM
 from bolna.prompts import VOICEMAIL_DETECTION_PROMPT
 
 logger = configure_logger(__name__)
@@ -27,7 +28,7 @@ class KnowledgeBaseAgent(BaseAgent):
     - Supports hangup detection via check_for_completion()
     """
 
-    def __init__(self, config: Dict):
+    def __init__(self, config: Dict, wrap_llm=None):
         super().__init__()
         self.config = config
         self.agent_information = self.config.get("agent_information", "Knowledge-based AI assistant")
@@ -37,6 +38,8 @@ class KnowledgeBaseAgent(BaseAgent):
 
         # Main LLM for conversation
         self.llm = self._initialize_llm()
+        if wrap_llm is not None and isinstance(self.llm, BaseLLM):
+            self.llm = wrap_llm(self.llm)
 
         # Separate LLM for checking if call should end
         self.conversation_completion_llm = OpenAiLLM(model=os.getenv("CHECK_FOR_COMPLETION_LLM", self.llm_model))
@@ -203,7 +206,8 @@ class KnowledgeBaseAgent(BaseAgent):
         try:
             client = await RAGServiceClientSingleton.get_client(self.rag_server_url)
 
-            latest_message = messages[-1]["content"] if messages else ""
+            # After a tool call the last message is its result, so search with the caller's own words.
+            latest_message = next((m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"), "")
 
             rag_response = await client.query_for_conversation(
                 query=latest_message,

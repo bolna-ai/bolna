@@ -18,8 +18,9 @@ import aiofiles
 import scipy.signal
 from scipy.io import wavfile
 from botocore.exceptions import BotoCoreError, ClientError
+from aiobotocore.config import AioConfig
 from aiobotocore.session import AioSession
-from contextlib import AsyncExitStack
+from contextlib import contextmanager
 from enum import Enum
 from dotenv import load_dotenv
 from pydantic import create_model
@@ -27,10 +28,14 @@ from .logger_config import configure_logger
 from bolna.constants import (
     CARTESIA_PRONUNCIATION_DICT_MODEL_PREFIXES,
     CONTENT_POLICY_ERROR_MARKERS,
+    HAN_CHARACTER_RANGES,
     PREPROCESS_DIR,
     PRE_FUNCTION_CALL_MESSAGE,
+    SONIOX_REGION_HOSTS,
+    SONIOX_WEBSOCKET_HOST,
     TRANSFERING_CALL_FILLER,
     END_CALL_FUNCTION_PREFIX,
+    UPDATE_MEMORY_FUNCTION_NAME,
 )
 from bolna.enums import LogComponent, LogDirection, NodeType, SynthesizerProvider, UsageSource
 from bolna.prompts import DATE_PROMPT
@@ -42,10 +47,34 @@ load_dotenv()
 BUCKET_NAME = os.getenv("BUCKET_NAME")
 RECORDING_BUCKET_NAME = os.getenv("RECORDING_BUCKET_NAME")
 RECORDING_BUCKET_URL = os.getenv("RECORDING_BUCKET_URL")
+# Requests one process may have open to S3 at once, shared by every call it serves.
+S3_MAX_CONNECTIONS = 50
+# Each event loop's S3 client, as a future so concurrent first uses share one.
+_s3_clients = {}
 
 _LOG_DIR = "./logs"
 os.makedirs(_LOG_DIR, exist_ok=True)
 _log_header_written = set()
+# run_id -> the list collect_usage_rows is filling for it.
+_usage_rows = {}
+
+
+HAN_CHARACTERS = "".join(f"{chr(low)}-{chr(high)}" for low, high in HAN_CHARACTER_RANGES)
+HAN_CHARACTER = re.compile(f"[{HAN_CHARACTERS}]")
+WORD_TOKEN = re.compile(f"[{HAN_CHARACTERS}]|[^\\W{HAN_CHARACTERS}]+")
+
+
+def word_tokens(text: str) -> list[str]:
+    """Word tokens (regex \\w runs), with each Chinese character its own token."""
+    return WORD_TOKEN.findall(text or "")
+
+
+def spoken_word_count(text: str) -> int:
+    """Words in a transcript, counting each Chinese character as a word: Chinese has no spaces, so a
+    whole sentence would otherwise read as one word. Text without Chinese counts as it always has."""
+    if not HAN_CHARACTER.search(text or ""):
+        return len(text.split(" "))
+    return len(word_tokens(text))
 
 
 class DictWithMissing(dict):
@@ -278,56 +307,106 @@ def raw_to_mulaw(raw_bytes):
     return mulaw_encoded
 
 
-async def get_s3_file(bucket_name=BUCKET_NAME, file_key=""):
-    session = AioSession()
+async def s3_client():
+    """This event loop's S3 client, made once and kept: making one blocks the loop for tens of milliseconds."""
+    loop = asyncio.get_running_loop()
+    for closed in [other for other in _s3_clients if other.is_closed()]:
+        del _s3_clients[closed]
+    client = _s3_clients.get(loop)
+    if client is None or client.cancelled():
+        client = _s3_clients[loop] = asyncio.ensure_future(_open_s3_client())
+    try:
+        return await asyncio.shield(client)
+    except Exception:
+        if _s3_clients.get(loop) is client:
+            del _s3_clients[loop]
+        raise
 
-    async with AsyncExitStack() as exit_stack:
-        s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-        try:
-            response = await s3_client.get_object(Bucket=bucket_name, Key=file_key)
-        except (BotoCoreError, ClientError) as error:
-            logger.error(error)
+
+async def _open_s3_client():
+    config = AioConfig(max_pool_connections=S3_MAX_CONNECTIONS)
+    return await AioSession().create_client("s3", config=config).__aenter__()
+
+
+async def get_s3_file(bucket_name=BUCKET_NAME, file_key=""):
+    s3 = await s3_client()
+    try:
+        response = await s3.get_object(Bucket=bucket_name, Key=file_key)
+        async with response["Body"] as body:
+            return await body.read()
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") == "NoSuchKey":
+            logger.info("No S3 object at the requested key")
         else:
-            file_content = await response["Body"].read()
-            return file_content
+            logger.error(error)
+    except BotoCoreError as error:
+        logger.error(error)
 
 
 async def delete_s3_file_by_prefix(bucket_name, file_key):
-    session = AioSession()
-    async with AsyncExitStack() as exit_stack:
-        s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-        try:
-            paginator = s3_client.get_paginator("list_objects")
-            async for result in paginator.paginate(Bucket=bucket_name, Prefix=file_key):
-                tasks = []
-                for file in result.get("Contents", []):
-                    tasks.append(s3_client.delete_object(Bucket=bucket_name, Key=file["Key"]))
-                await asyncio.gather(*tasks)
-            return True
-        except (BotoCoreError, ClientError) as error:
-            logger.error(error)
-            return error
+    s3 = await s3_client()
+    try:
+        paginator = s3.get_paginator("list_objects")
+        async for result in paginator.paginate(Bucket=bucket_name, Prefix=file_key):
+            tasks = []
+            for file in result.get("Contents", []):
+                tasks.append(s3.delete_object(Bucket=bucket_name, Key=file["Key"]))
+            await asyncio.gather(*tasks)
+        return True
+    except (BotoCoreError, ClientError) as error:
+        logger.error(error)
+        return error
+
+
+async def list_s3_objects(bucket_name, prefix):
+    """(key, last-modified epoch seconds, ETag) for every object under prefix."""
+    s3 = await s3_client()
+    objects = []
+    paginator = s3.get_paginator("list_objects_v2")
+    async for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
+        for item in page.get("Contents", []):
+            objects.append((item["Key"], item["LastModified"].timestamp(), item["ETag"]))
+    return objects
+
+
+async def put_s3_file_if(bucket_name, file_key, file_data, **condition):
+    """Write file_data only under condition (IfNoneMatch="*" or IfMatch=<ETag>): the written object's ETag, False when
+    the condition failed, None while a conflicting conditional write of the key is still in progress."""
+    s3 = await s3_client()
+    try:
+        response = await s3.put_object(Bucket=bucket_name, Key=file_key, Body=file_data, **condition)
+        return response["ETag"]
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code == "PreconditionFailed":
+            return False
+        if code == "ConditionalRequestConflict":
+            return None
+        raise
+
+
+async def s3_file_version(bucket_name, file_key):
+    """(last-modified epoch seconds, ETag) of a stored object."""
+    s3 = await s3_client()
+    stored = await s3.head_object(Bucket=bucket_name, Key=file_key)
+    return stored["LastModified"].timestamp(), stored["ETag"]
 
 
 async def store_file(
     bucket_name=None, file_key=None, file_data=None, content_type="json", local=False, preprocess_dir=None
 ):
+    """Write file_data to S3, or under PREPROCESS_DIR when local; True once it is written."""
     if not local:
-        session = AioSession()
-
-        async with AsyncExitStack() as exit_stack:
-            s3_client = await exit_stack.enter_async_context(session.create_client("s3"))
-            data = None
-            if content_type == "json":
-                data = json.dumps(file_data)
-            else:
-                data = file_data
-            try:
-                await s3_client.put_object(Bucket=bucket_name, Key=file_key, Body=data)
-            except (BotoCoreError, ClientError) as error:
-                logger.error(error)
-            except Exception as e:
-                logger.error("Exception occurred while s3 put object: {}".format(e))
+        s3 = await s3_client()
+        data = json.dumps(file_data) if content_type == "json" else file_data
+        try:
+            await s3.put_object(Bucket=bucket_name, Key=file_key, Body=data)
+            return True
+        except (BotoCoreError, ClientError) as error:
+            logger.error(error)
+        except Exception as e:
+            logger.error("Exception occurred while s3 put object: {}".format(e))
+        return False
     if local:
         dir_name = PREPROCESS_DIR if preprocess_dir is None else preprocess_dir
         directory_path = os.path.join(dir_name, os.path.dirname(file_key))
@@ -346,8 +425,17 @@ async def store_file(
                 with open(f"{dir_name}/{file_key}", "wb") as f:
                     data = file_data
                     f.write(data)
+            return True
         except Exception as e:
             logger.error(f"Could not save local file {e}")
+            return False
+
+
+def agent_audio_key(filename, audio_format, agent_name=None, assistant_id=None, local=False):
+    """Where an agent's stored clip lives: a path under PREPROCESS_DIR locally, an S3 key otherwise."""
+    if local:
+        return f"{agent_name}/{audio_format}/{filename}.{audio_format}"
+    return f"{assistant_id}/audio/{filename}.{audio_format}"
 
 
 async def get_raw_audio_bytes(
@@ -357,7 +445,7 @@ async def get_raw_audio_bytes(
     audio_data = None
     if local:
         if not is_location:
-            file_name = f"{PREPROCESS_DIR}/{agent_name}/{audio_format}/{filename}.{audio_format}"
+            file_name = f"{PREPROCESS_DIR}/{agent_audio_key(filename, audio_format, agent_name=agent_name, local=True)}"
         else:
             file_name = filename
         if os.path.isfile(file_name):
@@ -368,7 +456,7 @@ async def get_raw_audio_bytes(
             audio_data = None
     else:
         if not is_location:
-            object_key = f"{assistant_id}/audio/{filename}.{audio_format}"
+            object_key = agent_audio_key(filename, audio_format, assistant_id=assistant_id)
         else:
             object_key = filename
 
@@ -376,6 +464,21 @@ async def get_raw_audio_bytes(
         audio_data = await get_s3_file(BUCKET_NAME, object_key)
 
     return audio_data
+
+
+async def store_raw_audio_bytes(audio, filename, agent_name=None, audio_format="mp3", assistant_id=None, local=False):
+    """Store a clip where get_raw_audio_bytes reads it back unless one is already there: True when this one is stored,
+    False when another is, None while another write of it is still landing."""
+    file_key = agent_audio_key(filename, audio_format, agent_name=agent_name, assistant_id=assistant_id, local=local)
+    if not local:
+        etag = await put_s3_file_if(BUCKET_NAME, file_key, audio, IfNoneMatch="*")
+        return None if etag is None else bool(etag)
+    path = os.path.realpath(os.path.join(PREPROCESS_DIR, file_key))
+    if not path.startswith(os.path.realpath(PREPROCESS_DIR) + os.sep):
+        raise ValueError(f"Clip path {file_key} is outside {PREPROCESS_DIR}")
+    if os.path.isfile(path):
+        return False
+    return await store_file(file_key=file_key, file_data=audio, content_type=audio_format, local=True)
 
 
 def scalar_fields(data, max_len=120):
@@ -407,6 +510,25 @@ def static_node_audio_key(
     if pronunciation:
         identity = f"{identity}|{pronunciation}"
     return get_md5_hash(f"{identity}|{text}")
+
+
+def tts_voice_identity(provider, provider_config, pronunciation_rules=None):
+    """Digest of every synthesizer setting that shapes the rendered audio."""
+    rules = [rule.model_dump() if hasattr(rule, "model_dump") else rule for rule in pronunciation_rules or []]
+    settings = {"provider": provider, "provider_config": provider_config, "pronunciation_rules": rules}
+    return get_md5_hash(json.dumps(settings, sort_keys=True, default=str))
+
+
+def fixed_line_clip_key(text, voice_identity, wire_format):
+    """Filename stem for a stored fixed-line clip, bound to its voice and wire format; a new month renders it afresh."""
+    month = time.strftime("%Y-%m", time.gmtime())
+    return get_md5_hash(f"{voice_identity}|{wire_format}|{month}|{text}")
+
+
+def has_template_variables(message_config):
+    """True when any language's text carries a {variable}, so it renders differently per call."""
+    texts = message_config.values() if isinstance(message_config, dict) else [message_config]
+    return any(isinstance(text, str) and render_prompt(text, {}) != text for text in texts)
 
 
 def cartesia_supports_pronunciation_dict(model):
@@ -808,6 +930,38 @@ def calculate_audio_duration(size_bytes, sampling_rate, bit_depth=16, channels=1
     return duration_seconds
 
 
+# MPEG audio Layer III bitrates (kbps) by bitrate index, for MPEG-1 and for MPEG-2/2.5.
+MP3_BITRATES_KBPS = (
+    (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0),
+    (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+)
+# Sample rates (Hz) by the header's version bits (3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5) and rate index.
+MP3_SAMPLE_RATES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+
+
+def mp3_duration_s(data: bytes) -> float | None:
+    """Seconds of MP3 audio in data, from the bitrate in its first Layer III frame header: exact for the
+    constant-bitrate MP3 TTS providers return, approximate for variable bitrate. None when no frame is found."""
+    start = 0
+    if data[:3] == b"ID3" and len(data) >= 10:
+        start = 10 + ((data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14 | (data[8] & 0x7F) << 7 | (data[9] & 0x7F))
+    for i in range(start, len(data) - 3):
+        if data[i] != 0xFF or data[i + 1] & 0xE0 != 0xE0:
+            continue
+        version, layer = (data[i + 1] >> 3) & 0x3, (data[i + 1] >> 1) & 0x3
+        bitrate_index, rate_index = data[i + 2] >> 4, (data[i + 2] >> 2) & 0x3
+        if version == 1 or layer != 1 or bitrate_index in (0, 15) or rate_index == 3:
+            continue
+        bitrate = MP3_BITRATES_KBPS[0 if version == 3 else 1][bitrate_index] * 1000
+        frame_bytes = (144 if version == 3 else 72) * bitrate // MP3_SAMPLE_RATES[version][rate_index]
+        following = i + frame_bytes + ((data[i + 2] >> 1) & 0x1)
+        # A sync pattern inside audio data is not a frame: the next frame must start where this one ends.
+        if following + 1 < len(data) and (data[following] != 0xFF or data[following + 1] & 0xE0 != 0xE0):
+            continue
+        return (len(data) - i) * 8 / bitrate
+    return None
+
+
 def create_empty_wav_file(duration_seconds, sampling_rate=24000):
     total_frames = duration_seconds * sampling_rate
     wav_io = io.BytesIO()
@@ -835,11 +989,50 @@ Message type
 """
 
 
-async def write_request_logs(message, run_id):
+_LLM_LOG_COMPONENTS = (
+    LogComponent.LLM,
+    LogComponent.LLM_HANGUP,
+    LogComponent.LLM_VOICEMAIL,
+    LogComponent.LLM_LANGUAGE_DETECTION,
+    LogComponent.LLM_LANGUAGE_SWITCH,
+)
+# Components whose rows carry token or character counts.
+_USAGE_LOG_COMPONENTS = frozenset(
+    (*_LLM_LOG_COMPONENTS, LogComponent.GRAPH_ROUTING, LogComponent.S2S, LogComponent.SYNTHESIZER)
+)
+# Metadata keys that hold usage, S2SUsage.modality_split's among them; the rest is trace detail.
+_USAGE_METADATA_KEYS = frozenset(
+    {
+        "reasoning_tokens",
+        "cached_tokens",
+        "usage_source",
+        "input_audio_tokens",
+        "input_text_tokens",
+        "output_audio_tokens",
+        "output_text_tokens",
+    }
+)
+
+
+@contextmanager
+def collect_usage_rows(run_id):
+    """Yield a list that gathers run_id's token- and character-bearing request-log rows until the block exits."""
+    rows = []
+    _usage_rows[run_id] = rows
+    try:
+        yield rows
+    finally:
+        if _usage_rows.get(run_id) is rows:
+            del _usage_rows[run_id]
+
+
+def _request_log_row(message, usage_only=False):
+    """message as a request-log row in CSV column order; usage_only leaves out Data and non-usage metadata."""
     component_details = [None, None, None, None, None]
     message_data = message.get("data", "")
     if message_data is None:
         message_data = ""
+    data = None if usage_only else message_data
 
     row = [
         message["time"],
@@ -850,19 +1043,13 @@ async def write_request_logs(message, run_id):
         message["model"],
     ]
     metadata = {}
-    if message["component"] in (
-        LogComponent.LLM,
-        LogComponent.LLM_HANGUP,
-        LogComponent.LLM_VOICEMAIL,
-        LogComponent.LLM_LANGUAGE_DETECTION,
-        LogComponent.LLM_LANGUAGE_SWITCH,
-    ):
+    if message["component"] in _LLM_LOG_COMPONENTS:
         # ensure_ascii=False so non-Latin scripts (Hindi/Telugu/…) stay readable in the trace
         # Data column instead of rendering as \uXXXX escapes.
-        if isinstance(message_data, dict):
-            message_data = json.dumps(message_data, ensure_ascii=False)
+        if not usage_only and isinstance(message_data, dict):
+            data = json.dumps(message_data, ensure_ascii=False)
         component_details = [
-            message_data,
+            data,
             message.get("input_tokens", 0),
             message.get("output_tokens", 0),
             None,
@@ -874,7 +1061,7 @@ async def write_request_logs(message, run_id):
         metadata = message.get("llm_metadata", {})
     elif message["component"] == LogComponent.TRANSCRIBER:
         component_details = [
-            message_data,
+            data,
             None,
             None,
             None,
@@ -886,7 +1073,7 @@ async def write_request_logs(message, run_id):
         metadata = message.get("transcriber_metadata", {})
     elif message["component"] == LogComponent.SYNTHESIZER:
         component_details = [
-            message_data,
+            data,
             None,
             None,
             len(message_data),
@@ -896,12 +1083,14 @@ async def write_request_logs(message, run_id):
             message["engine"],
         ]
         metadata = message.get("synthesizer_metadata", {})
+    elif message["component"] == LogComponent.CHAT_MESSAGE:
+        component_details = [data, None, None, None, None, False, None, None]
     elif message["component"] == LogComponent.FUNCTION_CALL:
-        component_details = [message_data, None, None, None, message.get("latency", None), None, None, None]
+        component_details = [data, None, None, None, message.get("latency", None), None, None, None]
         metadata = message.get("function_call_metadata", {})
     elif message["component"] == LogComponent.GRAPH_ROUTING:
         component_details = [
-            message_data,
+            data,
             message.get("input_tokens", 0),
             message.get("output_tokens", 0),
             None,
@@ -913,7 +1102,7 @@ async def write_request_logs(message, run_id):
         metadata = message.get("graph_routing_metadata", {})
     elif message["component"] == LogComponent.S2S:
         component_details = [
-            message_data,
+            data,
             message.get("input_tokens", 0),
             message.get("output_tokens", 0),
             None,
@@ -924,17 +1113,22 @@ async def write_request_logs(message, run_id):
         ]
         metadata = message.get("s2s_metadata", {})
     elif message["component"] == LogComponent.ERROR:
-        component_details = [message_data, None, None, None, message.get("latency", None), False, None, None]
+        component_details = [data, None, None, None, message.get("latency", None), False, None, None]
         metadata = message.get("error_metadata", {})
     elif message["component"] == LogComponent.WARNING:
-        component_details = [message_data, None, None, None, message.get("latency", None), False, None, None]
+        component_details = [data, None, None, None, message.get("latency", None), False, None, None]
         metadata = message.get("warning_metadata", {})
 
+    if usage_only and isinstance(metadata, dict):
+        metadata = {key: value for key, value in metadata.items() if key in _USAGE_METADATA_KEYS}
     metadata_str = None
     if metadata:
         metadata_str = json.dumps(metadata, ensure_ascii=False)
-    row = row + component_details + [metadata_str]
+    return row + component_details + [metadata_str]
 
+
+async def write_request_logs(message, run_id):
+    row = _request_log_row(message)
     header = "Time,Component,Direction,Leg ID,Sequence ID,Model,Data,Input Tokens,Output Tokens,Characters,Latency,Cached,Final Transcript,Engine,Metadata\n"
     log_string = ",".join(['"' + str(item).replace('"', '""') + '"' if item is not None else "" for item in row]) + "\n"
     log_file_path = f"{_LOG_DIR}/{run_id}.csv"
@@ -1141,6 +1335,8 @@ def convert_to_request_log(
             log["latency"] = meta_info.get("transcriber_latency", None) if direction == LogDirection.RESPONSE else None
             if "is_final" in meta_info and meta_info["is_final"]:
                 log["is_final"] = True
+        case LogComponent.CHAT_MESSAGE:
+            log["latency"] = None
         case LogComponent.FUNCTION_CALL:
             log["latency"] = None
             if tool_name:
@@ -1193,6 +1389,10 @@ def convert_to_request_log(
     if latency is not None:
         log["latency"] = latency
     log["engine"] = engine
+    usage_rows = _usage_rows.get(run_id)
+    if usage_rows is not None and log["component"] in _USAGE_LOG_COMPONENTS:
+        # Strings, as a CSV reader returns them, so these rows read exactly like the request-log file's.
+        usage_rows.append(["" if value is None else str(value) for value in _request_log_row(log, usage_only=True)])
     asyncio.create_task(write_request_logs(log, run_id))
 
 
@@ -1241,6 +1441,18 @@ def static_start_node(task: dict) -> Optional[dict]:
     start_node_id = llm_config.get("current_node_id")
     start_node = next((n for n in llm_config.get("nodes") or [] if n.get("id") == start_node_id), None)
     return start_node if start_node and start_node.get("node_type") == NodeType.STATIC else None
+
+
+# Bolna's language codes that differ from ISO 639-1.
+_ISO_LANGUAGE = {"od": "or"}
+
+
+def primary_language_code(language) -> Optional[str]:
+    """ "hi-IN" or "hi_IN" to the ISO 639-1 "hi" speech servers expect; None for a blank or a non-string."""
+    if not isinstance(language, str) or not language.strip():
+        return None
+    primary = re.split(r"[-_]", language.strip().lower(), maxsplit=1)[0]
+    return _ISO_LANGUAGE.get(primary, primary)
 
 
 def message_language_key(language: Optional[str]) -> Optional[str]:
@@ -1356,6 +1568,25 @@ def soniox_ws_url(host):
     return f"{protocol}://{host}/transcribe-websocket"
 
 
+def resolve_soniox_endpoints(regions, transcriber_key=None):
+    """The regions, in order, whose key is in env, else the env host; a customer key always uses the env host."""
+    if regions and not transcriber_key:
+        endpoints = [
+            {"label": region, "host": SONIOX_REGION_HOSTS[region], "api_key": api_key}
+            for region in regions
+            if region in SONIOX_REGION_HOSTS and (api_key := os.getenv(f"SONIOX_{region.upper()}_API_KEY"))
+        ]
+        if endpoints:
+            return endpoints
+    return [
+        {
+            "label": "default",
+            "host": os.getenv("SONIOX_HOST", SONIOX_WEBSOCKET_HOST),
+            "api_key": transcriber_key or os.getenv("SONIOX_API_KEY"),
+        }
+    ]
+
+
 def build_soniox_config(model, audio_format, sample_rate, **extras):
     """Soniox first-frame config — shared by transcriber + LID tap. Auth rides in the
     connect-time Authorization header, not here. extras merge on top (language_hints, context, endpoint tuning...)."""
@@ -1373,8 +1604,10 @@ def build_soniox_config(model, audio_format, sample_rate, **extras):
 
 def compute_function_pre_call_message(language, function_name, api_tool_pre_call_message):
     """Select pre-function call message with language support."""
-    # Built-in tools that should switch silently — no audible filler.
-    if function_name and function_name == "switch_language":
+    # Built-in tools that run silently — no audible filler. An agent's own update_memory tool keeps its message.
+    if function_name == "switch_language" or (
+        function_name == UPDATE_MEMORY_FUNCTION_NAME and not api_tool_pre_call_message
+    ):
         return ""
 
     # No filler for end_call — LLM's textual response is the goodbye

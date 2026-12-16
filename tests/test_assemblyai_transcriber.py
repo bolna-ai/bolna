@@ -229,3 +229,19 @@ async def test_session_end_reports_the_audio_duration_for_billing():
     # transcribe() sends the connection's only closing packet; one from the receiver too was billed twice.
     assert all(packet["data"] != "transcriber_connection_closed" for packet in packets)
     assert transcriber.closing_meta()["transcriber_duration"] == 37
+
+
+async def test_a_session_error_ends_the_session_with_its_reason_on_the_close():
+    transcriber = _make_transcriber()
+    socket = _FakeSocket(
+        [
+            {"type": "Error", "error": "Unauthorized Connection: Invalid API key"},
+            {"type": "Turn", "transcript": "never reached", "end_of_turn": True},
+        ]
+    )
+
+    packets = [packet async for packet in transcriber.receiver(socket)]
+
+    # A packet here reaches the task manager with no meta_info; the close is what a pool falls back on.
+    assert packets == []
+    assert transcriber.closing_meta()["connection_error"] == "Unauthorized Connection: Invalid API key"

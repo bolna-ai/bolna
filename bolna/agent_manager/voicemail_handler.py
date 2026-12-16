@@ -101,13 +101,15 @@ class VoicemailHandler:
         (ts_ms + turn_id) so it can be placed on the timeline. Also called on cancellation so a
         check interrupted by the call ending is still visible in observability."""
         metadata = metadata or {}
+        # The client the check ran on, so a cancelled or failed check (no metadata) still names it.
+        voicemail_llm = getattr(self.tm.tools.get("llm_agent"), "voicemail_llm", None)
         record = {
             "type": "voicemail_check",
             "latency_ms": latency_ms,
             "model": self.llm_model,
-            "provider": "azure",
+            "provider": getattr(voicemail_llm, "provider", None),
             "service_tier": metadata.get("service_tier"),
-            "llm_host": metadata.get("llm_host"),
+            "llm_host": metadata.get("llm_host") or getattr(voicemail_llm, "llm_host", None),
             "sequence_id": meta_info.get("sequence_id"),
             "turn_id": meta_info.get("turn_id"),
             "ts_ms": round(time.time() * 1000 - self.tm.conversation_start_init_ts, 2),

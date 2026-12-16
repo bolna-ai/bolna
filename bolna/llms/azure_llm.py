@@ -2,7 +2,7 @@ import os
 import json
 import re
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import httpx
 from bolna.llms.http_client_pool import get_shared_http_client
@@ -26,8 +26,9 @@ from bolna.constants import (
     default_reasoning_effort,
     is_reasoning_model,
 )
-from bolna.enums import Verbosity
+from bolna.enums import LLMProvider, Verbosity
 from bolna.helpers.utils import convert_to_request_log, compute_function_pre_call_message, now_ms
+from .first_chunk_deadline import chat_chunk_has_output
 from .openai_base import OpenAICompatibleLLM
 from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
@@ -37,6 +38,35 @@ from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
 load_dotenv()
+
+DEFAULT_AZURE_OPENAI_DOMAINS = ("openai.azure.com", "cognitiveservices.azure.com")
+
+
+def azure_openai_allowed_domains() -> tuple:
+    """Domains an Azure OpenAI endpoint may be on. AZURE_OPENAI_ALLOWED_DOMAINS (comma-separated) replaces the default,
+    for deployments that reach Azure through a gateway or a custom domain."""
+    configured = (d.strip().strip(".").lower() for d in os.getenv("AZURE_OPENAI_ALLOWED_DOMAINS", "").split(","))
+    return tuple(d for d in configured if d) or DEFAULT_AZURE_OPENAI_DOMAINS
+
+
+def is_azure_openai_endpoint(url) -> bool:
+    """Whether an endpoint is a plain https URL on an allowed domain or one of its subdomains."""
+    try:
+        url = url.strip()
+        parts = urlsplit(url)
+        port = parts.port
+    except (AttributeError, ValueError):
+        return False
+    host = parts.hostname or ""
+    return (
+        parts.scheme == "https"
+        and parts.username is None
+        and port in (None, 443)
+        # Not just an empty query or fragment: a bare "?" or "#" would swallow the API path appended to the endpoint.
+        and "?" not in url
+        and "#" not in url
+        and any(host == domain or host.endswith(f".{domain}") for domain in azure_openai_allowed_domains())
+    )
 
 
 def should_overflow(error) -> bool:
@@ -104,7 +134,14 @@ class AzureLLM(OpenAICompatibleLLM):
         self.model_args.update({max_tokens_key: self.max_tokens, "temperature": self.temperature, "model": self.model})
         self.model_args["service_tier"] = kwargs.get("service_tier", "default")
 
-        azure_endpoint = kwargs.get("base_url", os.getenv("AZURE_OPENAI_ENDPOINT"))
+        # The endpoint may come from a caller's saved credentials. Resolved here, not by the SDK's env fallback,
+        # so whichever endpoint is dialled is checked against the allowed domains.
+        azure_endpoint = kwargs.get("base_url") or os.getenv("AZURE_OPENAI_ENDPOINT")
+        if not is_azure_openai_endpoint(azure_endpoint):
+            raise ValueError(
+                f"Azure OpenAI endpoint must be an https URL on {', '.join(azure_openai_allowed_domains())}; "
+                "set AZURE_OPENAI_ALLOWED_DOMAINS to allow others"
+            )
         api_key = kwargs.get("llm_key", os.getenv("AZURE_OPENAI_API_KEY"))
         api_version = kwargs.get("api_version", os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"))
 
@@ -123,7 +160,8 @@ class AzureLLM(OpenAICompatibleLLM):
         )
 
         self.run_id = kwargs.get("run_id", None)
-        self.llm_host = urlparse(azure_endpoint).netloc if azure_endpoint else None
+        self.llm_host = urlparse(azure_endpoint).netloc
+        self.provider = kwargs.get("provider") or LLMProvider.AZURE.value
 
         # Fallback backend for turns the provisioned deployment cannot serve.
         self._overflow_client = None
@@ -137,6 +175,7 @@ class AzureLLM(OpenAICompatibleLLM):
                 http_client=get_shared_http_client(base_url=overflow["base_url"], http2=False),
             )
             logger.info(f"Azure LLM overflow target ready: {self._overflow_model} @ {overflow['base_url']}")
+        self._init_first_chunk_deadline()
 
         # Responses API: uses v1 endpoint with regular AsyncOpenAI client
         self._init_responses_api(
@@ -171,15 +210,53 @@ class AzureLLM(OpenAICompatibleLLM):
     async def _route_completion(self, model_args):
         return await self._create_completion(model_args)
 
-    async def _create_completion(self, model_args):
-        """Start a completion, overflowing when the pool cannot serve it. Returns (completion, overflowed)."""
+    async def _create_completion(self, model_args, on_overflow=None):
+        """Start a completion, overflowing when the pool cannot serve it. Returns (completion, overflowed).
+
+        on_overflow() runs as the turn moves to the overflow, before the overflow answers.
+        """
         try:
             return await self.async_client.chat.completions.create(**model_args), False
         except (APIStatusError, APIConnectionError) as e:
             if self._overflow_client is None or not should_overflow(e):
                 raise
             logger.warning(f"Azure OpenAI saturated, overflowing turn to {self._overflow_model} run_id={self.run_id}")
+            if on_overflow is not None:
+                on_overflow()
             return await self._overflow_completion(model_args), True
+
+    async def _open_turn_stream(self, model_args, meta_info):
+        """(stream, overflowed, opened_at); a turn that sends nothing in time is re-issued, on the overflow target if
+        there is one.
+
+        In a fallback chain a silent turn still spills to the overflow, as a saturated one does, before the chain
+        moves the call; one already on the overflow goes to the chain.
+        """
+        overflowed = False
+
+        def overflowing():
+            nonlocal overflowed
+            overflowed = True
+
+        async def first_attempt():
+            nonlocal overflowed
+            stream, overflowed = await self._create_completion(model_args, on_overflow=overflowing)
+            return stream
+
+        async def reissue():
+            if self._overflow_client is not None and not overflowed:
+                overflowing()
+                return await self._overflow_completion(model_args)
+            return await first_attempt()
+
+        stream, opened_at = await self._open_stream_with_deadline(
+            first_attempt,
+            reissue,
+            meta_info,
+            chat_chunk_has_output,
+            has_spare=lambda: self._overflow_client is not None and not overflowed,
+        )
+        return stream, overflowed, opened_at
 
     async def _overflow_completion(self, model_args):
         overflow_args = {
@@ -255,7 +332,7 @@ class AzureLLM(OpenAICompatibleLLM):
         finish_reason = None
 
         try:
-            completion_stream, turn_overflowed = await self._create_completion(model_args)
+            completion_stream, turn_overflowed, opened_at = await self._open_turn_stream(model_args, meta_info)
         except BadRequestError as e:
             logger.error(f"Azure OpenAI bad request: {e}")
             raise
@@ -289,6 +366,8 @@ class AzureLLM(OpenAICompatibleLLM):
         async for chunk in chunks:
             if isinstance(chunk, ReissuedStream):
                 completion_stream, turn_overflowed = chunk.stream, True
+                # The overflow stream was opened just before it was handed over.
+                opened_at = now_ms()
                 first_token_time = latency_data = None
                 # The dropped stream's unspoken text and half tool call must not leak into the new answer.
                 answer, buffer = "", ""
@@ -317,6 +396,7 @@ class AzureLLM(OpenAICompatibleLLM):
                 latency_data = LatencyData(
                     sequence_id=meta_info.get("sequence_id"),
                     first_token_latency_ms=first_token_time - start_time,
+                    connection_latency_ms=round(opened_at - start_time, 2),
                 )
                 self._log_llm_request_id(completion_stream, getattr(chunk, "id", None))
 

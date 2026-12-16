@@ -24,6 +24,32 @@ MEASURED_FRAME_PROVIDERS = frozenset(
 OPENAI_TRANSCRIBER_HEARTBEAT_INTERVAL_S = 5
 OPENAI_TRANSCRIBER_UTTERANCE_TIMEOUT_S = 0.5
 
+# Caller voice activity from the energy of each inbound frame sent to the ASR. Start values, to tune on test calls.
+# Voiced: this far above the line's noise floor, where speech stands clear of a steady background...
+CALLER_VOICED_MARGIN_DB = 10.0
+# ...and above this level, under quiet telephony speech yet over a clean line's hiss.
+CALLER_VOICED_MIN_DBFS = -50.0
+# The noise floor is this low percentile of frame levels over the window: a caller rarely talks through 90% of 20 s.
+CALLER_NOISE_FLOOR_PERCENTILE = 0.1
+CALLER_NOISE_FLOOR_WINDOW_S = 20.0
+# Frames below this are digital silence (silence suppression, DTX, a muted caller), not the line's noise: they stay
+# out of the floor, where a tenth of them would pull it to about -90 dBFS and let steady noise read as voice.
+CALLER_DIGITAL_SILENCE_DBFS = -85.0
+# More of the window than this in digital silence is a silence-suppressed line, with no noise to measure, so only the
+# absolute floor applies: a noisy line's dropouts are a minority of its frames, while a suppressed line is silent
+# whenever the caller is quiet, most of 20 s of conversation. Read as suppressed, steady noise holds a turn to the
+# hard cap at worst; read as noisy, quiet speech would let a forced final cut the caller off.
+CALLER_SILENCE_SUPPRESSED_SHARE = 0.5
+# A turn stuck past its interim timeout is force-finalized once the caller has been quiet this long, longer
+# than a pause between words...
+FORCE_FINALIZE_SILENCE_GAP_S = 0.6
+# ...or this long past the timeout however the line sounds: 3 s of voice with no new word is noise, not a caller
+# still talking, and Deepgram's 1.2 s timeout then holds a turn about 4 s at most.
+FORCE_FINALIZE_HARD_CAP_S = 3.0
+# Recent voiced stretches kept to place a final's speech start and end: enough to reach back past the sounds in
+# an endpointing wait, then through the pauses of the utterance to its first word (about 25 s of choppy speech).
+CALLER_VOICED_RUNS_KEPT = 64
+
 # ElevenLabs realtime (scribe_v2_realtime) accepts up to 50 keyterms for biasing.
 ELEVENLABS_REALTIME_MAX_KEYTERMS = 50
 
@@ -35,6 +61,9 @@ SMALLEST_MAX_KEYWORDS = 100
 
 SARVAM_MAX_KEYTERMS = 50
 SARVAM_MAX_KEYTERM_CHARACTERS = 64
+# Brings Sarvam's speech end in line with Deepgram's: END_SPEECH arrival lands ~125 ms (median) after Deepgram's
+# last-word end. Both run later than the speech end found in the recording (medians 233 ms and 108 ms).
+SARVAM_END_SPEECH_DELAY_MS = 120
 
 # Beyond this a phrase list costs Azure accuracy and latency rather than buying either.
 AZURE_MAX_PHRASES = 2000
@@ -96,6 +125,10 @@ DEFAULT_MAX_SILENCE_REPEATS = 2
 # no error, it just hangs - force it to fail after this many seconds and hang up, instead of
 # leaving the call stuck forever. BOLNA-2563.
 LLM_GENERATION_TIMEOUT_S = 60.0
+# A conversation turn that sends nothing for this long is re-issued once, or moved to the agent's
+# next fallback model. Sits above the healthy first-token tail of every model it is armed for; the
+# LLM_FIRST_CHUNK_TIMEOUT_S env overrides it and 0 turns it off.
+LLM_FIRST_CHUNK_TIMEOUT_S = 3.0
 
 # LLM-driven language-switch defaults, all overridable by the matching LANGUAGE_SWITCH_* env.
 # Read via os.getenv(..., CONSTANT) at call time, never frozen at import (load_dotenv runs later).
@@ -121,9 +154,6 @@ LANGUAGE_SWITCH_MIN_SEGMENT_AUDIO_S = 0.7
 # flush (the coming turn will drain the buffer). Past this buffer age the speaking flag is
 # treated as stale — the detector hears the same audio and has produced nothing that long.
 LANGUAGE_SWITCH_SPEAKING_STALE_CAP_S = 2.5
-# Agent replies after a switch that get the earlier turns as prompt text (language_switch_prompt_transcript
-# flag): some models keep the language of the chat history over every instruction until their own replies flip it.
-LANGUAGE_SWITCH_TRANSCRIPT_REPLIES = 2
 
 # Debounce for overlapped finals: one regenerate after this quiet window instead of per fragment.
 LLM_REGEN_SETTLE_S = 0.7
@@ -142,6 +172,12 @@ STUCK_AUDIO_GATE_RELEASE_S = 2.0
 S2S_STREAM_SID_TIMEOUT_S = 12.0
 # How long an armed goodbye gets before the call is closed without it.
 S2S_GOODBYE_TIMEOUT_S = 10.0
+# How long a transfer waits for the model to speak its hold line before handing the call off.
+S2S_HOLD_LINE_TIMEOUT_S = 10.0
+# Caller audio a speech-to-speech session keeps mapped to its send times. The provider's speech events name audio
+# seconds old (OpenAI's speech_started / speech_stopped as its VAD fires, Gemini's transcript offsets as the words
+# stream), so five minutes covers any lag with room to spare while the map stays bounded for a long call.
+S2S_AUDIO_FRAMES_KEPT_S = 300.0
 
 # Soniox real-time STT
 SONIOX_WEBSOCKET_HOST = "stt-rt.soniox.com"
@@ -159,7 +195,19 @@ SONIOX_FINALIZE_DISCARD_S = 3.0
 # Hinted for multilingual auto-detect: Soniox identifies and code-switches across these in one
 # stream; hinting the relevant set sharpens accuracy over fully-open auto. No real-time as/od.
 SONIOX_DEFAULT_MULTILINGUAL_HINTS = ["en", "hi", "ta", "te", "kn", "ml", "mr", "bn", "gu", "pa", "ur"]
-SONIOX_AUTO_LANGUAGE_VALUES = {"", "multi", "auto", "multilingual", "unknown"}
+# Languages Soniox accepts as hints (docs.soniox.com supported languages); any other hint is a 400.
+SONIOX_HINT_LANGUAGES = frozenset(
+    {
+        "af", "sq", "ar", "az", "eu", "be", "bn", "bs", "bg", "ca", "zh", "hr", "cs", "da", "nl", "en", "et", "fi",
+        "fr", "gl", "de", "el", "gu", "he", "hi", "hu", "id", "it", "ja", "kn", "kk", "ko", "lv", "lt", "mk", "ms",
+        "ml", "mr", "no", "fa", "pl", "pt", "pa", "ro", "ru", "sr", "sk", "sl", "es", "sw", "sv", "tl", "ta", "te",
+        "th", "tr", "uk", "ur", "vi", "cy",
+    }
+)  # fmt: skip
+AUTO_LANGUAGE_VALUES = {"", "multi", "auto", "multilingual", "unknown"}
+# CJK Unified Ideographs and Extension A. Chinese has no spaces between words, so word counts treat
+# each of these characters as a word.
+HAN_CHARACTER_RANGES = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF))
 
 # How each provider words a moderation rejection: OpenAI says "content policy", Azure says
 # "content management policy" and carries code content_filter.
@@ -318,6 +366,8 @@ LANGUAGE_NAMES = {
     "th": "Thai",
     "vi": "Vietnamese",
     "od": "Odia",
+    "as": "Assamese",
+    "zh": "Mandarin Chinese",
 }
 
 # Request fields the pipeline owns; a custom LLM's extra_body may not override them.
@@ -374,7 +424,11 @@ AUDIO_STREAM_END_SENTINELS = (b"\x00", b"\x00\x00")
 END_CALL_FUNCTION_PREFIX = "end_call"
 # meta_info flag a graph end node sets so the task manager hangs up once its reply has played.
 HANGUP_AFTER_REPLY = "hangup_after_reply"
+# meta_info key: the model a graph node's own LLM served the turn on; None when the agent's LLM did.
+NODE_LLM_MODEL = "node_llm_model"
 WEB_SEARCH_FUNCTION_NAME = "web_search"
+UPDATE_MEMORY_FUNCTION_NAME = "update_memory"
+MEMORY_VARIABLES_MAX = 20
 
 END_CALL_TOOL_DEFINITION = {
     "type": "function",
@@ -467,6 +521,12 @@ TTS_CONTROL_MODELS = {
 TTS_CONTROL_MODEL_PREFIXES = {
     SynthesizerProvider.DEEPGRAM: {"speed": ("aura-2",)},
     SynthesizerProvider.ELEVENLABS: {"clone_strength": ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES},
+}
+# A model family takes only the controls listed, still narrowed by the per-model rules above. The ElevenLabs
+# dialogue models speak over the text-to-dialogue socket, whose voice settings are stability (the `temperature`
+# key) and clone_strength.
+TTS_MODEL_FAMILY_CONTROLS = {
+    SynthesizerProvider.ELEVENLABS: {ELEVENLABS_DIALOGUE_MODEL_PREFIXES: frozenset({"temperature", "clone_strength"})},
 }
 TTS_MODEL_CONTROL_LIMITS = {
     SynthesizerProvider.SARVAM: {
@@ -589,6 +649,25 @@ def default_reasoning_effort(model: str) -> str:
     if not supported or RE.MINIMAL in supported:
         return RE.MINIMAL.value
     return supported[0].value
+
+
+# Providers whose router reaches the Responses API, where a reasoning model thinks before it calls a tool. That
+# path skips `_route_completion`, so a provider that overrides it (Azure's overflow) does not belong here as is.
+ROUTING_THINKING_PROVIDERS = frozenset({LLMProvider.OPENAI.value})
+
+# Reasoning a router on the Responses API may write before its call, allowed on top of the routing cap.
+ROUTING_REASONING_ALLOWANCE = 4096
+
+
+def routes_thinking_on_responses(model: str, provider: str) -> bool:
+    """Whether a router on this model thinks on the Responses API: one that would otherwise route with no reasoning."""
+    lowest_effort = default_reasoning_effort(canonical_model(model))
+    return provider in ROUTING_THINKING_PROVIDERS and lowest_effort == RE.NONE.value
+
+
+def default_routing_reasoning_effort(model: str, provider: str) -> str:
+    """Low where the router thinks before it picks an edge; elsewhere the model's lowest-latency effort."""
+    return RE.LOW.value if routes_thinking_on_responses(model, provider) else default_reasoning_effort(model)
 
 
 GEMINI_THINKING_LEVEL_MAP = {

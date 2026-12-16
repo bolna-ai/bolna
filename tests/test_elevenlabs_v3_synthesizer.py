@@ -8,6 +8,9 @@ import pytest
 from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
+from bolna.constants import TTS_AUDIO_SETTINGS
+from bolna.enums import SynthesizerProvider
+from bolna.models import tts_control_applies
 from bolna.providers import SUPPORTED_SYNTHESIZER_MODELS
 from bolna.synthesizer import elevenlabs_synthesizer
 from bolna.synthesizer.elevenlabs_synthesizer import (
@@ -244,6 +247,19 @@ async def test_clone_strength_stays_off_the_wire_when_unset_or_not_v4(monkeypatc
     assert "clone_strength" not in http_settings
 
 
+@pytest.mark.parametrize("model", ["eleven_v3_conversational", "eleven_v4", "eleven_v4_turbo"])
+def test_offered_controls_are_the_voice_settings_the_socket_sends(model):
+    """A setting the socket starts sending must be offered as a control too, and the reverse."""
+    wire_name = {"temperature": "stability"}
+    offered = {
+        wire_name.get(key, key)
+        for key in TTS_AUDIO_SETTINGS[SynthesizerProvider.ELEVENLABS]
+        if tts_control_applies(SynthesizerProvider.ELEVENLABS, key, model)
+    }
+    sent = _make(model, clone_strength=0.4)._session_message()["voice_settings"]
+    assert offered == set(sent)
+
+
 # ---------------------------------------------------------------------------
 # turn lifecycle
 # ---------------------------------------------------------------------------
@@ -261,15 +277,66 @@ def test_sender_opens_a_turn_then_flushes_it():
     assert not any(i["inputs"][0].get("new_turn") for i in inputs[1:]), "new_turn only on the first"
     assert v3.websocket.sent[-1] == {"flush": True}
     assert not any("close_socket" in m for m in v3.websocket.sent), "close_socket would end the session"
+    assert list(v3._flushed_sequences) == [1]
 
 
 def test_turn_end_marker_yields_the_sentinel():
     v3 = _make()
     v3.websocket = FakeWS([_audio_msg("hi"), _turn_end_msg()])
+    v3._flushed_sequences.append(4)
     v3.ws_send_time = 1.0
     got = asyncio.run(_drain(v3))
     assert got[0][1] == "hi", "alignment chars carry the spoken text"
-    assert (b"\x00", "") in got, "is_final_audio_for_turn ends the turn"
+    assert (b"\x00", "", 4) in got, "is_final_audio_for_turn ends the turn, reported finished for its flush"
+    assert v3._unpack_receiver_message(got[-1])[1]["turn_audio_complete_for"] == 4
+
+
+def test_each_turn_end_marker_answers_the_oldest_open_flush():
+    """With no contexts, a turn still speaking when the next is flushed ends under the next turn's meta."""
+    v3 = _make()
+    v3.websocket = FakeWS([_audio_msg("first"), _turn_end_msg(), _audio_msg("second"), _turn_end_msg()])
+    v3._flushed_sequences.extend([5, 6])
+    v3.ws_send_time = 1.0
+    ends = []
+
+    async def two_turn_ends():
+        async for item in v3.receiver():
+            if item[0] == b"\x00":
+                ends.append(item)
+                if len(ends) == 2:
+                    return
+
+    asyncio.run(asyncio.wait_for(two_turn_ends(), timeout=2.0))
+    assert ends == [(b"\x00", "", 5), (b"\x00", "", 6)]
+
+
+def test_a_turn_end_from_a_dropped_socket_leaves_the_new_sockets_flushes():
+    """A barge-in can redial while the receiver still waits on the old socket, whose late turn end answers none
+    of the new socket's flushes."""
+    v3 = _make()
+    replacement = FakeWS()
+
+    class DroppedWS(FakeWS):
+        async def recv(self):
+            v3.websocket = replacement
+            v3._flushed_sequences.append(8)
+            return _turn_end_msg()
+
+    v3.websocket = DroppedWS()
+    got = asyncio.run(_drain(v3))
+    assert got[-1] == (b"\x00", "", None)
+    assert list(v3._flushed_sequences) == [8]
+
+
+async def test_a_new_socket_forgets_the_old_ones_flushes(monkeypatch):
+    async def connect(url, **_):
+        return FakeWS()
+
+    monkeypatch.setattr(elevenlabs_synthesizer.websockets, "connect", connect)
+    v3 = _make()
+    v3._flushed_sequences.append(5)
+    await v3.establish_connection()
+    assert not v3._flushed_sequences
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +397,9 @@ def test_a_drop_mid_turn_still_ends_it():
     v3.last_text_sent = True
     v3._turn_eos_emitted = False  # flushed, but the end marker never arrived
     v3.websocket = FakeWS()
-    assert (b"\x00", "") in asyncio.run(_drain(v3, timeout=1.0)), "otherwise playback stays marked in progress"
+    got = asyncio.run(_drain(v3, timeout=1.0))
+    assert (b"\x00", "") in got, "otherwise playback stays marked in progress"
+    assert v3._unpack_receiver_message((b"\x00", ""))[1]["turn_audio_complete_for"] is None, "a drop is not a finish"
 
 
 def test_monitor_stops_once_the_call_is_over():
@@ -340,3 +409,76 @@ def test_monitor_stops_once_the_call_is_over():
     asyncio.run(asyncio.wait_for(v3.monitor_connection(), timeout=2))
     assert v3.websocket is None
     assert asyncio.run(v3._ensure_connection()) is False
+
+
+# ---------------------------------------------------------------------------
+# fixed-line clips, rendered over a socket of their own
+# ---------------------------------------------------------------------------
+
+
+def _clip_socket(monkeypatch, messages):
+    """Stub websockets.connect with one FakeWS replaying messages; returns (urls, sockets)."""
+    urls, sockets = [], []
+
+    async def connect(url, **_):
+        urls.append(url)
+        sockets.append(FakeWS(messages))
+        return sockets[-1]
+
+    monkeypatch.setattr(elevenlabs_synthesizer.websockets, "connect", connect)
+    return urls, sockets
+
+
+def _no_http(monkeypatch):
+    def fail(*_, **__):
+        raise AssertionError("a v3/v4 clip must not fall back to an HTTP render")
+
+    monkeypatch.setattr(elevenlabs_synthesizer.aiohttp, "ClientSession", fail)
+
+
+@pytest.mark.parametrize("model", ["eleven_v3_conversational", "eleven_v4_turbo"])
+async def test_clip_is_sent_over_the_socket_the_way_a_call_turn_is(monkeypatch, model):
+    _no_http(monkeypatch)
+    text = "Hey, are you still there?"
+    urls, sockets = _clip_socket(monkeypatch, [_audio_msg(), _audio_msg(), _turn_end_msg()])
+    synth = _make(model, clone_strength=0.4)
+
+    clip = await synth.synthesize_telephony_clip(text)
+
+    call = _make(model, clone_strength=0.4)
+    call.websocket = FakeWS()
+    await call.sender(text, sequence_id=1, end_of_llm_stream=True)
+    assert type(synth).one_shot_matches_stream
+    assert "/text-to-dialogue/stream-input" in urls[0] and "output_format=ulaw_8000" in urls[0]
+    assert sockets[0].sent[0] == call._session_message()
+    assert sockets[0].sent[1:] == call.websocket.sent, "same fragments, new_turn and flush as a live turn"
+    assert clip == b"\x01\x02\x03\x04" * 2
+    assert sockets[0].closed
+
+
+async def test_pcm_clip_renders_in_the_pcm_format(monkeypatch):
+    _no_http(monkeypatch)
+    urls, _ = _clip_socket(monkeypatch, [_audio_msg(), _turn_end_msg()])
+    synth = _make(use_mulaw=False, sampling_rate="16000")
+    assert await synth.synthesize_pcm_clip("Bye now.", 16000) == b"\x01\x02\x03\x04"
+    assert "output_format=pcm_16000" in urls[0]
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [json.dumps({"error": "invalid_request", "message": "bad"})],
+        [_turn_end_msg()],
+        [],
+    ],
+    ids=["error frame", "no audio", "socket closed"],
+)
+async def test_a_failed_clip_raises_rather_than_falling_back_to_http(monkeypatch, messages):
+    from bolna.helpers.tts_clips import render_clip
+
+    _no_http(monkeypatch)
+    _, sockets = _clip_socket(monkeypatch, messages)
+    with pytest.raises(Exception) as raised:
+        await render_clip(_make("eleven_v4_turbo"), "Thank you for your time.", mulaw_wire=True)
+    assert not isinstance(raised.value, AssertionError), str(raised.value)
+    assert sockets[0].closed

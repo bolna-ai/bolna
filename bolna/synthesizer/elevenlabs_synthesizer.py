@@ -21,6 +21,9 @@ from bolna.memory.cache.inmemory_scalar_cache import InmemoryScalarCache
 
 logger = configure_logger(__name__)
 
+# PCM rates ElevenLabs renders natively.
+NATIVE_PCM_RATES = (16000, 22050, 24000, 44100)
+
 # Left to split a reply itself, ElevenLabs can cut mid-sentence and repeat or garble the word at the cut.
 SENTENCE_END = re.compile(r"""[।॥。！？؟۔]+["'”’)]*|[?!.]+["'”’)]*(?=\s|$)""")
 CLAUSE_BREAKS = ",，、،;"
@@ -28,6 +31,8 @@ ABBREVIATIONS = set("mr mrs ms dr prof sr jr st smt shri pvt ltd inc co etc vs".
 INITIALISM = re.compile(r"(?:[a-z]\.)+[a-z]")
 CLAUSE_FLUSH_CHARS = 120
 MAX_UNFLUSHED_CHARS = 250
+# ElevenLabs' 1008 close reason when the account lacks the voice; every reconnect would get it again.
+MISSING_VOICE_REASON = re.compile(r"voice with voice_id \S+ does not exist")
 
 
 def _is_word(token):
@@ -143,7 +148,7 @@ class ElevenlabsBase(StreamSynthesizer):
             # kills the synth loop. PCM at the target rate needs no decode and usually no
             # resample — same pattern as cartesia/sarvam on the web/freeswitch path.
             rate = int(self.sampling_rate)
-            self.wire_pcm_rate = rate if rate in (16000, 22050, 24000, 44100) else 24000
+            self.wire_pcm_rate = rate if rate in NATIVE_PCM_RATES else 24000
             self.wire_format = f"pcm_{self.wire_pcm_rate}"
 
     @staticmethod
@@ -205,9 +210,13 @@ class ElevenlabsBase(StreamSynthesizer):
         return resample(chunk, int(self.sampling_rate), format="pcm", original_sample_rate=self.wire_pcm_rate)
 
     def _unpack_receiver_message(self, item):
-        """ElevenLabs receiver yields (audio, text_synthesized) tuples."""
-        audio, text_synthesized = item
-        return audio, {"text_synthesized": text_synthesized}
+        """ElevenLabs receivers yield (audio, text_synthesized); an end of turn may add the sequence whose flush
+        ElevenLabs reported finished."""
+        audio, text_synthesized, *finished_for = item
+        meta = {"text_synthesized": text_synthesized}
+        if audio == b"\x00":
+            meta["turn_audio_complete_for"] = finished_for[0] if finished_for else None
+        return audio, meta
 
     def _get_output_format(self):
         return self.wire_format
@@ -216,8 +225,7 @@ class ElevenlabsBase(StreamSynthesizer):
         return await self._generate_http(text, format="mp3_44100_128")
 
     async def synthesize_pcm_clip(self, text, sample_rate):
-        # Natively rendered rates only.
-        if int(sample_rate) not in (16000, 22050, 24000, 44100):
+        if int(sample_rate) not in NATIVE_PCM_RATES:
             return None
         return await self._generate_http(text, format=f"pcm_{int(sample_rate)}")
 
@@ -254,6 +262,8 @@ class ElevenlabsBase(StreamSynthesizer):
 class ElevenlabsSynthesizer(ElevenlabsBase):
     """Eleven v1/v2 models over the multi-stream-input socket, one context per turn."""
 
+    one_shot_matches_stream = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ws_url = (
@@ -289,6 +299,12 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
             getattr(ws, "close_code", None),
             getattr(ws, "close_reason", None),
             self.ws_trace_id,
+        )
+
+    @staticmethod
+    def _closed_for_missing_voice(ws):
+        return getattr(ws, "close_code", None) == 1008 and bool(
+            MISSING_VOICE_REASON.search(getattr(ws, "close_reason", None) or "")
         )
 
     def _lost_turn_on(self, ws):
@@ -363,10 +379,6 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 await self.flush_synthesizer_stream()
                 return
 
-            # At the first push, so first-audio latency counts the hold.
-            if self.ws_send_time is None:
-                self.ws_send_time = time.perf_counter()
-                logger.info(f"WS send trace_id={self.ws_trace_id} first_text_sent")
             # Before any await, so pushes reach the buffer in order.
             units = self._take_flushable(text, sequence_id, end_of_llm_stream)
 
@@ -386,6 +398,10 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                         if self.pronunciation_dictionary_locators:
                             message["pronunciation_dictionary_locators"] = self.pronunciation_dictionary_locators
                         self.opened_context_id = self.context_id
+                    # At the first text actually sent on a ready socket, as the other providers start the clock.
+                    if self.ws_send_time is None:
+                        self.ws_send_time = time.perf_counter()
+                        logger.info(f"WS send trace_id={self.ws_trace_id} first_text_sent")
                     # Claim before sending: text lost into a socket that dies mid-send is still this turn's.
                     self.current_turn_socket = self.websocket
                     await self.websocket.send(json.dumps(message))
@@ -559,6 +575,10 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 if self.conversation_ended or self.connection_error:
                     return
                 self._report_closed_socket(reading_ws)
+                if self._closed_for_missing_voice(reading_ws):
+                    self.connection_error = f"ElevenLabs voice_id_does_not_exist: {reading_ws.close_reason}"
+                    logger.error(self.connection_error)
+                    return
                 drained_ws.add(reading_ws)
                 if sockets_to_read and sockets_to_read[0] is reading_ws:
                     sockets_to_read.popleft()
@@ -617,6 +637,8 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
 # v3 accepts any stability value but only these three change anything.
 STABILITY_PRESETS = (0.0, 0.5, 1.0)
 DEFAULT_STABILITY = 0.5
+CONNECT_TIMEOUT_S = 10
+CLIP_RECV_TIMEOUT_S = 10
 CLOSE_TIMEOUT_S = 1
 RECONNECT_POLL_INTERVAL_S = 0.05
 # The endpoint ignores inactivity_timeout and drops idle sockets at 20s.
@@ -626,12 +648,11 @@ KEEP_ALIVE_INTERVAL_S = 8
 class ElevenlabsV3Synthesizer(ElevenlabsBase):
     """Eleven v3 over the text-to-dialogue socket: one flush per turn, no contexts."""
 
+    one_shot_matches_stream = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.ws_url = (
-            f"wss://{self.elevenlabs_host}/v1/text-to-dialogue/stream-input"
-            f"?model_id={self.model}&output_format={self.wire_format}&sync_alignment=true"
-        )
+        self.ws_url = self._socket_url(self.wire_format)
         # v3 rejects optimize_streaming_latency with a 400.
         self.api_url = f"https://{self.elevenlabs_host}/v1/text-to-speech/{self.voice}/stream?output_format="
         # Snapped once so the inherited HTTP path matches the streamed voice. temperature is
@@ -643,6 +664,8 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
         # last_text_sent stays true between turns, so it cannot say whether a turn is still
         # open. This does, and keeps a dropped socket from ending an already-ended turn twice.
         self._turn_eos_emitted = True
+        # Sequences flushed on the current socket that ElevenLabs has yet to report finished, oldest first.
+        self._flushed_sequences = deque()
         self._connect_lock = asyncio.Lock()
         self._keep_alive_task = None
         self._reconnect_task = None
@@ -650,6 +673,72 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
 
     def get_sleep_time(self):
         return 0.01
+
+    def _socket_url(self, output_format):
+        return (
+            f"wss://{self.elevenlabs_host}/v1/text-to-dialogue/stream-input"
+            f"?model_id={self.model}&output_format={output_format}&sync_alignment=true"
+        )
+
+    def _session_message(self):
+        """First message on a socket: stability, clone_strength on v4, and dictionaries for the whole socket."""
+        message = {"voices": [self.voice], "voice_settings": {"stability": self.temperature}}
+        if self.clone_strength is not None:
+            message["voice_settings"]["clone_strength"] = self.clone_strength
+        if self.pronunciation_dictionary_locators:
+            message["pronunciation_dictionary_locators"] = self.pronunciation_dictionary_locators
+        return message
+
+    def _turn_input(self, text_chunk, new_turn):
+        # new_turn goes on a turn's first fragment only; per-fragment it would break intonation inside one utterance.
+        item = {"text": text_chunk, "voice_id": self.voice}
+        if new_turn:
+            item["new_turn"] = True
+        return {"inputs": [item]}
+
+    async def synthesize_telephony_clip(self, text):
+        if not self.use_mulaw:
+            return None
+        return await self._render_clip(text, self.wire_format)
+
+    async def synthesize_pcm_clip(self, text, sample_rate):
+        if int(sample_rate) not in NATIVE_PCM_RATES:
+            return None
+        return await self._render_clip(text, f"pcm_{int(sample_rate)}")
+
+    async def _render_clip(self, text, output_format):
+        """Over a socket of its own, sent the way a call turn is, since an HTTP render sounds unlike the call.
+
+        Raises instead of returning None, so render_clip never falls back to an HTTP render."""
+        text_chunks = list(self.text_chunker(text or ""))
+        if not text_chunks:
+            raise ValueError("ElevenLabs v3 clip has no text")
+        url = self._socket_url(output_format)
+        websocket = await asyncio.wait_for(
+            websockets.connect(url, ssl=get_ssl_context(url), additional_headers={"xi-api-key": self.api_key}),
+            timeout=CONNECT_TIMEOUT_S,
+        )
+        try:
+            await websocket.send(json.dumps(self._session_message()))
+            for index, text_chunk in enumerate(text_chunks):
+                await websocket.send(json.dumps(self._turn_input(text_chunk, new_turn=index == 0)))
+            await websocket.send(json.dumps({"flush": True}))
+            audio = bytearray()
+            while True:
+                data = json.loads(await asyncio.wait_for(websocket.recv(), timeout=CLIP_RECV_TIMEOUT_S))
+                if data.get("error"):
+                    raise RuntimeError(f"ElevenLabs v3 clip error: {data.get('error')} - {data.get('message')}")
+                if data.get("audio"):
+                    audio += base64.b64decode(data["audio"])
+                if data.get("is_final_audio_for_turn"):
+                    if not audio:
+                        raise RuntimeError("ElevenLabs v3 clip ended without audio")
+                    return bytes(audio)
+        finally:
+            try:
+                await asyncio.wait_for(websocket.close(), timeout=CLOSE_TIMEOUT_S)
+            except Exception:
+                pass
 
     async def establish_connection(self):
         try:
@@ -660,24 +749,16 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                     ssl=get_ssl_context(self.ws_url),
                     additional_headers={"xi-api-key": self.api_key},
                 ),
-                timeout=10.0,
+                timeout=CONNECT_TIMEOUT_S,
             )
             if hasattr(websocket, "response") and hasattr(websocket.response, "headers"):
                 self.ws_trace_id = websocket.response.headers.get("x-trace-id")
                 logger.info(f"Elevenlabs v3 WebSocket connected trace_id={self.ws_trace_id}")
-            # First message only. The socket takes stability and, on v4, clone_strength; dictionaries apply to the
-            # whole socket.
-            first_message = {
-                "voices": [self.voice],
-                "voice_settings": {"stability": self.temperature},
-            }
-            if self.clone_strength is not None:
-                first_message["voice_settings"]["clone_strength"] = self.clone_strength
-            if self.pronunciation_dictionary_locators:
-                first_message["pronunciation_dictionary_locators"] = self.pronunciation_dictionary_locators
-            await websocket.send(json.dumps(first_message))
+            await websocket.send(json.dumps(self._session_message()))
             self._last_send_time = time.perf_counter()
             self._new_turn_pending = True
+            # A new socket never answers the old one's flushes.
+            self._flushed_sequences.clear()
             # Teardown is over once a replacement is up.
             self._interrupted = False
             if not self.connection_time:
@@ -805,17 +886,13 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                             self.ws_send_time = time.perf_counter()
                             self._turn_eos_emitted = False
                             logger.info(f"WS send trace_id={self.ws_trace_id} first_text_sent")
-                        # Only the first fragment of a turn; per-fragment new_turn would
-                        # break intonation inside one utterance.
-                        payload = {"text": text_chunk, "voice_id": self.voice}
-                        if self._new_turn_pending:
-                            payload["new_turn"] = True
-                            self._new_turn_pending = False
+                        payload = self._turn_input(text_chunk, self._new_turn_pending)
+                        self._new_turn_pending = False
                         ws = self.websocket
                         if ws is None:
                             self._classify_lost_socket("mid-send")
                             return
-                        await ws.send(json.dumps({"inputs": [payload]}))
+                        await ws.send(json.dumps(payload))
                         self._last_send_time = time.perf_counter()
                     except websockets.exceptions.ConnectionClosed:
                         self._classify_lost_socket("mid-send")
@@ -834,6 +911,7 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                     if ws is None:
                         self._classify_lost_socket("before flush")
                         return
+                    self._flushed_sequences.append(sequence_id)
                     await ws.send(json.dumps({"flush": True}))
                     self._last_send_time = time.perf_counter()
                     self._new_turn_pending = True
@@ -849,7 +927,8 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
             logger.error(f"Unexpected error in sender: {e}")
 
     async def receiver(self):
-        """Yields (audio_chunk, text_spoken) tuples, or (b'\\x00', '') for end-of-stream."""
+        """Yields (audio_chunk, text_spoken) tuples; a turn ends with (b'\\x00', '', sequence_id) when ElevenLabs
+        reports that sequence's flush finished, or (b'\\x00', '') when it ends any other way."""
         audio_chunk_count = 0
         not_connected_since = None
         consecutive_errors = 0
@@ -874,7 +953,8 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                     not_connected_since = None
 
                 recv_start = time.perf_counter()
-                response = await self.websocket.recv()
+                ws = self.websocket
+                response = await ws.recv()
                 recv_duration = (time.perf_counter() - recv_start) * 1000
                 data = json.loads(response)
                 consecutive_errors = 0
@@ -918,7 +998,9 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                     logger.info(f"WS recv is_final_audio_for_turn trace_id={self.ws_trace_id}")
                     audio_chunk_count = 0
                     self._turn_eos_emitted = True
-                    yield b"\x00", ""
+                    # A turn end read off a socket dropped since answers none of the current socket's flushes.
+                    current = ws is self.websocket and self._flushed_sequences
+                    yield b"\x00", "", self._flushed_sequences.popleft() if current else None
 
             except websockets.exceptions.ConnectionClosed:
                 # Keep looping rather than breaking as v1 does: barge-in closes the socket

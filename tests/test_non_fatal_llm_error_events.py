@@ -61,6 +61,7 @@ async def test_errors_recorded_by_the_hangup_check_are_kept():
     tm._get_next_step = MagicMock(return_value="synthesizer")
     tm._append_eager_llm_stub = MagicMock()
     tm.turn_based_conversation = False
+    tm.has_transfer = False
     tm.conversation_history = MagicMock(get_copy=MagicMock(return_value=[]))
     tm._TaskManager__is_knowledgebase_agent = MagicMock(return_value=True)
     tm._TaskManager__is_graph_agent = MagicMock(return_value=False)
@@ -171,6 +172,7 @@ async def test_an_empty_turn_names_the_finish_reason():
     tm._stamp_llm_latency_dict = MagicMock()
     tm._inject_language_instruction = lambda messages: messages
     tm.prompt_transcript_due = lambda speculative=False: False
+    tm.language_lock_reminder_due = lambda: False
     tm._handle_llm_output = AsyncMock()
     tm._TaskManager__process_stop_words = lambda data, meta_info: data
     tm._TaskManager__store_into_history = MagicMock()
@@ -217,6 +219,9 @@ def stub_chat_llm():
     llm.llm_host = None
     llm.request_log_model = "gemma4"
     llm._find_text_tool_call_start = MagicMock(return_value=-1)
+    llm._first_chunk_timeout_s = None
+    llm._open_stream_with_deadline = OpenAiLLM._open_stream_with_deadline.__get__(llm)
+    llm._open_turn_stream = AzureLLM._open_turn_stream.__get__(llm)
     return llm
 
 
@@ -243,6 +248,7 @@ async def test_azure_chat_stream_stashes_the_finish_reason():
 
 async def test_litellm_stream_stashes_the_finish_reason():
     llm = stub_chat_llm()
+    llm._acompletion = LiteLLM._acompletion.__get__(llm)
     chunks = [
         {"choices": [{"delta": SimpleNamespace(content=None, tool_calls=None), "finish_reason": None}]},
         {"choices": [{"delta": SimpleNamespace(content=None, tool_calls=None), "finish_reason": "length"}]},

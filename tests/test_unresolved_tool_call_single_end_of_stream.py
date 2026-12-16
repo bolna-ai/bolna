@@ -45,6 +45,8 @@ def _llm_streaming(tool_name, spoken):
     call = SimpleNamespace(index=0, id="call-1", function=SimpleNamespace(name=tool_name, arguments="{}"))
     chunks = ([_chunk(spoken)] if spoken else []) + [_chunk(tool_calls=[call]), _chunk(finish_reason="tool_calls")]
     llm.async_client.chat.completions.create = MagicMock(side_effect=lambda **_: _async_value(_stream(*chunks)))
+    llm._first_chunk_timeout_s = None
+    llm._open_stream_with_deadline = OpenAiLLM._open_stream_with_deadline.__get__(llm)
     return llm
 
 
@@ -64,6 +66,7 @@ def _task_manager(llm):
     tm._stamp_llm_latency_dict = MagicMock()
     tm._inject_language_instruction = lambda messages: messages
     tm.prompt_transcript_due = lambda speculative=False: False
+    tm.language_lock_reminder_due = lambda: False
     tm._TaskManager__process_stop_words = lambda data, meta_info: data
     tm._TaskManager__store_into_history = MagicMock()
     tm._turn_audio_flushed = asyncio.Event()
