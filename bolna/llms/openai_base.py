@@ -285,6 +285,8 @@ class OpenAICompatibleLLM(BaseLLM):
         # Mirror ToolCallAccumulator.build_api_payload: validate required keys against the tool spec
         try:
             parsed_args = json.loads(args_str)
+            if not isinstance(parsed_args, dict):
+                raise ValueError("arguments are not a JSON object")
             if tool_spec and tool_spec["function"].get("parameters") is not None:
                 required_keys = tool_spec["function"]["parameters"].get("required", [])
                 missing = [k for k in required_keys if k not in parsed_args]
@@ -538,7 +540,11 @@ class OpenAICompatibleLLM(BaseLLM):
             try:
                 parsed_args = json.loads(arguments_str)
                 required_keys = tool_spec.get("parameters", {}).get("required", [])
-                if tool_spec.get("parameters") is not None and all(k in parsed_args for k in required_keys):
+                if (
+                    isinstance(parsed_args, dict)
+                    and tool_spec.get("parameters") is not None
+                    and all(k in parsed_args for k in required_keys)
+                ):
                     convert_to_request_log(
                         arguments_str,
                         meta_info,

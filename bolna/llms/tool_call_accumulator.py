@@ -119,7 +119,11 @@ class ToolCallAccumulator:
         try:
             parsed_args = json.loads(arguments_received)
             required_keys = tool_spec["function"].get("parameters", {}).get("required", [])
-            if tool_spec["function"].get("parameters") is not None and all(k in parsed_args for k in required_keys):
+            if (
+                isinstance(parsed_args, dict)
+                and tool_spec["function"].get("parameters") is not None
+                and all(k in parsed_args for k in required_keys)
+            ):
                 convert_to_request_log(
                     arguments_received,
                     meta_info,

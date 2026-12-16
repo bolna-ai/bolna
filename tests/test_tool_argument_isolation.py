@@ -5,6 +5,7 @@ HTTP coverage uses loopback and dummy credentials; no provider request is made.
 
 import asyncio
 import json
+import warnings
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -142,6 +143,17 @@ async def test_model_arguments_cannot_replace_execution_fields(provider, field):
     assert payload.arguments == args
     assert json.loads(payload.model_response[0]["function"]["arguments"]) == args
     assert not payload.model_extra
+
+
+@pytest.mark.parametrize("provider", ["chat", "responses", "text_rescue"])
+@pytest.mark.parametrize("raw", [None, [1], "x", 5])
+async def test_arguments_that_are_not_an_object_are_dropped(provider, raw):
+    config = {"url": "https://example.test/configured", "method": "POST", "param": {"event": "save"}}
+    payload = await build_payload(provider, config, raw)
+    assert payload.arguments == {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        payload.model_dump()
 
 
 @pytest.fixture
