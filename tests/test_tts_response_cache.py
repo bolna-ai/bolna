@@ -330,6 +330,23 @@ async def test_a_failed_read_stops_the_preload_until_the_next_listing():
     assert not cache_module._loading
 
 
+@pytest.mark.asyncio
+async def test_a_clip_that_expires_while_it_is_preloaded_is_not_held():
+    cache = _cache()
+    prefix = cache.prefix("voice", "mulaw")
+    key = f"{prefix}expiring.clip"
+    manifest = cache_module._manifests[prefix] = cache_module.Manifest(keys={key: '"a"'})
+
+    async def read_while_a_listing_expires_it(object_key):
+        manifest.keys.pop(object_key)
+        return encode_clip("mulaw", CHUNKS)
+
+    cache._read = read_while_a_listing_expires_it
+    await cache._preload_clips(prefix, manifest, [(key, 100)])
+
+    assert not tts_clips.holds_clip(key)
+
+
 def _tm(cache):
     tm = TaskManager.__new__(TaskManager)
     tm.tts_response_cache = cache

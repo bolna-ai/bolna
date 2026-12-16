@@ -224,14 +224,14 @@ class TtsResponseCache:
 
     def _preload(self, prefix, manifest, clips):
         if manifest.preloading is None or manifest.preloading.done():
-            manifest.preloading = asyncio.create_task(self._preload_clips(prefix, clips))
+            manifest.preloading = asyncio.create_task(self._preload_clips(prefix, manifest, clips))
 
-    async def _preload_clips(self, prefix, clips):
+    async def _preload_clips(self, prefix, manifest, clips):
         """Read (key, size) clips into free clip memory in order, so a stored line's first play here is not live."""
         started = time.perf_counter()
         count = total_bytes = 0
         for object_key, size in clips:
-            if holds_clip(object_key) or object_key in _loading:
+            if object_key not in manifest.keys or holds_clip(object_key) or object_key in _loading:
                 continue
             if size > clip_memory_free():
                 break
@@ -243,7 +243,8 @@ class TtsResponseCache:
                 break
             finally:
                 _loading.discard(object_key)
-            if not readable_clip(blob):
+            # A later listing can expire the clip while it is being read.
+            if object_key not in manifest.keys or not readable_clip(blob):
                 continue
             if not keep_clip_if_room(object_key, blob):
                 break
