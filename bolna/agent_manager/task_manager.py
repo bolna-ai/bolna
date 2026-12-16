@@ -4292,8 +4292,13 @@ class TaskManager(BaseManager):
 
         arguments = copy.deepcopy(arguments or {})
         resp["arguments"] = arguments
-        if "execution_id" in arguments and arguments["execution_id"] != self.run_id:
-            logger.warning(f"Correcting LLM-generated execution_id: '{arguments['execution_id']}' -> '{self.run_id}'")
+        # The call id is ours, not the model's: a reply cut off before it still needs it to fill the request.
+        if arguments.get("execution_id") != self.run_id and (
+            "execution_id" in arguments or "execution_id" in str(param)
+        ):
+            logger.warning(
+                f"Correcting LLM-generated execution_id: '{arguments.get('execution_id')}' -> '{self.run_id}'"
+            )
             arguments["execution_id"] = self.run_id
 
         if called_fun.startswith(END_CALL_FUNCTION_PREFIX):

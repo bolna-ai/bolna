@@ -475,7 +475,9 @@ class OpenAiLLM(OpenAICompatibleLLM):
                         text_tool_buffer = None
                         answer += remainder
                         buffer = remainder
-                elif (idx := self._find_text_tool_call_start(buffer + content, tools)) != -1:
+                elif (
+                    idx := self._find_text_tool_call_start(buffer + content, tools, model_args.get("tool_choice"))
+                ) != -1:
                     combined = buffer + content
                     before = combined[:idx]
                     after = combined[idx:]

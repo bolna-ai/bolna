@@ -112,7 +112,8 @@ class OpenAICompatibleLLM(BaseLLM):
     @staticmethod
     def _find_tool_call_end(text):
         """Return the index after the closing brace/paren of a text tool call
-        (functions.x(...) or a bare {...} object), or -1 if incomplete."""
+        (functions.x(...) or a bare {...} object), or -1 if incomplete. Brackets inside
+        double-quoted strings are not counted."""
         m = re.search(r"functions\.\w+\s*[({]", text)
         if m:
             start = m.end() - 1
@@ -121,8 +122,18 @@ class OpenAICompatibleLLM(BaseLLM):
         else:
             return -1
         depth = 0
+        in_string = escaped = False
         for i in range(start, len(text)):
-            if text[i] in "({":
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif text[i] == "\\":
+                    escaped = True
+                elif text[i] == '"':
+                    in_string = False
+            elif text[i] == '"':
+                in_string = True
+            elif text[i] in "({":
                 depth += 1
             elif text[i] in ")}":
                 depth -= 1
@@ -147,11 +158,14 @@ class OpenAICompatibleLLM(BaseLLM):
         return best
 
     @staticmethod
-    def _find_text_tool_call_start(text, offered):
+    def _find_text_tool_call_start(text, offered, tool_choice=None):
         """Earliest index where a narrated tool call begins: a `functions.` prefix, or an offered
         tool name that sits inside an unclosed { } wrapper (e.g. {type:transfer_call_..}). A bare
         tool name in plain text is left as speech, so a tool named like a common word ('book') never
-        triggers on an ordinary sentence. Returns -1 if none."""
+        triggers on an ordinary sentence. Under a forced function, a reply that opens with { is
+        the call's arguments written as text. Returns -1 if none."""
+        if isinstance(tool_choice, dict) and text.lstrip().startswith("{"):
+            return 0
         idx = -1
         m = re.search(r"functions\.\w", text)
         if m:
@@ -215,6 +229,28 @@ class OpenAICompatibleLLM(BaseLLM):
             logger.warning(f"Could not parse text tool call args for {func_name}: {raw[:100]}")
             return None
 
+    @staticmethod
+    def _parse_forced_arguments(text, tool_choice):
+        """(func_name, args_json_str) when a forced function's arguments come back as a bare JSON
+        object, or None. Constrained Gemma can pad whitespace after a value until max_tokens; an
+        object cut off in that padding is closed, as every value before the padding is whole."""
+        name = (tool_choice.get("function") or {}).get("name") if isinstance(tool_choice, dict) else None
+        body = text.strip()
+        if not name or not body.startswith("{"):
+            return None
+        candidates = [body, body.rstrip(",") + "}"] if text[-1:].isspace() and body != "{" else [body]
+        for candidate in candidates:
+            try:
+                args = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+            inner = args.get("arguments", args.get("parameters"))
+            # An endpoint that ignores tool_choice may wrap the call as {"name", "arguments" or "parameters"}.
+            if args.get("name") == name and isinstance(inner, dict):
+                return name, json.dumps(inner)
+            return name, candidate
+        return None
+
     def _try_rescue_text_tool_call(self, text, model_args, meta_info, answer, latency_data):
         """Attempt to execute a tool call that was output as plain text instead of delta.tool_calls.
 
@@ -232,8 +268,9 @@ class OpenAICompatibleLLM(BaseLLM):
             offered = json.loads(offered)
 
         parsed = self._parse_text_tool_call(text)
-        if parsed:
-            func_name, args_str = parsed
+        forced = None if parsed else self._parse_forced_arguments(text, model_args.get("tool_choice"))
+        if parsed or forced:
+            func_name, args_str = parsed or forced
             args_recovered = False
         else:
             # No functions.NAME(...) form — e.g. a {type:transfer_call_..} shape, a truncated call,
@@ -256,6 +293,11 @@ class OpenAICompatibleLLM(BaseLLM):
 
         if args_recovered and (tool_spec["function"].get("parameters") or {}).get("required"):
             logger.warning(f"Text tool call rescue: '{func_name}' recovered by name but needs model args, dropping")
+            return None
+
+        required = (tool_spec["function"].get("parameters") or {}).get("required") or []
+        if forced and not set(required) <= json.loads(args_str).keys():
+            logger.warning(f"Text tool call rescue: '{func_name}' was cut off before its required args, dropping")
             return None
 
         func_conf = self.api_params[func_name]
