@@ -171,13 +171,13 @@ OLD_PROMPT = {
 }
 
 
-def build_tm(conversation_config, s2s=None):
+def build_tm(conversation_config, s2s=None, turn_based_conversation=False):
     config = _task_config(_llm_agent_config())
     config["task_config"] = conversation_config
     if s2s:
         config["tools_config"]["s2s"] = s2s
     with patch.dict(os.environ, {"TYPESAFE_API_KEY": "ts-key"}):
-        return TaskManager("agent", 0, config, MagicMock())
+        return TaskManager("agent", 0, config, MagicMock(), turn_based_conversation=turn_based_conversation)
 
 
 def offered_tools(tm):
@@ -206,6 +206,13 @@ async def test_a_speech_to_speech_call_keeps_todays_hangup_since_the_judge_never
 
     assert tm.hangup_judge is None
     assert tm.use_llm_to_determine_hangup and tm.end_call_primary
+
+
+async def test_a_text_chat_ends_through_the_end_call_tool_since_the_judge_never_runs_there():
+    tm = build_tm({**OLD_PROMPT, "hangup_judge": JUDGE_CONFIG}, turn_based_conversation=True)
+
+    assert tm.hangup_judge is None
+    assert tm.end_call_primary and "end_call" in offered_tools(tm)
 
 
 # ── the call: each caller turn ──────────────────────────────────────────────
@@ -323,18 +330,6 @@ async def test_an_end_reason_does_not_hang_up_a_call_that_is_already_ending_or_t
 
     await run_turn(tm)
 
-    tm.process_call_hangup.assert_not_awaited()
-
-
-async def test_a_text_chat_never_asks_jev():
-    judge, sent = judge_answering("wrong_number")
-    tm = bare_tm(judge)
-    tm.turn_based_conversation = True
-    tm.history = []
-
-    await run_turn(tm)
-
-    assert sent == []
     tm.process_call_hangup.assert_not_awaited()
 
 

@@ -1012,8 +1012,9 @@ class TaskManager(BaseManager):
                 self.use_fillers = (
                     self.conversation_config.get("use_fillers", False) and not self.turn_based_conversation
                 )
-                # A speech-to-speech call never reaches the turn handler the judge runs in.
-                if not self.__is_s2s():
+                # Built only where it is asked: a speech-to-speech call never reaches the turn handler it runs in,
+                # and a text chat ends through the end_call tool. Both keep the old check and the tool instead.
+                if not self.__is_s2s() and not self.turn_based_conversation:
                     self.hangup_judge = HangupJudge.from_config(self.conversation_config.get("hangup_judge"))
                 # The judge replaces both old ways to hang up: the prompt check and the end_call tool.
                 self.use_llm_to_determine_hangup = (
@@ -5479,7 +5480,7 @@ class TaskManager(BaseManager):
             self.history.append({"role": "user", "content": message["data"]})
         messages = self.conversation_history.get_copy()
         hangup_verdict_task = None
-        if self.hangup_judge is not None and not self.turn_based_conversation:
+        if self.hangup_judge is not None:
             # Asked on the caller's turn and run beside the reply, so the verdict adds no wait to it.
             hangup_verdict_task = asyncio.create_task(
                 self.hangup_judge.decide(hangup_transcript(messages), dict(meta_info), self.run_id)
