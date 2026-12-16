@@ -556,7 +556,11 @@ def test_the_guide_offers_more_expression_where_the_voice_has_it():
     v4 = tags.prompt_guide(tags.capabilities_for("elevenlabs", "eleven_v4_turbo"))
     for offer in ("<<curious>>", "<<loud: …>>", "<<soft: …>>", "<<whispers>>", "[[sigh]]", "[[gasps]]"):
         assert offer in v4, offer
-    assert "Only if the caller asks for it" in v4 and "<<strong British accent>>" in v4 and "[[applause]]" in v4
+    for request in ("Only if the caller asks", "accent", "<<sings>>", "[[applause]]", "<<crying>>"):
+        assert request not in v4, request  # a caller can't talk a business agent into singing or crying
+    # An agent whose own prompt asks for one still gets it: the tag reaches the voice.
+    v4_caps = tags.capabilities_for("elevenlabs", "eleven_v4_turbo")
+    assert tags.format_audio_tags(tags.segments("<<sings>> Happy birthday!", v4_caps)) == "[sings] Happy birthday!"
     sonic = tags.prompt_guide(tags.capabilities_for("cartesia", "sonic-3.6"))
     assert "<<happy>>" in sonic and "<<loud: …>>" in sonic
     assert "<<whispers>>" not in sonic and "[[sigh]]" not in sonic and "accent" not in sonic

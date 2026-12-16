@@ -533,10 +533,6 @@ def prompt_guide(caps):
             "<<whispers>> for a secret or a private detail; [[sigh]] once when sharing disappointing news; "
             "[[gasps]] at a real surprise."
         )
-        lines.append(
-            "Only if the caller asks for it: an accent such as <<strong British accent>>, singing with <<sings>>, "
-            "a sound effect such as [[applause]], or crying with <<crying>>."
-        )
     if "laugh" in caps.sounds:
         lines.append("Use [[laugh]] only when the caller says something genuinely funny; at most one in a reply.")
     if not lines:
