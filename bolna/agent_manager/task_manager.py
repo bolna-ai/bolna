@@ -118,6 +118,7 @@ from bolna.enums import (
     ChatRole,
     S2SProvider,
     SpeechTimeSource,
+    SynthesizerProvider,
     ToolScope,
 )
 from bolna.exceptions import BolnaComponentError, LLMError, SynthesizerError, TranscriberError
@@ -185,7 +186,7 @@ from ..helpers.tts_clips import clip_pieces, load_fixed_line_clip, recall_clip, 
 from ..helpers.tts_response_cache import Capture, TtsResponseCache
 from ..helpers import expression_tags
 from ..helpers.observable_variable import ObservableVariable
-from bolna.models import MemoryVariable, S2SConfig, WebSearchConfig, tts_render_settings
+from bolna.models import EXPRESSIVE_TAGS_MIN_BUFFER, MemoryVariable, S2SConfig, WebSearchConfig, tts_render_settings
 from bolna.helpers.web_search import SEARCH_UNAVAILABLE, run_web_search
 from bolna.helpers.call_memory import CallMemory
 from .models import ComponentLatencies, TranscriberLatencies
@@ -1950,6 +1951,8 @@ class TaskManager(BaseManager):
             audio_chunk = self.preloaded_welcome_audio if self.preloaded_welcome_audio else None
             if meta_info["text"] == "":
                 audio_chunk = None
+            if self.expressive_tags and expression_tags.has_tags(text or ""):
+                audio_chunk = None  # rendered before the call without the tag step, so it's spoken live
 
             if audio_chunk is None and text and text.strip():
                 # Pre-generation failed upstream; synthesize live so the call doesn't start silent.
@@ -2393,6 +2396,11 @@ class TaskManager(BaseManager):
             )
         if self.task_config["tools_config"]["synthesizer"] is not None:
             synth_config = self.task_config["tools_config"]["synthesizer"]
+            # The save check never sees a language's own voice, and the LLM cuts at the starting language's buffer.
+            starting = (synth_config.get("multilingual") or {}).get(synth_config.get("active", DEFAULT_LANGUAGE_CODE))
+            buffer_size = (starting or synth_config).get("buffer_size") or EXPRESSIVE_TAGS_MIN_BUFFER
+            if buffer_size < EXPRESSIVE_TAGS_MIN_BUFFER:
+                synth_config["expressive_tags"] = False
             self.expressive_tags = bool(synth_config.get("expressive_tags"))
 
             # --- Multilingual pool path ---
@@ -3143,12 +3151,18 @@ class TaskManager(BaseManager):
     def __with_expressive_tags_note(self, notes):
         """The prompt notes plus a guide to the tags the agent's voice performs, when expressive tags are on.
 
-        No guide when any language's voice lacks the tag step: that voice would speak the tags aloud."""
+        No guide when any language's voice or backup voice lacks the tag step: that voice would speak the tags aloud."""
         synth = self.tools.get("synthesizer")
         pool = isinstance(synth, SynthesizerPool)
         voices = list(synth.synthesizers.values()) if pool else [synth]
+        backups = [entry.provider for entries in synth.fallbacks.values() for entry in entries] if pool else []
         handled = all(
             getattr(v, "expressive_tags", False) is True and hasattr(v, "expression_capabilities") for v in voices
+        ) and all(
+            # elevenlabs is a factory over its two streaming voices, which both take tags
+            provider == SynthesizerProvider.ELEVENLABS.value
+            or hasattr(SUPPORTED_SYNTHESIZER_MODELS.get(provider), "expression_capabilities")
+            for provider in backups
         )
         if not (self.expressive_tags and self._is_conversation_task() and handled):
             return notes

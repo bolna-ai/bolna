@@ -118,6 +118,7 @@ SOUND_WORDS = frozenset(
         "laugh", "laughs", "laughing", "laughter", "chuckle", "chuckles", "giggle", "giggles", "giggling", "sigh",
         "sighs", "sighing", "exhales", "inhales", "gasps", "gasp", "clears throat", "cough", "coughs", "sobbing",
         "sniffs", "breath", "breathes", "wheezing", "snorts", "gulps", "swallows", "applause", "clapping", "woo",
+        "gunshot", "explosion",
         "laughs harder", "starts laughing", "laughing hysterically", "stifling laughter", "cracking up",
         "exhales sharply", "inhales deeply",
     }
@@ -144,7 +145,11 @@ def is_expressive_word(text):
     phrase = " ".join(text.lower().split())
     if re.search(r"\d", phrase):
         return False  # "[Happy 2025]", "[Calm 2.0]": a name with a number is text, whatever its words
-    if phrase in EXPRESSIVE_WORDS or phrase.endswith(" accent"):
+    if phrase.endswith(" accent"):
+        return True
+    if text.strip()[:1].isupper():
+        return False  # "[Calm] app", "[Trust] fund": provider tags are lowercase, so a capitalised bracket is a name
+    if phrase in EXPRESSIVE_WORDS:
         return True
     words = re.findall(r"[a-z']+", phrase)
     return any(w in _TAG_TOKENS for w in words) and all(w in _TAG_TOKENS or w in _JOINERS for w in words)
@@ -194,27 +199,42 @@ _RULES = re.compile(
     r"|(?P<otp>(?<![\w.,])\d{4,6}(?![\w]|[.,]\d))"
 )
 _OTP_CONTEXT = re.compile(r"\b(?:otp|code|pin|password|passcode)\b|ओटीपी|कोड|पिन|पासवर्ड", re.IGNORECASE)
+# A code is spelled only when a word just before it names it: "booking BK48217", but "take NH-48" is said as written.
+_CODE_CONTEXT = re.compile(
+    r"\b(?:booking|reference|ref|pnr|pan|order|ticket|id|application|confirmation|tracking|policy|account|invoice"
+    r"|registration|complaint|case|transaction|vehicle|code)\b|बुकिंग|रेफरेंस|ऑर्डर|टिकट|आईडी|पीएनआर|आवेदन|शिकायत",
+    re.IGNORECASE,
+)
+_CONTEXT_WORDS = 3
+
+
+def last_words(text, before=""):
+    """The last few words of `before` followed by `text`: what the rules read in front of a code or number."""
+    return " ".join(f"{before} {text}".split()[-_CONTEXT_WORDS:])
 
 
 def _is_reference(code):
-    """A reference like BK48217 has a long number or mixes letters and digits; SAVE10 or FESTIVE100 is a word and a
-    short number, said as such."""
+    """A reference like BK48217 or ABCDE1234F has a long number or mixes letters and digits; SAVE10, FESTIVE100 or
+    NEWYEAR2026 is a word and a number, said as such."""
     return (
         re.fullmatch(_CODE, code) is not None
         and sum(c.isdigit() for c in code) >= 2
-        and not re.search(r"[A-Z]{5}", code)
+        and not re.fullmatch(r"[A-Z]{5,}\d+", code)
         and not re.fullmatch(r"[A-Z]+\d{1,3}", code)
     )
 
 
-def _rule_spans(text):
-    """Words(…) segments of plain text, with codes marked for spelling and phone numbers and OTPs for slowing."""
+def _rule_spans(text, before=""):
+    """Words(…) segments of plain text, with codes marked for spelling and phone numbers and OTPs for slowing.
+
+    before: the words just ahead of the text, which may name a code or OTP at its start."""
     out, pos = [], 0
     for m in _RULES.finditer(text):
+        context = last_words(text[: m.start()], before)
         code = m["id"]
-        if code and not _is_reference(code):
+        if code and not (_is_reference(code) and _CODE_CONTEXT.search(context)):
             continue
-        if m["otp"] and not _OTP_CONTEXT.search(" ".join(text[: m.start()].split()[-3:])):
+        if m["otp"] and not _OTP_CONTEXT.search(context):
             continue
         if m.start() > pos:
             out.append(Words(text[pos : m.start()]))
@@ -225,7 +245,7 @@ def _rule_spans(text):
     return out
 
 
-def apply_rules(segments):
+def apply_rules(segments, before=""):
     """The segments with the rules applied to plain text; text inside a tag is left as the tag wrote it, except a
     reference the LLM slowed, which is spelled: LLMs slow codes they're told to leave alone."""
     out, in_spell = [], False
@@ -235,7 +255,9 @@ def apply_rules(segments):
         if isinstance(s, Words) and s.delivery == "slow" and _is_reference(s.text.strip()):
             s = Words(s.text.strip(), "spell")
         plain = isinstance(s, Words) and s.delivery is None and not in_spell
-        out.extend(_rule_spans(s.text) if plain else [s])
+        out.extend(_rule_spans(s.text, before) if plain else [s])
+        if isinstance(s, Words):
+            before = last_words(s.text, before)
     return out
 
 
@@ -258,17 +280,25 @@ def ends_with_pause(segments, before=False):
 
 
 def segments(
-    text, caps, language=None, pauses_left=MAX_PAUSES_PER_REPLY, rules=False, after_pause=False, end_of_reply=False
+    text,
+    caps,
+    language=None,
+    pauses_left=MAX_PAUSES_PER_REPLY,
+    rules=False,
+    after_pause=False,
+    end_of_reply=False,
+    before="",
 ):
     """The text's segments a voice with these capabilities can perform; its words are always kept.
 
-    after_pause: the text continues a reply whose last piece ended on a pause. end_of_reply: the text ends the reply."""
+    after_pause: the text continues a reply whose last piece ended on a pause. end_of_reply: the text ends the reply.
+    before: the reply's words just ahead of the text, for the rules."""
     kept = []
     mood_ok = caps.mood_languages is None or (language or "").split("-")[0] in caps.mood_languages
     parsed = parse(text)
-    for s in apply_rules(parsed) if rules else parsed:
-        if isinstance(s, RawTag) and s.xml_name == "break" and "break" not in caps.raw_xml and caps.pause_ms:
-            s = Pause(_break_ms(s.text))  # the voice pauses with a tag of its own
+    for s in apply_rules(parsed, before) if rules else parsed:
+        if isinstance(s, RawTag) and s.xml_name == "break" and caps.pause_ms:
+            s = Pause(_break_ms(s.text))  # a written <break> gets a pause's limits: clamped, counted, never doubled
         if isinstance(s, Words):
             supported = s.delivery is None or s.delivery in caps.deliveries
             if s.delivery == "spell" and not _SPELLABLE.fullmatch(s.text):
@@ -383,8 +413,10 @@ def remove_tags(text, brackets=False):
 
 
 def has_tags(text):
-    """Whether the voice would get anything other than the plain words: a tag, or a code or number the rules mark."""
-    return any(not isinstance(s, Words) or s.delivery for s in apply_rules(parse(text)))
+    """Whether the voice would get anything other than the plain words: a tag, even one that never closes, or a code
+    or number the rules mark."""
+    unfinished = split_unfinished(text, final=True)[0] != text
+    return unfinished or any(not isinstance(s, Words) or s.delivery for s in apply_rules(parse(text)))
 
 
 def _spelled(text):
@@ -491,7 +523,8 @@ def prompt_guide(caps):
     if "slow" in caps.deliveries:
         lines.append(
             "Wrap a number, amount or date the caller must note down in <<slow: …>>. "
-            "Write codes and IDs as they are; they are spelled out automatically."
+            "A code or ID after a word like booking, reference, PNR or order is spelled out automatically; wrap any "
+            "other code the caller must note down in <<spell: …>>."
         )
     if {"loud", "soft"} <= caps.deliveries:
         lines.append("Wrap something to celebrate in <<loud: …>>, and something private or secret in <<soft: …>>.")
@@ -541,7 +574,7 @@ _CARTESIA_TONES = {"warm": "content"}  # a guide tone Cartesia has no emotion of
 
 # Every tag each current model's provider documents. Deprecated, sunset and unknown models get words only.
 _CARTESIA = Capabilities(
-    pause_ms=(100, 30_000),
+    pause_ms=(100, 3000),  # Cartesia takes up to 30 s, but a longer silence sounds like a dropped call
     deliveries=frozenset({"slow", "fast", "loud", "soft", "spell"}),
     moods=CARTESIA_EMOTIONS | frozenset(_CARTESIA_TONES),
     sounds=frozenset({"laugh"}),
@@ -550,9 +583,7 @@ _CARTESIA = Capabilities(
     drops_brackets=True,
     phonemes=True,
 )
-_ELEVEN_SSML = Capabilities(
-    pause_ms=(100, 3000), deliveries=frozenset({"spell"}), raw_xml=frozenset({"break"}), drops_brackets=True
-)
+_ELEVEN_SSML = Capabilities(pause_ms=(100, 3000), deliveries=frozenset({"spell"}), raw_xml=frozenset({"break"}))
 _ELEVEN_AUDIO = Capabilities(
     pause_ms=(100, 3000),
     deliveries=frozenset({"spell", "slow", "fast", "loud", "soft", "stress"}),

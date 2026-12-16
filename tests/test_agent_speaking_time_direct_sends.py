@@ -67,6 +67,7 @@ def speaking_task_manager(output_provider="plivo"):
     tm.sampling_rate = 8000
     tm.should_record = False
     tm.synthesizer_provider = "elevenlabs"
+    tm.expressive_tags = False
     return tm
 
 

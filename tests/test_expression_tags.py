@@ -112,14 +112,14 @@ ELEVEN_V3_V4 = ("eleven_v3", "eleven_v3_conversational", "eleven_v4", "eleven_v4
 def test_current_models_get_every_tag_their_provider_documents():
     for model in CARTESIA_MODELS:
         sonic = tags.capabilities_for("cartesia", model)
-        assert sonic.pause_ms == (100, 30000) and {"slow", "fast", "loud", "soft", "spell"} <= sonic.deliveries
+        assert sonic.pause_ms == (100, 3000) and {"slow", "fast", "loud", "soft", "spell"} <= sonic.deliveries
         assert {"break", "speed", "volume", "emotion", "spell"} <= sonic.raw_xml and sonic.phonemes
         assert tags.CARTESIA_EMOTIONS <= sonic.moods and sonic.sounds == {"laugh"} and sonic.drops_brackets
         assert sonic.mood_languages is None, model  # every language, whatever the provider's docs say
     assert len(tags.CARTESIA_EMOTIONS) == 58
     for model in ("eleven_flash_v2_5", "eleven_multilingual_v2"):
         ssml = tags.capabilities_for("elevenlabs", model)
-        assert ssml.raw_xml == {"break"} and ssml.drops_brackets and not ssml.moods and not ssml.raw_brackets
+        assert ssml.raw_xml == {"break"} and not ssml.drops_brackets and not ssml.moods and not ssml.raw_brackets
     assert tags.capabilities_for("elevenlabs", "eleven_flash_v2").raw_xml == {"break", "phoneme"}
     for model in ELEVEN_V3_V4:
         audio = tags.capabilities_for("elevenlabs", model)
@@ -207,12 +207,16 @@ def test_phoneme_is_kept_on_flash_v2_and_elsewhere_its_word_is_spoken():
     )
 
 
-def test_elevenlabs_v2_models_never_read_a_bracketed_tag_aloud():
-    flash = tags.capabilities_for("elevenlabs", "eleven_flash_v2_5")
-    assert (
-        tags.words_only(tags.segments("[gunshot] Hi [Gold] there [laughs] [2nd floor]", flash))
-        == " Hi there [2nd floor]"
-    )
+def test_elevenlabs_v2_models_drop_bracketed_tags_but_say_bracketed_words():
+    for model in ("eleven_flash_v2_5", "eleven_multilingual_v2"):
+        ssml = tags.capabilities_for("elevenlabs", model)
+        assert (
+            tags.words_only(tags.segments("[gunshot] Hi [Gold] there [laughs] [2nd floor]", ssml))
+            == " Hi Gold there [2nd floor]"
+        ), model
+        # As the voice says it with the setting off.
+        plans = tags.segments("Pick the [Gold] plan or [Silver] plan.", ssml)
+        assert tags.format_eleven_ssml(plans) == "Pick the Gold plan or Silver plan.", model
 
 
 def test_a_span_written_with_single_brackets_keeps_its_words():
@@ -261,7 +265,7 @@ def test_a_malformed_tag_or_a_bracketed_word_keeps_its_words():
 
 
 def test_a_bracketed_tag_word_is_removed_but_other_bracketed_words_are_kept():
-    text = "[warmly] Hello [laughs] ok [Gold] [Short Pause] fine [French accent] hi [Silver]."
+    text = "[warmly] Hello [laughs] ok [Gold] [short pause] fine [French accent] hi [Silver]."
     assert tags.words_only(tags.segments(text, tags.NO_TAGS)) == " Hello ok Gold fine hi Silver."
 
 
@@ -276,7 +280,8 @@ def test_delivery_directions_agents_write_are_tags_however_they_are_combined():
 def test_the_providers_documented_tags_are_tag_words():
     documented = (
         "laughs harder, wheezing, whispers, sighs, exhales, sarcastic, mischievously, applause, clears throat, "
-        "inhales deeply, annoyed, appalled, deadpan, sheepishly, content, serene, melancholic, skeptical, determined"
+        "inhales deeply, annoyed, appalled, deadpan, sheepishly, content, serene, melancholic, skeptical, determined, "
+        "gunshot, explosion"
     )
     assert all(tags.is_expressive_word(word) for word in documented.split(", "))
 
@@ -304,7 +309,10 @@ def test_a_raw_break_is_a_pause_on_a_voice_that_pauses_another_way():
 
 
 def test_rules_spell_ids_and_slow_phone_numbers_and_otps():
-    text = "Booking BK48217 is done. Car KA01AB1234. Call 9876543210 or +919876543210. Your OTP is 482913. आपका ओटीपी 4829 है।"
+    text = (
+        "Booking BK48217 is done. Vehicle number KA01AB1234. Call 9876543210 or +919876543210. Your OTP is 482913. "
+        "आपका ओटीपी 4829 है।"
+    )
     kept = tags.segments(text, tags.capabilities_for("cartesia", "sonic-3.6"), rules=True)
     marked = {(s.text, s.delivery) for s in kept if isinstance(s, tags.Words) and s.delivery}
     assert marked == {
@@ -416,7 +424,7 @@ def test_the_guide_leaves_codes_to_the_spelling_rule():
         guide = tags.prompt_guide(tags.capabilities_for(provider, model))
         slow_line = next(line for line in guide.splitlines() if "<<slow: …>>" in line)
         assert "code" not in slow_line.split("<<slow: …>>")[0], model
-        assert "codes and IDs as they are" in slow_line, model
+        assert "is spelled out automatically" in slow_line and "<<spell: …>>" in slow_line, model
         assert not re.search(r"<<slow:\s*[A-Z0-9 -]+>>", guide), model  # no example slows a code either
     assert tags.segments("Your reference is BK48217.", tags.capabilities_for("cartesia", "sonic-3.6"), rules=True)[
         1
@@ -515,7 +523,7 @@ def test_a_bracketed_name_with_a_number_keeps_its_words():
     assert tags.remove_tags("Use code [Happy 2025] today. Plan [Calm 2.0] is live.") == (
         "Use code Happy 2025 today. Plan Calm 2.0 is live."
     )
-    assert tags.remove_tags("[warmly] Hi [Short Pause] there.") == "Hi there."
+    assert tags.remove_tags("[warmly] Hi [short pause] there.") == "Hi there."
 
 
 def test_a_voice_text_log_row_has_the_same_columns_as_a_text_to_speech_row():
@@ -559,3 +567,49 @@ def test_the_guide_offers_more_expression_where_the_voice_has_it():
 def test_the_guide_keeps_tones_for_their_moments():
     guide = tags.prompt_guide(tags.capabilities_for("elevenlabs", "eleven_v4_turbo"))
     assert "most replies need none" in guide
+
+
+def test_a_written_break_gets_the_same_limits_as_a_pause():
+    text = 'Hi [[pause 400]] <break time="1s"/> there <break time="45s"/> ok'
+    sonic = tags.capabilities_for("cartesia", "sonic-3.6")
+    assert (
+        tags.format_cartesia(tags.segments(text, sonic)) == 'Hi <break time="400ms"/> there <break time="3000ms"/> ok'
+    )
+    flash = tags.segments(text, tags.capabilities_for("elevenlabs", "eleven_flash_v2_5"))
+    assert tags.format_eleven_ssml(flash) == 'Hi <break time="0.4s" /> there <break time="3.0s" /> ok'
+    many = " ".join(f'step {i} <break time="1s"/>' for i in range(6))
+    assert sum(isinstance(s, tags.Pause) for s in tags.segments(many, sonic)) == tags.MAX_PAUSES_PER_REPLY
+
+
+def test_codes_are_spelled_only_after_a_word_that_names_them():
+    sonic = tags.capabilities_for("cartesia", "sonic-3.6")
+
+    def spelled(text):
+        kept = tags.segments(text, sonic, rules=True)
+        return [s.text for s in kept if isinstance(s, tags.Words) and s.delivery == "spell"]
+
+    for code in ("NH-48", "A320-200", "ISO-9001", "HTTP-404", "FY2025-26", "RTX4090"):
+        assert spelled(f"Take {code} to get there.") == [], code
+    assert spelled("Your PAN is ABCDE1234F.") == ["ABCDE1234F"]
+    assert spelled("Your booking reference is BK48217.") == ["BK48217"]
+    assert spelled("आपका बुकिंग आईडी BK48217 है।") == ["BK48217"]
+    assert spelled("Use code NEWYEAR2026 or SAVE10 today.") == []  # a word and a number is said, not spelled
+
+
+def test_the_words_before_a_code_can_come_from_the_previous_piece():
+    sonic = tags.capabilities_for("cartesia", "sonic-3.6")
+    kept = tags.segments("BK48217, please note it.", sonic, rules=True, before="Your booking reference is")
+    assert kept[0] == tags.Words("BK48217", "spell")
+    assert tags.segments("482913.", sonic, rules=True, before="Your OTP is")[0] == tags.Words("482913", "slow")
+    assert tags.last_words("is BK48217, please note it.", "Your booking reference") == "please note it."
+
+
+def test_a_capitalised_bracket_is_a_name_and_keeps_its_words():
+    text = "Try [Calm] app, a [Trust] fund, the [Patient] portal or [Bright Smile] dental."
+    assert tags.remove_tags(text) == "Try Calm app, a Trust fund, the Patient portal or Bright Smile dental."
+    assert tags.remove_tags("[calm] Hi [British accent] there.") == "Hi there."  # tags and accents still go
+
+
+def test_has_tags_sees_a_tag_that_never_closes():
+    assert tags.has_tags("Hello [[pause") and tags.has_tags("Thanks <<warm")
+    assert not tags.has_tags("Hello there, press [1] now.")

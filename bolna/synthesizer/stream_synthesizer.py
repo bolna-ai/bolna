@@ -78,6 +78,7 @@ class StreamSynthesizer(BaseSynthesizer):
         self.expressive_tags = bool(kwargs.get("expressive_tags"))
         self._held_tag = ("", None)
         self._pause_budget = (None, expression_tags.MAX_PAUSES_PER_REPLY, False)  # (reply, pauses left, after a pause)
+        self._reply_words = (None, "")  # (reply, its last words): what names a code at the start of the next piece
 
     # ------------------------------------------------------------------
     # Subclass hooks (override these)
@@ -218,6 +219,7 @@ class StreamSynthesizer(BaseSynthesizer):
         last_piece = end_of_stream or sequence_id == -1
         ready, held = expression_tags.split_unfinished(text, final=last_piece)
         self._held_tag = (held, sequence_id)
+        before = self._reply_words[1] if self._reply_words[0] == reply else ""
         kept = expression_tags.segments(
             ready,
             self.expression_capabilities(),
@@ -226,10 +228,13 @@ class StreamSynthesizer(BaseSynthesizer):
             rules=True,
             after_pause=after_pause,
             end_of_reply=last_piece,
+            before=before,
         )
         pauses_left -= sum(isinstance(s, expression_tags.Pause) for s in kept)
         self._pause_budget = (reply, pauses_left, expression_tags.ends_with_pause(kept, after_pause))
-        return self._format_tags(kept), expression_tags.words_only(kept)
+        spoken = expression_tags.words_only(kept)
+        self._reply_words = (reply, expression_tags.last_words(spoken, before))
+        return self._format_tags(kept), spoken
 
     def _log_voice_text(self, text, meta_info):
         """The piece in this voice's own tags, as sent to it, for the call's execution log."""

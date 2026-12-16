@@ -7,6 +7,7 @@ import pytest
 
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.helpers import tts_clips
+from bolna.helpers.fallbacks import FallbackEntry
 from bolna.helpers.utils import tts_voice_identity
 from bolna.synthesizer.elevenlabs_synthesizer import ElevenlabsSynthesizer, ElevenlabsV3Synthesizer
 from bolna.synthesizer.sarvam_synthesizer import SarvamSynthesizer
@@ -110,6 +111,21 @@ def test_no_guide_when_a_language_voice_would_speak_tags_aloud():
     assert _tm(True, pool)._TaskManager__with_expressive_tags_note("") == ""
 
 
+def test_no_guide_when_a_backup_voice_would_speak_tags_aloud():
+    def guide(*backups):
+        entries = [FallbackEntry(provider, model, MagicMock()) for provider, model in backups]
+        v4 = _voice(ElevenlabsV3Synthesizer, "eleven_v4_turbo")
+        pool = SynthesizerPool(
+            synthesizers={"en": v4}, active_label="en", multilingual_config={}, fallbacks={"en": entries}
+        )
+        return _tm(True, pool)._TaskManager__with_expressive_tags_note("")
+
+    # Azure, Polly, OpenAI and the TTS endpoints built on it have no tag step; a failover keeps the guide's tags coming.
+    for backup in (("azuretts", None), ("polly", None), ("openai", "tts-1"), ("custom", None), ("bolna", "v1")):
+        assert guide(("cartesia", "sonic-3.6"), backup) == "", backup
+    assert "<<warm>>" in guide(("cartesia", "sonic-3.6"), ("elevenlabs", "eleven_flash_v2_5"), ("sarvam", "bulbul:v3"))
+
+
 def test_a_replayed_reply_is_billed_for_its_spoken_words_only():
     assert _tm(True)._TaskManager__billed_characters(REPLY) == len(
         "Sorry for the wait. Your booking BK4821 is confirmed."
@@ -151,7 +167,7 @@ def test_the_transcript_drops_bracketed_tags_on_a_voice_that_treats_brackets_as_
     hindi = SarvamSynthesizer(
         model="bulbul:v3", voice_id="v", language="hi-IN", synthesizer_key="k", task_manager_instance=MagicMock()
     )
-    assert _tm(True, hindi)._TaskManager__output_messages(history)[-1]["content"] == "gunshot Hello Gold."
+    assert _tm(True, hindi)._TaskManager__output_messages(history)[-1]["content"] == "Hello Gold."
 
 
 def test_a_language_pool_keeps_bracketed_words_a_voice_of_the_call_spoke():

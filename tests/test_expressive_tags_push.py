@@ -76,9 +76,9 @@ async def test_a_new_turn_drops_a_half_tag_held_from_the_last_one():
 
 
 async def test_with_the_setting_on_a_provider_tag_the_voice_performs_is_kept():
-    pieces = ['Hi <break time="1s"/> there [[pause 400]] ok']
+    pieces = ['Hi <speed ratio="0.9"/> there [[pause 400]] ok']
     assert await _sent(_voice("cartesia", expressive_tags=True), pieces) == [
-        'Hi <break time="1s"/> there <break time="400ms"/> ok '
+        'Hi <speed ratio="0.9"/> there <break time="400ms"/> ok '
     ]
 
 
@@ -132,7 +132,7 @@ async def test_a_tag_the_llm_cut_comes_back_whole_at_every_allowed_buffer_size(b
     text = 'Hi there <break time="1s"/> ok ^^ज़रूर^^ <speed ratio="0.8"/> fine'
     synth = _voice("cartesia", expressive_tags=True, buffer_size=buffer_size)
     sent = " ".join(await _sent(synth, _wrapper_pieces(text, buffer_size)))
-    assert '<break time="1s"/>' in sent and '<speed ratio="0.8"/>' in sent and "ज़रूर" in sent
+    assert '<break time="1000ms"/>' in sent and '<speed ratio="0.8"/>' in sent and "ज़रूर" in sent
 
 
 async def test_every_canned_message_gets_its_own_pause_budget():
@@ -167,7 +167,14 @@ def test_elevenlabs_v2_5_parses_ssml_only_with_the_setting_on():
     assert on.ws_url.endswith("&enable_ssml_parsing=true")
 
 
-def test_every_language_voice_gets_the_agents_setting(monkeypatch):
+LANGUAGES = {
+    "en": {"provider": "cartesia", "provider_config": {"voice": "v", "voice_id": "v"}},
+    "hi": {"provider": "sarvam", "provider_config": {"voice": "v", "voice_id": "v"}},
+}
+
+
+def _setup(monkeypatch, synthesizer):
+    """The call's voice setup run on this synthesizer config: (the voice classes it built, the manager)."""
     voices = {"cartesia": MagicMock(), "sarvam": MagicMock()}
     monkeypatch.setattr(tmmod, "SynthesizerPool", MagicMock())
     monkeypatch.setattr(tmmod, "SUPPORTED_SYNTHESIZER_MODELS", voices)
@@ -183,21 +190,36 @@ def test_every_language_voice_gets_the_agents_setting(monkeypatch):
     tm.task_config = {
         "tools_config": {
             "transcriber": {"provider": "deepgram", "language": "en"},
-            "synthesizer": {
-                "provider": "cartesia",
-                "expressive_tags": True,
-                "multilingual": {
-                    "en": {"provider": "cartesia", "provider_config": {"voice": "v", "voice_id": "v"}},
-                    "hi": {"provider": "sarvam", "provider_config": {"voice": "v", "voice_id": "v"}},
-                },
-            },
+            "synthesizer": synthesizer,
             "output": {"provider": "plivo"},
             "llm_agent": None,
         }
     }
     tmmod.TaskManager._TaskManager__setup_synthesizer.__get__(tm, tmmod.TaskManager)()
+    return voices, tm
+
+
+def test_every_language_voice_gets_the_agents_setting(monkeypatch):
+    voices, _ = _setup(monkeypatch, {"provider": "cartesia", "expressive_tags": True, "multilingual": LANGUAGES})
     assert voices["cartesia"].call_args.kwargs["expressive_tags"] is True
     assert voices["sarvam"].call_args.kwargs["expressive_tags"] is True
+
+
+def test_tags_stay_off_below_the_smallest_buffer_even_without_the_save_check(monkeypatch):
+    # A language's own voice never goes through the save check, and the LLM cuts at the starting language's buffer.
+    small_start = {**LANGUAGES, "en": {**LANGUAGES["en"], "buffer_size": 10}}
+    synthesizer = {"provider": "cartesia", "expressive_tags": True, "buffer_size": 40, "multilingual": small_start}
+    voices, tm = _setup(monkeypatch, synthesizer)
+    assert tm.expressive_tags is False
+    assert voices["cartesia"].call_args.kwargs["expressive_tags"] is False
+    assert voices["sarvam"].call_args.kwargs["expressive_tags"] is False
+
+
+async def test_a_code_is_spelled_when_the_word_naming_it_ended_the_last_piece():
+    named = await _sent(_voice("cartesia", expressive_tags=True), ["Your booking reference is", "BK48217, note it."])
+    assert "<spell>BK48217</spell>" in named[-1]
+    unnamed = await _sent(_voice("cartesia", expressive_tags=True), ["Take NH-48 to reach", "the airport."])
+    assert "<spell>" not in " ".join(unnamed)
 
 
 async def test_after_a_language_switch_the_new_voice_never_speaks_a_tag():
@@ -209,7 +231,7 @@ async def test_after_a_language_switch_the_new_voice_never_speaks_a_tag():
     pool.active_label = "hi"  # the language switch
     await pool.push({"data": reply, "meta_info": {"sequence_id": 2, "end_of_llm_stream": True}})
     await hindi.sender_task
-    assert english.sender.await_args.args[0] == '<emotion value="content"/> Hi there <break time="1s"/> friend. '
+    assert english.sender.await_args.args[0] == '<emotion value="content"/> Hi there <break time="1000ms"/> friend. '
     assert hindi.sender.await_args.args[0] == " Hi there friend."
 
 
