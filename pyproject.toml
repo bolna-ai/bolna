@@ -22,6 +22,7 @@ requires-python = ">=3.10"
 
 [project.optional-dependencies]
 dev = ["pip-tools", "pre-commit", "pytest", "pytest-asyncio", "ruff"]
+otel = ["opentelemetry-sdk>=1.20", "opentelemetry-exporter-otlp-proto-http>=1.20"]
 
 [tool.pytest.ini_options]
 # Coroutine tests need no @pytest.mark.asyncio decorator.
