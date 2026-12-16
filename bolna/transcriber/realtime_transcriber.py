@@ -9,7 +9,7 @@ import time
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
-from bolna.enums import TelephonyProvider
+from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
@@ -27,6 +27,8 @@ SESSION_READY = ("transcription_session.updated", "session.updated")
 class RealtimeTranscriber(BaseTranscriber):
     CONNECT_TIMEOUT_S = 10.0
     STUCK_TURN_S = 4.0
+    # The server's end-of-turn silence when a session sets none; STUCK_TURN_S was sized for it.
+    SERVER_SILENCE_MS = 500
     EOS_DRAIN_S = 5.0
     # Read by task_manager: this transcriber starts speculative replies.
     eager_end_of_turn = True
@@ -53,6 +55,11 @@ class RealtimeTranscriber(BaseTranscriber):
         self.sampling_rate = int(sampling_rate)
         self.url = os.getenv("REALTIME_TRANSCRIBER_URL", "").replace("{model}", model)
         self.api_key = kwargs.get("transcriber_key") or os.getenv("REALTIME_TRANSCRIBER_KEY", "")
+        # Only the provider-specific setting: the generic `vad_threshold` defaults to 0.5 for every agent.
+        bolna_config = kwargs.get("bolna_config") or {}
+        self.vad_threshold = bolna_config.get("vad_threshold")
+        # Likewise only `bolna_config`: an agent's generic `endpointing` is tuned for other providers.
+        self.silence_duration_ms = bolna_config.get("silence_duration_ms")
         self.transcriber_output_queue = output_queue
         if telephony_provider in TelephonyProvider.telephony_values():
             self.encoding = "mulaw" if telephony_provider in TelephonyProvider.mulaw_values() else "linear16"
@@ -74,8 +81,13 @@ class RealtimeTranscriber(BaseTranscriber):
 
     def session_update(self) -> dict:
         audio_format = {"type": "audio/pcmu" if self.encoding == "mulaw" else "audio/pcm", "rate": self.sampling_rate}
-        # No silence_duration_ms: the server's evaluated end-of-turn silence applies, never an agent's endpointing.
         turn_detection = {"type": "server_vad", "eager_end_of_turn": self.eager_end_of_turn}
+        # Unset keeps the server's evaluated threshold and end-of-turn silence (500 ms); an agent's generic
+        # `endpointing` never changes them.
+        if self.vad_threshold is not None:
+            turn_detection["threshold"] = self.vad_threshold
+        if self.silence_duration_ms is not None:
+            turn_detection["silence_duration_ms"] = self.silence_duration_ms
         audio_input = {
             "format": audio_format,
             "transcription": {"model": self.model, "language": self.language},
@@ -142,6 +154,7 @@ class RealtimeTranscriber(BaseTranscriber):
             self.record_audio_frame(self._frame_seconds(len(data)), timestamp_ms())
             await ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(data).decode()}))
             self.count_audio_sent(len(data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+            self.observe_caller_frame(packet, self.encoding == "mulaw", time.time())
 
     def _audio_position_wall_s(self, position_s: float):
         """Wall time the audio at `position_s` was spoken: its frame's send time less the audio after it."""
@@ -161,6 +174,7 @@ class RealtimeTranscriber(BaseTranscriber):
                 "interims": [],
                 "start_ms": timestamp_ms(),
                 "stopped_at": None,
+                "speech_end_wall": None,
             }
         return self.items[item_id]
 
@@ -179,10 +193,20 @@ class RealtimeTranscriber(BaseTranscriber):
         if item["eager"] is not None and transcript != item["eager"]:
             packets.append(create_ws_data_packet({"type": "turn_resumed"}, self.meta_info))
         if not transcript:
+            if not item["text"]:
+                stopped_at = item["stopped_at"]
+                self.speech_without_transcript_events.append(
+                    {
+                        "start_epoch_ms": item["start_ms"],
+                        "end_epoch_ms": stopped_at * 1000 if stopped_at is not None else timestamp_ms(),
+                        "provider": TranscriberProvider.BOLNA.value,
+                    }
+                )
             packets.append(create_ws_data_packet({"type": "speech_ended"}, self.meta_info))
             return packets
         self._mark_last_interim_final(item)
         first_ms, last_ms = self.calculate_interim_to_final_latencies(item["interims"])
+        speech_end_stamp = self.stamp_caller_speech_end(item["start_ms"], provider_end_wall=item["speech_end_wall"])
         latency = {
             "turn_id": item["turn_id"],
             "sequence_id": item["turn_id"],
@@ -193,9 +217,8 @@ class RealtimeTranscriber(BaseTranscriber):
             "asr_turn_start_epoch_ms": item["start_ms"],
             "asr_finalized_epoch_ms": timestamp_ms(),
             "final_transcript": transcript,
+            **speech_end_stamp,
         }
-        if self.meta_info.get("user_stop_ts_wall"):
-            latency["user_speech_end_epoch_ms"] = self.meta_info["user_stop_ts_wall"] * 1000
         self._upsert_turn_latency(latency)
         data = {"type": "transcript", "content": transcript, "was_eager": transcript == item["eager"], **flags}
         packets.append(create_ws_data_packet(data, self.meta_info))
@@ -254,6 +277,7 @@ class RealtimeTranscriber(BaseTranscriber):
             # speech_end_ms (an extension) is where speech stopped; audio_end_ms includes the end padding.
             stopped_ms = event.get("speech_end_ms", event.get("audio_end_ms", 0))
             stopped_wall = self._audio_position_wall_s(stopped_ms / 1000)
+            item["speech_end_wall"] = stopped_wall
             if stopped_wall is not None:
                 self.meta_info["user_stop_ts_wall"] = stopped_wall
                 self.meta_info["user_stop_offset_ms"] = round((time.time() - stopped_wall) * 1000)
@@ -280,14 +304,21 @@ class RealtimeTranscriber(BaseTranscriber):
             for packet in self.handle_event(event):
                 yield packet
 
+    @property
+    def stuck_turn_s(self) -> float:
+        """How long a stopped turn may wait for the server's final. The clock starts at the eager end of turn, ~100 ms
+        into the silence, so a longer end-of-turn silence than the server's default gets that much more time."""
+        extra_ms = max(0, (self.silence_duration_ms or self.SERVER_SILENCE_MS) - self.SERVER_SILENCE_MS)
+        return self.STUCK_TURN_S + extra_ms / 1000
+
     async def _watch_turns(self):
         """Release a turn the server never settled, so a speculative reply never waits on it."""
         while True:
             await asyncio.sleep(0.25)
             now = time.time()
             for item_id, item in list(self.items.items()):
-                if item["stopped_at"] is not None and now - item["stopped_at"] > self.STUCK_TURN_S:
-                    logger.warning(f"Realtime turn {item['turn_id']} not settled after {self.STUCK_TURN_S}s")
+                if item["stopped_at"] is not None and now - item["stopped_at"] > self.stuck_turn_s:
+                    logger.warning(f"Realtime turn {item['turn_id']} not settled after {self.stuck_turn_s}s")
                     packets = []
                     if item["eager"] is not None:
                         packets.append(create_ws_data_packet({"type": "turn_resumed"}, self.meta_info))

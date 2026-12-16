@@ -13,12 +13,15 @@ from .stream_synthesizer import StreamSynthesizer
 from bolna.constants import CARTESIA_VOLUME_MAX, CARTESIA_VOLUME_MIN, CARTESIA_VOLUME_MODELS
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
+from bolna.helpers.utils import cartesia_supports_pronunciation_dict
 
 
 logger = configure_logger(__name__)
 
 
 class CartesiaSynthesizer(StreamSynthesizer):
+    one_shot_matches_stream = True
+
     def __init__(
         self,
         voice_id,
@@ -33,6 +36,7 @@ class CartesiaSynthesizer(StreamSynthesizer):
         caching=True,
         speed=1.0,
         volume=1.0,
+        pronunciation_dict_id=None,
         **kwargs,
     ):
         super().__init__(
@@ -50,6 +54,12 @@ class CartesiaSynthesizer(StreamSynthesizer):
         self.volume = float(volume)
         if not CARTESIA_VOLUME_MIN <= self.volume <= CARTESIA_VOLUME_MAX:
             raise ValueError(f"Cartesia volume must be between {CARTESIA_VOLUME_MIN} and {CARTESIA_VOLUME_MAX}")
+        self.pronunciation_dict_id = None
+        if pronunciation_dict_id:
+            if cartesia_supports_pronunciation_dict(model):
+                self.pronunciation_dict_id = pronunciation_dict_id
+            else:
+                logger.warning(f"Cartesia model {model} does not support pronunciation dictionaries; not sending one")
         self.use_mulaw = kwargs.get("use_mulaw", True)  # web/freeswitch pass False → raw PCM @sampling_rate
         self.stream = True
 
@@ -76,6 +86,10 @@ class CartesiaSynthesizer(StreamSynthesizer):
     def _get_audio_format(self):
         # WS always requests pcm_mulaw@8kHz (see form_payload)
         return "mulaw"
+
+    def _sender_text(self, text):
+        """Cartesia joins pieces exactly as sent, so restore the space dropped at each LLM cut."""
+        return self.with_cut_space(text)
 
     def _on_push(self, meta_info, text):
         """Fresh context_id on turn/sequence change or after the previous finalized. The handoff
@@ -108,7 +122,9 @@ class CartesiaSynthesizer(StreamSynthesizer):
                 self.context_ids_to_ignore.add(self.context_id)
                 interrupt_message = {"context_id": self.context_id, "cancel": True}
                 logger.info(f"handle_interruption: {interrupt_message}")
-                await self.websocket.send(json.dumps(interrupt_message))
+                # A socket still connecting has nothing to cancel; the ignore set above already drops this context.
+                if self._is_ws_connected():
+                    await self.websocket.send(json.dumps(interrupt_message))
                 self.context_id = None
                 # The interrupted context's end-of-stream is now dropped, so the
                 # next turn must be re-detected as new to clear stale queue entries.
@@ -140,6 +156,9 @@ class CartesiaSynthesizer(StreamSynthesizer):
             ),
             "generation_config": self._generation_config(),
         }
+        # Every message of a context must carry the same fields, the closing empty one included.
+        if self.pronunciation_dict_id:
+            payload["pronunciation_dict_id"] = self.pronunciation_dict_id
         if text:
             payload["continue"] = True
         return payload
@@ -217,6 +236,19 @@ class CartesiaSynthesizer(StreamSynthesizer):
                 response = await self.websocket.recv()
                 data = json.loads(response)
 
+                error = data.get("error")
+                if data.get("type") == "error" and self.pronunciation_dict_id and "pronunciation" in str(error).lower():
+                    # e.g. deleted after the save: later messages go without it, and this turn ends on the frame's done.
+                    logger.error(f"Cartesia rejected pronunciation dictionary {self.pronunciation_dict_id}: {error}")
+                    if self.task_manager_instance is not None:
+                        self.task_manager_instance.record_non_fatal_synthesizer_error(
+                            {
+                                "error_type": "pronunciation_dictionary_rejected",
+                                "error": error,
+                                "dictionaries": [self.pronunciation_dict_id],
+                            }
+                        )
+                    self.pronunciation_dict_id = None
                 if data.get("context_id") in self.context_ids_to_ignore:
                     continue
 
@@ -288,6 +320,14 @@ class CartesiaSynthesizer(StreamSynthesizer):
             output_format={"container": "raw", "encoding": "pcm_s16le", "sample_rate": int(sample_rate)},
         )
 
+    async def synthesize_telephony_clip(self, text):
+        """Raw mu-law 8000, matching the WS telephony leg; None on non-mulaw configs."""
+        if not self.use_mulaw:
+            return None
+        return await self._generate_http(
+            text, output_format={"container": "raw", "encoding": "pcm_mulaw", "sample_rate": 8000}
+        )
+
     async def _generate_http(self, text, output_format=None):
         payload = {
             "model_id": self.model,
@@ -297,6 +337,8 @@ class CartesiaSynthesizer(StreamSynthesizer):
             "language": self.language,
             "generation_config": self._generation_config(),
         }
+        if self.pronunciation_dict_id:
+            payload["pronunciation_dict_id"] = self.pronunciation_dict_id
         headers = {"X-API-Key": self.api_key, "Cartesia-Version": "2024-06-10"}
         async with aiohttp.ClientSession() as session:
             async with session.post(self.api_url, headers=headers, json=payload) as response:

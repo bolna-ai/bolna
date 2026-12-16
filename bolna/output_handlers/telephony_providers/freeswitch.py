@@ -164,7 +164,6 @@ class FreeSwitchOutputHandler(DefaultOutputHandler):
             is_final = bool(
                 (meta_info.get("end_of_llm_stream") and meta_info.get("end_of_synthesizer_stream"))
                 or meta_info.get("is_final_chunk_of_entire_response")
-                or (meta_info.get("sequence_id") == -1 and meta_info.get("end_of_llm_stream"))
             )
             has_audio = audio and len(audio) > 1 and audio != b"\x00\x00"
             if not has_audio and not is_final:
@@ -221,6 +220,7 @@ class FreeSwitchOutputHandler(DefaultOutputHandler):
                         "response_uid": meta_info.get("response_uid"),
                         "response_group_uid": meta_info.get("response_group_uid"),
                         "duration": (len(audio) / self.bytes_per_second) if has_audio else 0.0,
+                        "closing_pause_ms": meta_info.get("closing_pause_ms"),
                         "sent_ts": time.time(),
                     },
                 )

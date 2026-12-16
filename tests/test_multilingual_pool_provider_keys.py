@@ -22,6 +22,16 @@ def _mock_task_manager(kwargs, provider_api_keys):
     tm.kwargs = kwargs
     tm.provider_api_keys = provider_api_keys
     tm._TaskManager__pool_leg_kwargs = TaskManager._TaskManager__pool_leg_kwargs.__get__(tm, TaskManager)
+    tm.unhealthy_providers = {}
+    tm._TaskManager__start_on_healthy = TaskManager._TaskManager__start_on_healthy.__get__(tm, TaskManager)
+    tm._TaskManager__build_transcriber_leg = TaskManager._TaskManager__build_transcriber_leg.__get__(tm, TaskManager)
+    tm._TaskManager__transcriber_fallback_entries = TaskManager._TaskManager__transcriber_fallback_entries.__get__(
+        tm, TaskManager
+    )
+    tm._TaskManager__build_synthesizer_leg = TaskManager._TaskManager__build_synthesizer_leg.__get__(tm, TaskManager)
+    tm._TaskManager__synthesizer_fallback_entries = TaskManager._TaskManager__synthesizer_fallback_entries.__get__(
+        tm, TaskManager
+    )
     return tm
 
 
@@ -195,3 +205,18 @@ async def test_provider_key_map_is_captured_and_kept_out_of_the_kwargs_splat(mon
 
     assert tm.provider_api_keys == {"sarvam": "sarvam-byok"}
     assert "provider_api_keys" not in tm.kwargs
+
+
+def test_a_runtime_kwarg_wins_over_the_same_key_in_a_leg_config(monkeypatch):
+    # A saved per-language override may carry a key the server also passes at runtime.
+    calls = _setup_transcribers(
+        monkeypatch,
+        {
+            "en": {"provider": "deepgram", "model": "nova-3", "soniox_regions": ["eu"]},
+            "kn": {"provider": "sarvam", "model": "saaras:v3"},
+        },
+        kwargs={"soniox_regions": ["in", "eu"]},
+        provider_api_keys={},
+    )
+
+    assert calls["deepgram"]["soniox_regions"] == ["in", "eu"]

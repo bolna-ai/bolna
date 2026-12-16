@@ -8,6 +8,7 @@ Subclasses only need to implement a handful of provider-specific methods:
   - form_payload()         -> build the JSON payload for a text chunk (optional)
   - _get_audio_format()    -> return the meta_info 'format' string
   - _process_audio_chunk() -> transform raw audio before yielding (optional)
+  - _sender_text()         -> the text handed to sender() (optional)
 
 Everything else — push routing, latency tracking, first-chunk bookkeeping,
 monitor_connection, cleanup — lives here.
@@ -45,6 +46,8 @@ class StreamSynthesizer(BaseSynthesizer):
 
         # WebSocket state
         self.websocket = None
+        # Set whenever a fresh socket is assigned, so a sender waiting in _wait_for_ws wakes on the connect.
+        self.websocket_ready = asyncio.Event()
         self.sender_task = None
         self.conversation_ended = False
         self.connection_error = None
@@ -135,7 +138,12 @@ class StreamSynthesizer(BaseSynthesizer):
                 )
                 return
             logger.info(f"Waiting for {self.provider_name} WebSocket connection...")
-            await asyncio.sleep(poll_interval)
+            # Woken by the connect itself; the interval only bounds how stale the checks above can get.
+            self.websocket_ready.clear()
+            try:
+                await asyncio.wait_for(self.websocket_ready.wait(), timeout=poll_interval)
+            except asyncio.TimeoutError:
+                pass
 
     async def _send_json(self, payload):
         """Send a JSON payload over the WebSocket. Sets connection_error on failure."""
@@ -173,7 +181,9 @@ class StreamSynthesizer(BaseSynthesizer):
         self._on_push(meta_info, text)
 
         end_of_llm_stream = meta_info.get("end_of_llm_stream", False)
-        self.sender_task = asyncio.create_task(self.sender(text, meta_info.get("sequence_id"), end_of_llm_stream))
+        self.sender_task = asyncio.create_task(
+            self.sender(self._sender_text(text), meta_info.get("sequence_id"), end_of_llm_stream)
+        )
         self.text_queue.append(meta_info)
 
     def _stamp_turn_start(self, meta_info):
@@ -219,6 +229,10 @@ class StreamSynthesizer(BaseSynthesizer):
         """Provider-specific hook called during push before sender is created."""
         pass
 
+    def _sender_text(self, text):
+        """Provider-specific hook: the text handed to sender(). Unchanged by default."""
+        return text
+
     # ------------------------------------------------------------------
     # generate()  — the main audio-producing async generator
     # ------------------------------------------------------------------
@@ -258,7 +272,9 @@ class StreamSynthesizer(BaseSynthesizer):
             # Pop meta_info from the text_queue when available
             if self.text_queue:
                 self.meta_info = self.text_queue.popleft()
-                self._compute_first_result_latency()
+                # The end-of-stream marker is not audio, so it never stands in for the turn's first audio.
+                if audio != b"\x00":
+                    self._compute_first_result_latency()
 
             if self.meta_info is None:
                 self.meta_info = {}
@@ -324,7 +340,9 @@ class StreamSynthesizer(BaseSynthesizer):
                         "turn_id": self.current_turn_id,
                         "sequence_id": self.current_sequence_id,
                         "tts_start_ms": self.current_tts_start_ms,
-                        "first_result_latency_ms": round((self.current_turn_ttfb or 0) * 1000),
+                        "first_result_latency_ms": (
+                            round(self.current_turn_ttfb * 1000) if self.current_turn_ttfb is not None else None
+                        ),
                         "total_stream_duration_ms": round(total_stream_duration * 1000),
                         "characters": self.current_sequence_chars,
                         "message_category": self.current_message_category,
@@ -403,8 +421,19 @@ class StreamSynthesizer(BaseSynthesizer):
                         break
                 else:
                     self.websocket = result
+                    self.websocket_ready.set()
                     consecutive_failures = 0
             await asyncio.sleep(1)
+
+    async def close_connection(self):
+        """Close the socket without ending the synthesizer: a multilingual leg reopens it on a later switch."""
+        ws, self.websocket = self.websocket, None
+        if ws is None:
+            return
+        try:
+            await ws.close()
+        except Exception as e:
+            logger.info(f"Error closing idle {self.provider_name} WebSocket: {e}")
 
     # ------------------------------------------------------------------
     # cleanup() — cancel tasks and close WS

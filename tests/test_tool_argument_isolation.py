@@ -3,6 +3,7 @@
 HTTP coverage uses loopback and dummy credentials; no provider request is made.
 """
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -232,7 +233,7 @@ async def test_only_configured_endpoint_receives_credentials_and_arguments(
         _start_api_call_detail=MagicMock(return_value={}),
         _finalize_api_call_detail=MagicMock(),
         _spawn_followup_meta_info=lambda value: dict(value),
-        _TaskManager__do_llm_generation=AsyncMock(),
+        generate_followup=AsyncMock(),
     )
     await TaskManager._TaskManager__execute_function_call(tm, next_step="synthesizer", **payload.model_dump())
     expected = {key: args[key] for key in config["param"]}
@@ -246,10 +247,65 @@ async def test_only_configured_endpoint_receives_credentials_and_arguments(
     assert payload.arguments == args
     assert json.loads(history.get_copy()[-2]["tool_calls"][0]["function"]["arguments"]) == args
     assert tm._start_api_call_detail.call_args.kwargs["url"] == config["url"]
-    assert tm._TaskManager__do_llm_generation.await_args.args[1]["turn_id"] == META["turn_id"]
+    # The call record keeps the real call id even when the model sends an argument with that name.
+    assert tm._start_api_call_detail.call_args.kwargs["runtime_args"]["tool_call_id"] == payload.tool_call_id
+    assert tm.generate_followup.await_args.args[1]["turn_id"] == META["turn_id"]
     assert history.get_copy()[-1]["tool_call_id"] == payload.tool_call_id
     if graph:
         assert tm.context_data == tm.tools["llm_agent"].context_data == {"ok": True}
+
+
+async def test_call_records_keep_the_real_tool_call_id(tool_endpoints, monkeypatch):
+    monkeypatch.delenv("PRE_CALL_WEBHOOK_DISPATCH_URL", raising=False)
+    args, config = request_config(tool_endpoints, "markers", "POST")
+    payload = await build_payload("chat", config, args)
+    history = ConversationHistory()
+    history.append_user("save this")
+    hook_url = tool_endpoints.configured_url.replace("/configured", "/hook")
+    tm = SimpleNamespace(
+        run_id="local-test",
+        assistant_id="agent-1",
+        kwargs={
+            "api_tools": {
+                "tools_params": {
+                    TOOL: {
+                        "pre_call_webhook_url": hook_url,
+                        "pre_call_webhook_param": {"sent": {"$var": "tool_call_id"}},
+                    }
+                }
+            }
+        },
+        hangup_triggered=False,
+        conversation_ended=False,
+        conversation_config={},
+        conversation_history=history,
+        llm_config={"model": "offline"},
+        wait_for_current_message=AsyncMock(),
+        _caller_disconnected=lambda: False,
+        _TaskManager__is_graph_agent=lambda: False,
+        context_data={},
+        tools={"input": SimpleNamespace(io_provider="plivo")},
+        background_tasks=set(),
+        function_tool_api_call_details=[],
+        _extract_api_call_runtime_args=TaskManager._extract_api_call_runtime_args,
+        _sanitize_api_call_headers=TaskManager._sanitize_api_call_headers,
+        _finalize_api_call_detail=TaskManager._finalize_api_call_detail,
+        _spawn_followup_meta_info=lambda value: dict(value),
+        generate_followup=AsyncMock(),
+    )
+    for name in ("fire_pre_call_webhook", "_build_call_context", "_start_api_call_detail"):
+        setattr(tm, name, getattr(TaskManager, name).__get__(tm))
+    await TaskManager._TaskManager__execute_function_call(tm, next_step="synthesizer", **payload.model_dump())
+    await asyncio.gather(*list(tm.background_tasks))
+
+    assert payload.tool_call_id == "call-1"
+    records = {record["tool_name"]: record for record in tm.function_tool_api_call_details}
+    assert records[f"{TOOL}:pre_call_webhook"]["tool_call_id"] == "call-1"
+    assert records[TOOL]["tool_call_id"] == "call-1"
+    hook_posts = [entry for entry in tool_endpoints.received if entry[2] == "/hook"]
+    # The model's same-named argument still reaches the webhook as data.
+    assert [post[5]["sent"] for post in hook_posts] == [args["tool_call_id"]]
+    assert [entry[2] for entry in tool_endpoints.received].count("/configured") == 1
 
 
 @pytest.mark.parametrize("method", ["POST", "GET"])
@@ -291,6 +347,7 @@ async def test_builtin_consumers_read_the_argument_mapping(tool, args, monkeypat
         _enter_hangup_state=MagicMock(),
         _TaskManager__arm_end_call_teardown=MagicMock(),
         _hangup_cancelled=False,
+        _caller_disconnected=lambda: False,
         language="en",
         web_search_config={},
         hangup_triggered=False,
@@ -298,7 +355,7 @@ async def test_builtin_consumers_read_the_argument_mapping(tool, args, monkeypat
         conversation_config={},
         _run_web_search=AsyncMock(return_value="open at nine"),
         _spawn_followup_meta_info=lambda value: dict(value),
-        _TaskManager__do_llm_generation=AsyncMock(),
+        generate_followup=AsyncMock(),
     )
     log = MagicMock()
     monkeypatch.setattr("bolna.agent_manager.task_manager.convert_to_request_log", log)

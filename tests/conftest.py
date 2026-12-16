@@ -16,6 +16,7 @@ os.environ["AZURE_OPENAI_BASE_URL"] = "https://test-resource.openai.azure.com"
 os.environ["AZURE_OPENAI_API_KEY"] = "test-azure-key"
 
 import pytest  # noqa: E402
+from aiohttp import web
 from unittest.mock import AsyncMock, MagicMock
 
 from bolna.agent_manager.task_manager import TaskManager
@@ -53,6 +54,7 @@ def language_switch_tm(monkeypatch):
         # Corroboration is per-segment: prob and duration must describe the same utterance.
         pool.lid_buffer_segments.return_value = [{"lang": "mr", "prob": 0.9, "audio_s": 2.0}]
         pool.take_lid_transcript.return_value = ("mala samajla nahi", "mr")
+        pool.lid_utterance_pending.return_value = False
         synth = MagicMock(spec=SynthesizerPool)
         synth.labels = ["hi", "mr"]
         tm.tools = {"transcriber": pool, "synthesizer": synth, "input": MagicMock()}
@@ -74,6 +76,28 @@ def language_switch_tm(monkeypatch):
             attr = f"_TaskManager__{name}"
             setattr(tm, attr, getattr(TaskManager, attr).__get__(tm, TaskManager))
         tm._TaskManager__detector_corroborates = TaskManager._TaskManager__detector_corroborates
+        tm._TaskManager__detector_still_settling = TaskManager._TaskManager__detector_still_settling
         return tm
 
     return _build
+
+
+@pytest.fixture
+async def local_http_server():
+    """HTTP server on 127.0.0.1 answering "ok", or a 302 for a path under /redirect; yields its port and the
+    paths it was asked for."""
+    paths = []
+
+    async def handle(request):
+        paths.append(request.path)
+        if request.path.startswith("/redirect"):
+            return web.Response(status=302, headers={"Location": "/landed"})
+        return web.Response(text="ok")
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    yield runner.addresses[0][1], paths
+    await runner.cleanup()

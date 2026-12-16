@@ -126,6 +126,10 @@ class SonioxSynthesizer(StreamSynthesizer):
     def _get_audio_format(self):
         return "mulaw" if self.use_mulaw else "pcm"
 
+    def _sender_text(self, text):
+        """Soniox joins pieces exactly as sent, so restore the space dropped at each LLM cut."""
+        return self.with_cut_space(text)
+
     def _process_audio_chunk(self, chunk):
         # The wire format is already the target format — decoding base64 is the whole job.
         return chunk or None
@@ -143,9 +147,8 @@ class SonioxSynthesizer(StreamSynthesizer):
     # ------------------------------------------------------------------
 
     def _stream_config(self, stream_id):
-        """The first frame of a stream: credentials and render settings together."""
+        """The first frame of a stream: render settings (credentials ride in the connect-time header)."""
         config = {
-            "api_key": self.api_key,
             "stream_id": stream_id,
             "model": self.model,
             "language": self.language,
@@ -163,7 +166,11 @@ class SonioxSynthesizer(StreamSynthesizer):
         try:
             start = time.perf_counter()
             ws = await asyncio.wait_for(
-                websockets.connect(self.ws_url, ssl=get_ssl_context(self.ws_url)),
+                websockets.connect(
+                    self.ws_url,
+                    additional_headers={"Authorization": f"Bearer {self.api_key}"},
+                    ssl=get_ssl_context(self.ws_url),
+                ),
                 timeout=10.0,
             )
             elapsed = round((time.perf_counter() - start) * 1000)

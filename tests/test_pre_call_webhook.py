@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from bolna.agent_manager.task_manager import TaskManager
+from bolna.helpers.function_calling_helpers import SSRFError
 
 
 @pytest.fixture(autouse=True)
@@ -277,6 +278,42 @@ async def test_pre_call_webhook_dispatch_mode(monkeypatch):
     assert "provider" not in body  # common fields added by backend, not here
 
 
+async def test_pre_call_webhook_dispatch_sends_callback_token(monkeypatch):
+    monkeypatch.setenv("PRE_CALL_WEBHOOK_DISPATCH_URL", "https://ts.example/dispatch_pre_call_webhook")
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    me = _make_self()
+
+    with (
+        patch("bolna.agent_manager.task_manager.aiohttp.ClientSession", _FakeSession),
+        patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+    ):
+        TaskManager.fire_pre_call_webhook(me, "https://customer/notify", "custom_task_x", {}, {})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    sent = _FakeSession.last_post
+    assert sent["url"] == "https://ts.example/dispatch_pre_call_webhook"
+    assert sent["kwargs"]["headers"] == {"Authorization": "Bearer callback-secret"}
+
+
+async def test_pre_call_webhook_fallback_never_sends_callback_token(monkeypatch):
+    monkeypatch.delenv("PRE_CALL_WEBHOOK_DISPATCH_URL", raising=False)
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    me = _make_self()
+
+    with (
+        patch("bolna.agent_manager.task_manager.aiohttp.ClientSession", _FakeSession),
+        patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+    ):
+        TaskManager.fire_pre_call_webhook(me, "https://hook.example/notify", "custom_task_x", {}, {})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    sent = _FakeSession.last_post
+    assert sent["url"] == "https://hook.example/notify"
+    assert not sent["kwargs"].get("headers")
+
+
 async def test_pre_call_webhook_lazy_inits_background_tasks():
     """fire_pre_call_webhook must work even if __init__ never set background_tasks
     (regression guard: prod hit 'TaskManager has no attribute background_tasks' after a
@@ -311,6 +348,125 @@ async def test_pre_call_webhook_swallows_errors():
         TaskManager.fire_pre_call_webhook(me, "https://hook.example/notify", "custom_task_x", {}, {})
         await asyncio.sleep(0)
         await asyncio.sleep(0)
+
+
+async def _fire_and_wait(me, webhook_url):
+    with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+        TaskManager.fire_pre_call_webhook(me, webhook_url, "custom_task_x", {}, {})
+        await asyncio.gather(*list(me.background_tasks))
+
+
+async def test_pre_call_webhook_refuses_internal_address(local_http_server):
+    """The customer URL is dialed through the guarded connector, so an internal address is refused
+    even when the pre-flight check passes."""
+    port, paths = local_http_server
+    me = _make_self()
+
+    await _fire_and_wait(me, f"http://localhost:{port}/hook")
+
+    assert paths == []
+    assert "blocked by outbound URL policy" in me.function_tool_api_call_details[0]["error"]
+
+
+async def test_pre_call_webhook_blocked_detail_hides_resolved_address():
+    """The recorded detail reaches the customer, so a blocked URL must not name the address it resolved to."""
+    me = _make_self()
+
+    async def blocked(url):
+        raise SSRFError("Blocked request to non-public address 10.1.2.3 (resolved from internal.example)")
+
+    with patch("bolna.agent_manager.task_manager.validate_outbound_url", blocked):
+        await _fire_and_wait(me, "http://internal.example/hook")
+
+    assert me.function_tool_api_call_details[0]["error"] == "blocked by outbound URL policy"
+
+
+async def test_pre_call_webhook_dispatch_url_may_be_internal(monkeypatch, local_http_server):
+    port, paths = local_http_server
+    monkeypatch.setenv("PRE_CALL_WEBHOOK_DISPATCH_URL", f"http://127.0.0.1:{port}/dispatch")
+    me = _make_self()
+
+    await _fire_and_wait(me, "https://customer.example/notify")
+
+    assert paths == ["/dispatch"]
+
+
+def _make_transfer_post_self():
+    """Stand-in that drives _execute_transfer_call_webhook through the real POST."""
+    inp = MagicMock()
+    inp.io_provider = "plivo"
+    inp.get_call_sid = MagicMock(return_value="call-abc")
+    inp.is_audio_being_played_to_user = MagicMock(return_value=False)
+    me = _make_self()
+    me.tools = {"input": inp}
+    me.transfer_call_params = None
+    me.transfer_call_events = []
+    me.conversation_start_init_ts = 0
+    me._finalize_api_call_detail = MagicMock()
+    me._extract_api_call_runtime_args = TaskManager._extract_api_call_runtime_args
+    me._is_trunk_call = types.MethodType(TaskManager._is_trunk_call, me)
+    me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
+    me._transfer_unsettled = TaskManager._transfer_unsettled
+    return me
+
+
+async def _post_transfer(me, url):
+    real_sleep = asyncio.sleep
+
+    async def no_wait(delay, *args, **kwargs):
+        await real_sleep(0)
+
+    with (
+        patch("bolna.agent_manager.task_manager.asyncio.sleep", no_wait),
+        patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+    ):
+        await TaskManager._execute_transfer_call_webhook(
+            me, "transfer_call", url, json.dumps({"call_transfer_number": "+15559998888"}), {}, {}
+        )
+
+
+async def test_transfer_to_customer_url_refuses_internal_address(local_http_server):
+    port, paths = local_http_server
+    me = _make_transfer_post_self()
+
+    await _post_transfer(me, f"http://localhost:{port}/transfer")
+
+    assert paths == []
+    assert "blocked by outbound URL policy" in str(me._finalize_api_call_detail.call_args.kwargs["error"])
+
+
+async def test_transfer_to_customer_url_fails_on_a_redirect(monkeypatch, local_http_server):
+    port, paths = local_http_server
+    monkeypatch.setattr("bolna.helpers.function_calling_helpers._is_disallowed_ip", lambda ip: False)
+    me = _make_transfer_post_self()
+
+    await _post_transfer(me, f"http://127.0.0.1:{port}/redirect")
+
+    assert paths == ["/redirect"]
+    assert me._finalize_api_call_detail.call_args.kwargs["error"] == "redirect not followed"
+    assert me.transfer_call_events[-1]["success"] is False
+
+
+async def test_transfer_blocked_detail_hides_resolved_address():
+    me = _make_transfer_post_self()
+
+    async def blocked(url):
+        raise SSRFError("Blocked request to non-public address 10.1.2.3 (resolved from internal.example)")
+
+    with patch("bolna.agent_manager.task_manager.validate_outbound_url", blocked):
+        await _post_transfer(me, "http://internal.example/transfer")
+
+    assert me._finalize_api_call_detail.call_args.kwargs["error"] == "blocked by outbound URL policy"
+
+
+async def test_transfer_to_operator_url_may_be_internal(monkeypatch, local_http_server):
+    port, paths = local_http_server
+    monkeypatch.setenv("CALL_TRANSFER_WEBHOOK_URL", f"http://127.0.0.1:{port}/transfer")
+    me = _make_transfer_post_self()
+
+    await _post_transfer(me, None)
+
+    assert paths == ["/transfer"]
 
 
 def test_build_call_context_has_common_fields_only():
@@ -400,6 +556,8 @@ async def test_transfer_call_fires_pre_call_webhook_when_configured():
     # so %(call_transfer_number)s can resolve in the webhook template.
     assert args[2]["reason"] == "billing question"
     assert args[2].get("call_transfer_number") == "+15559998888"
+    # The record gets the real call id, not a model argument with the same name.
+    assert me.fire_pre_call_webhook.call_args.kwargs["tool_call_id"] == "tc-1"
 
 
 async def test_transfer_call_skips_pre_call_webhook_when_no_url():

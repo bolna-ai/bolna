@@ -220,6 +220,7 @@ class PixaTranscriber(BaseTranscriber):
                     try:
                         await ws.send(audio_data)
                         self.count_audio_sent(len(audio_data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+                        self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
                     except ConnectionClosed as e:
                         logger.error(f"Connection closed while sending audio: {e}")
                         break
@@ -307,6 +308,7 @@ class PixaTranscriber(BaseTranscriber):
                                     # Final result - this is our turn boundary since no VAD
                                     self.final_transcript = transcript.strip()
                                     self.meta_info["last_vocal_frame_timestamp"] = now_timestamp
+                                    speech_end_stamp = self.stamp_caller_speech_end(self.current_turn_start_time)
 
                                     # Build turn latency info
                                     if self.current_turn_start_time:
@@ -319,6 +321,7 @@ class PixaTranscriber(BaseTranscriber):
                                             "asr_start_epoch_ms": self.current_turn_start_time,
                                             "asr_finalized_epoch_ms": timestamp_ms(),
                                             "final_transcript": self.final_transcript,
+                                            **speech_end_stamp,
                                         }
                                         self.turn_latencies.append(turn_info)
                                         self.meta_info["turn_latencies"] = self.turn_latencies
@@ -373,9 +376,10 @@ class PixaTranscriber(BaseTranscriber):
                     and self.final_transcript.strip()
                     and not self.is_transcript_sent_for_processing
                 ):
-                    elapsed = time.time() - self.last_interim_time
+                    now = time.time()
+                    elapsed = now - self.last_interim_time
 
-                    if elapsed > self.interim_timeout:
+                    if self.should_force_finalize(elapsed, self.interim_timeout, now):
                         logger.warning(
                             f"Pixa interim timeout: No is_final for {elapsed:.1f}s. "
                             f"Force-finalizing turn {self.current_turn_id}"
@@ -398,6 +402,7 @@ class PixaTranscriber(BaseTranscriber):
             self._reset_turn_state()
             return
 
+        speech_end_stamp = self.stamp_caller_speech_end(self.current_turn_start_time)
         # Build turn latencies
         if self.current_turn_start_time:
             total_duration_ms = round(timestamp_ms() - self.current_turn_start_time)
@@ -410,6 +415,7 @@ class PixaTranscriber(BaseTranscriber):
                 "asr_start_epoch_ms": self.current_turn_start_time,
                 "asr_finalized_epoch_ms": timestamp_ms(),
                 "final_transcript": transcript_to_send,
+                **speech_end_stamp,
             }
             self.turn_latencies.append(turn_info)
             self.meta_info["turn_latencies"] = self.turn_latencies

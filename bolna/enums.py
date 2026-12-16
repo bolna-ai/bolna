@@ -68,8 +68,11 @@ class SynthesizerProvider(str, Enum):
     KALPA = "kalpa"
     GEMINI = "gemini"
     SONIOX = "soniox"
+    NAVANA = "navana"
     # A customer's own TTS server, over the OpenAI speech API.
     CUSTOM = "custom"
+    # Our own TTS servers, over the same API, at the endpoint in the server's environment.
+    BOLNA = "bolna"
 
     @classmethod
     def all_values(cls):
@@ -101,6 +104,14 @@ class TranscriberProvider(str, Enum):
         return [provider.value for provider in cls]
 
 
+class SpeechTimeSource(str, Enum):
+    """Where an ASR turn's caller speech start or end time came from."""
+
+    PROVIDER = "provider"  # the ASR provider's own timing
+    ENERGY = "energy"  # the inbound frames' energy: the caller's voiced audio
+    ESTIMATED = "estimated"  # neither: e.g. a forced final's last received word, the first transcript's arrival
+
+
 class LLMProvider(str, Enum):
     """Enum for LLM providers."""
 
@@ -123,10 +134,25 @@ class LLMProvider(str, Enum):
     AZURE = "azure"
     GOOGLE = "google"
     BOLNA = "bolna"
+    SARVAM = "sarvam"
+    BEDROCK = "bedrock"
 
     @classmethod
     def all_values(cls):
         """Return all provider values as a list of strings."""
+        return [provider.value for provider in cls]
+
+
+class DecisionProvider(str, Enum):
+    """Decision-model APIs: they answer a choice question with one of its choices instead of text."""
+
+    TYPESAFE = "typesafe"
+    OPENAI_DECISIONS = "openai-decisions"
+    GEMINI_DECISIONS = "gemini-decisions"
+    SARVAM_DECISIONS = "sarvam-decisions"
+
+    @classmethod
+    def all_values(cls):
         return [provider.value for provider in cls]
 
 
@@ -175,7 +201,6 @@ class ResponseStreamEvent(str, Enum):
 
     # WebSocket client commands
     CREATE = "response.create"
-    CANCEL = "response.cancel"
 
     @classmethod
     def terminal_events(cls):
@@ -227,9 +252,41 @@ class HangupReason(str, Enum):
         return [r.value for r in cls]
 
 
+class ChatFirstTurn(str, Enum):
+    """How a text chat opens: the welcome template, a reply written by the LLM, or nothing until the customer writes."""
+
+    WELCOME = "welcome"
+    LLM = "llm"
+    NONE = "none"
+
+
+class ReplyScript(str, Enum):
+    """How a chat reply writes a non-English language: in its own script, or in English letters (Hinglish and the
+    like). It mirrors the customer's latest message."""
+
+    NATIVE = "native"
+    ROMAN = "roman"
+
+
+class FallbackComponent(str, Enum):
+    """The parts of a call that run on a provider and can move to a fallback."""
+
+    LLM = "llm"
+    TRANSCRIBER = "transcriber"
+    SYNTHESIZER = "synthesizer"
+
+
+class FallbackReason(str, Enum):
+    """Why a component moved off a provider; an LLM failure is named by its HTTP status or error type instead."""
+
+    PROVIDER_UNHEALTHY = "provider_unhealthy"
+    CONNECTION_ERROR = "connection_error"
+
+
 class LogComponent(str, Enum):
     """Enum for CSV trace log component types."""
 
+    CHAT_MESSAGE = "chat_message"
     ERROR = "error"
     FUNCTION_CALL = "function_call"
     GRAPH_ROUTING = "graph_routing"
@@ -262,6 +319,7 @@ _DISPLAY_NAMES = {
     LogComponent.LLM_LANGUAGE_SWITCH: "LLM language switch",
     LogComponent.FUNCTION_CALL: "Function call",
     LogComponent.GRAPH_ROUTING: "Graph routing",
+    LogComponent.CHAT_MESSAGE: "Customer message",
 }
 
 
@@ -273,6 +331,7 @@ class AudioPlaybackReason(str, Enum):
 
     AUDIO_SENT = "audio_sent"
     BARGE_IN = "barge_in"
+    DOWNSTREAM_CLEANUP = "downstream_cleanup"
     FINAL_CHUNK_ACK = "final_chunk_ack"
     FREESWITCH_PLAYOUT_DONE_EVENT = "freeswitch_playout_done_event"
     FREESWITCH_PLAYOUT_TIMER = "freeswitch_playout_timer"
@@ -337,6 +396,13 @@ class NodeType(str, Enum):
     LLM = "llm"
     STATIC = "static"
     ROUTER = "router"
+
+
+class EdgeOrder(str, Enum):
+    """TIERED ranks edges by type, then priority; PRIORITY lets an intent edge outrank an expression."""
+
+    TIERED = "tiered"
+    PRIORITY = "priority"
 
 
 class S2SProvider(str, Enum):
