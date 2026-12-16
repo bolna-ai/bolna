@@ -12,17 +12,21 @@ from .base_transcriber import BaseTranscriber
 from bolna.helpers.asr_keywords import keyword_terms
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import build_soniox_config, create_ws_data_packet, soniox_ws_url, timestamp_ms
+from bolna.helpers.utils import (
+    build_soniox_config,
+    create_ws_data_packet,
+    resolve_soniox_endpoints,
+    soniox_ws_url,
+    timestamp_ms,
+)
 from bolna.enums import TelephonyProvider
 from bolna.constants import (
     MEASURED_FRAME_PROVIDERS,
-    SONIOX_AUTO_LANGUAGE_VALUES,
+    AUTO_LANGUAGE_VALUES,
     SONIOX_DEFAULT_MULTILINGUAL_HINTS,
     SONIOX_ENDPOINT_TOKEN,
     SONIOX_FINALIZE_DISCARD_S,
     SONIOX_FINALIZE_TOKEN,
-    SONIOX_REGION_HOSTS,
-    SONIOX_WEBSOCKET_HOST,
 )
 
 logger = configure_logger(__name__)
@@ -67,7 +71,7 @@ class SonioxTranscriber(BaseTranscriber):
         self.connected_via_dashboard = kwargs.get("enforce_streaming", True)
         self.run_id = kwargs.get("run_id")
 
-        self.endpoints = self._resolve_endpoints(kwargs.get("soniox_regions"), kwargs.get("transcriber_key"))
+        self.endpoints = resolve_soniox_endpoints(kwargs.get("soniox_regions"), kwargs.get("transcriber_key"))
         self._use_endpoint(0)
         self._rejected_for_capacity = False
 
@@ -143,7 +147,7 @@ class SonioxTranscriber(BaseTranscriber):
         if self.language_hints:
             return [h for h in self.language_hints if h]
         lang = (self.language or "").lower()
-        if lang in SONIOX_AUTO_LANGUAGE_VALUES:
+        if lang in AUTO_LANGUAGE_VALUES:
             return SONIOX_DEFAULT_MULTILINGUAL_HINTS
         if self.hinglish:
             return ["hi", "en"]
@@ -174,25 +178,6 @@ class SonioxTranscriber(BaseTranscriber):
             context=self._build_soniox_context(),
             client_reference_id=self.run_id,
         )
-
-    @staticmethod
-    def _resolve_endpoints(regions, transcriber_key):
-        """The regions, in order, whose key is in env, else the env host; a customer key always uses the env host."""
-        if regions and not transcriber_key:
-            endpoints = [
-                {"label": region, "host": SONIOX_REGION_HOSTS[region], "api_key": api_key}
-                for region in regions
-                if region in SONIOX_REGION_HOSTS and (api_key := os.getenv(f"SONIOX_{region.upper()}_API_KEY"))
-            ]
-            if endpoints:
-                return endpoints
-        return [
-            {
-                "label": "default",
-                "host": os.getenv("SONIOX_HOST", SONIOX_WEBSOCKET_HOST),
-                "api_key": transcriber_key or os.getenv("SONIOX_API_KEY"),
-            }
-        ]
 
     def _use_endpoint(self, index):
         self._endpoint_index = index

@@ -123,10 +123,12 @@ from bolna.enums import (
 from bolna.exceptions import BolnaComponentError, LLMError, SynthesizerError, TranscriberError
 from bolna.prompts import *
 from bolna.helpers.language_detector import LanguageDetector
-from bolna.helpers.jev_language_switcher import DRIFT_MIN_SECONDS, SUBSTANTIVE_MIN, build_language_switcher
+from bolna.helpers.jev_language_switcher import build_language_switcher
+from bolna.helpers.sarvam_prism_language_switcher import build_sarvam_prism_language_switcher, is_sarvam_prism_model
 from bolna.helpers.chat_language import (
     build_chat_language_switcher,
     build_chat_lid_record,
+    chat_judge_bars,
     chat_language_directive,
     chat_reply_script,
     script_decision,
@@ -316,6 +318,22 @@ def chat_first_turn_of(conversation_config: dict | None, agent_type: str = "simp
         logger.warning(f"chat_first_turn llm is for simple agents, not {agent_type}; opening with the welcome message")
         return ChatFirstTurn.WELCOME
     return first_turn
+
+
+def lid_usage_judge_fields(switcher) -> list[dict]:
+    """The judge part of lid_usage, one entry per model that answered, so each is billed at its own rate."""
+    totals_by_model = switcher.usage_by_model or {switcher.model: switcher.usage_totals}
+    return [
+        {
+            "judge_models": switcher.models_used or [switcher.model],
+            "judge_model": model,
+            "judge_requests": totals.get("requests", 0),
+            "judge_input_tokens": totals.get("input_tokens", 0),
+            "judge_output_tokens": totals.get("output_tokens", 0),
+            "judge_cached_tokens": totals.get("cached_tokens", 0),
+        }
+        for model, totals in totals_by_model.items()
+    ]
 
 
 def build_lid_decision_record(
@@ -511,6 +529,8 @@ class TaskManager(BaseManager):
         self.tts_response_cache_config = self.kwargs.pop("tts_response_cache", None)
         self.tts_response_cache = None
         self._response_captures = {}
+        # Whether the synthesizer's last item ended a turn, so its next audio opens the next turn.
+        self._synthesizer_turn_ended = True
         self._synth_pushed_sequences = set()
         self._replayed_reply_keys = set()
         # Characters played from stored audio instead of being synthesized: billed, but not rendered.
@@ -2175,15 +2195,25 @@ class TaskManager(BaseManager):
                         else self.task_config.get("tools_config", {}).get("language_switch_lid_provider")
                         or os.getenv("LID_PROVIDER", "sarvam")
                     )
-                    lid_config = {"telephony_provider": provider, "labels": list(transcribers.keys())}
+                    lid_config = {
+                        "telephony_provider": provider,
+                        "labels": list(transcribers.keys()),
+                        "soniox_regions": self.kwargs.get("soniox_regions"),
+                    }
                     switch_enabled = self.__language_switch_enabled()
                     legacy_lid_heuristic = not switch_enabled and not locked
                     if switch_enabled:
-                        # language_switch_llm (azure or jev flag) overrides the model; absent → default.
-                        self.language_switcher = build_language_switcher(
+                        # language_switch_llm (azure, jev or sarvam prism flag) overrides the model; absent → default.
+                        switch_llm = self.task_config.get("tools_config", {}).get("language_switch_llm")
+                        build = (
+                            build_sarvam_prism_language_switcher
+                            if is_sarvam_prism_model(switch_llm)
+                            else build_language_switcher
+                        )
+                        self.language_switcher = build(
                             available_labels=list(transcribers.keys()),
                             run_id=self.run_id,
-                            model=self.task_config.get("tools_config", {}).get("language_switch_llm"),
+                            model=switch_llm,
                             # Per-agent toggle: judge switches only on an explicit request/selection.
                             explicit_only=bool(
                                 self.task_config.get("tools_config", {}).get("language_switch_explicit_only")
@@ -6116,13 +6146,14 @@ class TaskManager(BaseManager):
             authorized = (decision.get("target_confidence") or 0.0) >= min_confidence
         switch_to = target if target and target != active and authorized else None
         language = switch_to or active
-        substantive = (decision.get("substance") or 0.0) >= SUBSTANTIVE_MIN
+        substantive_min, drift_min_seconds = chat_judge_bars(self.chat_language_switcher)
+        substantive = (decision.get("substance") or 0.0) >= substantive_min
         # Only a real message in the reply's language says how the customer writes it; "ok" keeps the last way.
         script = self._chat_reply_script
         if substantive and decision.get("detected_language") == language:
             script = chat_reply_script(language, message)
         self._chat_lid_turns.append(
-            (decision.get("detected_language") or None, DRIFT_MIN_SECONDS if substantive else 0.0, bool(switch_to))
+            (decision.get("detected_language") or None, drift_min_seconds if substantive else 0.0, bool(switch_to))
         )
         changed_script = script != self._chat_reply_script
         self._chat_reply_script = script
@@ -7537,7 +7568,7 @@ class TaskManager(BaseManager):
         return list(getattr(pool, "lid_detection_events", []))
 
     def __record_lid_usage(self, pool) -> None:
-        """One per-call spend record in lid_detection_events: judge tokens + detector audio seconds."""
+        """Per-call spend records in lid_detection_events: judge tokens per model + detector audio seconds."""
         events = getattr(pool, "lid_detection_events", None)
         if events is None or any(e.get("type") == "lid_usage" for e in events):
             return
@@ -7546,39 +7577,21 @@ class TaskManager(BaseManager):
         if switcher is None and not detector_seconds:
             return
         record = {"type": "lid_usage", "ts": time.time(), "detector_audio_seconds": detector_seconds}
-        if switcher is not None:
-            record.update(
-                {
-                    # Every model that answered this call — the runtime fallback can swap mid-call.
-                    "judge_models": switcher.models_used or [switcher.model],
-                    "judge_model": switcher.model,
-                    "judge_requests": switcher.usage_totals.get("requests", 0),
-                    "judge_input_tokens": switcher.usage_totals.get("input_tokens", 0),
-                    "judge_output_tokens": switcher.usage_totals.get("output_tokens", 0),
-                    "judge_cached_tokens": switcher.usage_totals.get("cached_tokens", 0),
-                }
-            )
-        events.append(record)
+        if switcher is None:
+            events.append(record)
+            return
+        # Detector seconds go on the first record only, so a two-model call doesn't count them twice.
+        for i, judge in enumerate(lid_usage_judge_fields(switcher)):
+            events.append({**record, **judge, "detector_audio_seconds": detector_seconds if i == 0 else 0.0})
 
     def __record_chat_lid_usage(self) -> None:
-        """One per-chat spend record for the Jev judge, the shape __record_lid_usage writes for a call."""
+        """Per-chat spend records for the chat judge, the shape __record_lid_usage writes for a call."""
         switcher = self.chat_language_switcher
         events = self._chat_lid_events
         if switcher is None or not events or any(e.get("type") == "lid_usage" for e in events):
             return
-        events.append(
-            {
-                "type": "lid_usage",
-                "ts": time.time(),
-                "detector_audio_seconds": 0.0,
-                "judge_models": switcher.models_used or [switcher.model],
-                "judge_model": switcher.model,
-                "judge_requests": switcher.usage_totals.get("requests", 0),
-                "judge_input_tokens": switcher.usage_totals.get("input_tokens", 0),
-                "judge_output_tokens": switcher.usage_totals.get("output_tokens", 0),
-                "judge_cached_tokens": switcher.usage_totals.get("cached_tokens", 0),
-            }
-        )
+        record = {"type": "lid_usage", "ts": time.time(), "detector_audio_seconds": 0.0}
+        events.extend({**record, **judge} for judge in lid_usage_judge_fields(switcher))
 
     def __record_lid_event(self, record: dict) -> None:
         """Append a metrics record to the pool's lid_detection_events (persisted to
@@ -8627,13 +8640,17 @@ class TaskManager(BaseManager):
                     return original[: index + 1]
         return self.update_transcript_for_interruption(original, rendered)
 
-    def __capture_reply_audio(self, message):
-        """Keep a learning reply's live audio; at its end, hand the whole clip to the cache."""
+    def __capture_reply_audio(self, message, follows_turn_end):
+        """Keep a learning reply's live audio; at its end, hand the whole clip to the cache.
+
+        follows_turn_end: the synthesizer's previous item ended a turn."""
         meta_info = message["meta_info"]
         capture = self._response_captures.get(meta_info.get("sequence_id"))
         if capture is None:
             return
         if message["data"] != b"\x00":
+            if not capture.chunks:
+                capture.opened_its_turn = follows_turn_end
             capture.chunks.append((message["data"], meta_info.get("text_synthesized", "")))
             capture.audio_format = meta_info.get("format")
         if not meta_info.get("end_of_synthesizer_stream"):
@@ -8641,7 +8658,13 @@ class TaskManager(BaseManager):
         del self._response_captures[meta_info["sequence_id"]]
         if capture.chunks:
             seconds = sum(wire_seconds(audio, capture.wire_format == "mulaw") for audio, _ in capture.chunks)
-            self.tts_response_cache.finish_capture(capture, seconds)
+            finished_for = meta_info.get("turn_audio_complete_for")
+            # Audio between the previous turn's end and this reply's first chunk was this reply's opening, tagged
+            # with leftover text of the reply before it, so the provider's finish does not vouch for this capture.
+            provider_finished = (
+                capture.opened_its_turn and finished_for is not None and finished_for == meta_info["sequence_id"]
+            )
+            self.tts_response_cache.finish_capture(capture, seconds, provider_finished)
 
     def __language_directive(self, label: str) -> str:
         """The one standing language order, installed at setup and on every switch."""
@@ -9005,7 +9028,7 @@ class TaskManager(BaseManager):
                 self.synthesizer_voice = active_synthesizer_info["voice"]
 
     async def __listen_synthesizer(self):
-        all_text_to_be_synthesized = []
+        logged_responses = set()
         try:
             while not self.conversation_ended:
                 logger.info("Listening to synthesizer")
@@ -9013,13 +9036,11 @@ class TaskManager(BaseManager):
                     async for message in self.tools["synthesizer"].generate():
                         meta_info = message.get("meta_info", {})
                         current_text = meta_info.get("text", "")
-                        write_to_log = False
-                        if current_text not in all_text_to_be_synthesized:
-                            all_text_to_be_synthesized.append(current_text)
-                            write_to_log = True
 
                         is_first_message = meta_info.get("is_first_message", False)
                         sequence_id = meta_info.get("sequence_id", None)
+                        follows_turn_end = self._synthesizer_turn_ended
+                        self._synthesizer_turn_ended = bool(meta_info.get("end_of_synthesizer_stream"))
 
                         # Check if the message is valid to process
                         if is_first_message or (
@@ -9045,7 +9066,7 @@ class TaskManager(BaseManager):
                                 self.__enqueue_synthesized(message)
                                 if meta_info.get("synthesis_failed"):
                                     self.__keep_rendered_text(meta_info)
-                                self.__capture_reply_audio(message)
+                                self.__capture_reply_audio(message, follows_turn_end)
                             else:
                                 # Non-streaming output
                                 logger.info("Stream not enabled, sending entire audio")
@@ -9056,7 +9077,11 @@ class TaskManager(BaseManager):
                                 if meta_info.get("end_of_synthesizer_stream", False):
                                     self._turn_audio_flushed.set()
 
-                            if write_to_log:
+                            # Every chunk of a reply carries its text; a later turn can repeat a reply word for word.
+                            # Fixed lines all share sequence -1, so request_id tells a line said twice apart.
+                            response_key = (sequence_id, meta_info.get("request_id"), current_text)
+                            if current_text and response_key not in logged_responses:
+                                logged_responses.add(response_key)
                                 logger.info(f"Writing response to log {meta_info.get('text')}")
                                 convert_to_request_log(
                                     message=current_text,

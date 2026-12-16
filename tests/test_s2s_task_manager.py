@@ -331,7 +331,8 @@ class TestBargeInAccounting:
 
     async def test_speech_over_agent_audio_counts_as_an_interruption(self):
         tm = make_tm()
-        await self._run_events(tm, [s2s_events.AudioDelta(data=_silence_pcm(4800)), s2s_events.Interrupted()])
+        # 2s of 24k audio, so it is still playing at the barge-in even after a GC pause on a busy runner.
+        await self._run_events(tm, [s2s_events.AudioDelta(data=_silence_pcm(48000)), s2s_events.Interrupted()])
 
         tm.interruption_manager.on_interruption_triggered.assert_called_once()
 
@@ -386,7 +387,7 @@ class TestBargeInAccounting:
         await self._run_events(
             tm,
             [
-                s2s_events.AudioDelta(data=_silence_pcm(4800)),
+                s2s_events.AudioDelta(data=_silence_pcm(48000)),  # 2s, still playing at the barge-in
                 s2s_events.Interrupted(),
                 s2s_events.AudioDelta(data=_silence_pcm(4800)),
                 s2s_events.ResponseDone(transcript="sure", usage=None),
