@@ -4277,8 +4277,9 @@ class TaskManager(BaseManager):
         turn_id = meta_info.get("turn_id")
         response_uid = meta_info.get("response_uid")
 
-        if "execution_id" in resp and resp["execution_id"] != self.run_id:
-            logger.warning(f"Correcting LLM-generated execution_id: '{resp['execution_id']}' -> '{self.run_id}'")
+        # The call id is ours, not the model's: a reply cut off before it still needs it to fill the request.
+        if resp.get("execution_id") != self.run_id and ("execution_id" in resp or "execution_id" in str(param)):
+            logger.warning(f"Correcting LLM-generated execution_id: '{resp.get('execution_id')}' -> '{self.run_id}'")
             resp["execution_id"] = self.run_id
 
         if called_fun.startswith(END_CALL_FUNCTION_PREFIX):
