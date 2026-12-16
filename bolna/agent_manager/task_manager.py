@@ -6450,6 +6450,18 @@ class TaskManager(BaseManager):
             reason,
         )
 
+    def _drop_eager_reply(self, reason):
+        """Drop the speculative reply. Cancelling its task does nothing once the reply has finished:
+        its audio is then already synthesized and held (WAIT while the caller speaks) under a
+        sequence id that is still valid, so it would play once the caller stops. Retiring the
+        sequence makes the output loop BLOCK that audio instead."""
+        if self.eager_llm_task is not None:
+            self.eager_llm_task.cancel()
+            self.eager_llm_task = None
+        if self.eager_meta_info is not None:
+            self._retire_dropped_response(self.eager_meta_info, reason)
+            self.eager_meta_info = None
+
     def kickoff_llm_generation(self, transcriber_message, meta_info):
         """Start the LLM turn for a final transcript (immediate path and settle-window path)."""
         logger.info(f"Running llm Tasks")
@@ -6993,9 +7005,7 @@ class TaskManager(BaseManager):
                         logger.info(f"TurnResumed: Cancelling speculative LLM task")
 
                         if self.eager_llm_task is not None:
-                            self.eager_llm_task.cancel()
-                            self.eager_llm_task = None
-                            self.eager_meta_info = None
+                            self._drop_eager_reply("eager_turn_resumed")
 
                             snapshot = getattr(self, "eager_history_snapshot", None)
                             if snapshot is not None and len(self.history) > snapshot:
@@ -7071,10 +7081,8 @@ class TaskManager(BaseManager):
                         if was_eager and self.eager_llm_task is not None and self.regen_settle_armed():
                             # A regen is owed the merged turn, so drop the eager reply built without it.
                             logger.info("EagerEOT reply dropped: settle window armed — merging final into regen")
-                            self.eager_llm_task.cancel()
-                            self.eager_llm_task = None
                             eager_stub_text = (self.eager_meta_info or {}).get("eager_transcript")
-                            self.eager_meta_info = None
+                            self._drop_eager_reply("eager_regen_settle")
                             self.eager_history_snapshot = None
                             # Pop only the stub: a merged turn reads differently and the regen answers it.
                             last_row = self.history[-1] if self.history else None
@@ -9029,7 +9037,7 @@ class TaskManager(BaseManager):
                 self.synthesizer_voice = active_synthesizer_info["voice"]
 
     async def __listen_synthesizer(self):
-        all_text_to_be_synthesized = []
+        logged_responses = set()
         try:
             while not self.conversation_ended:
                 logger.info("Listening to synthesizer")
@@ -9037,10 +9045,6 @@ class TaskManager(BaseManager):
                     async for message in self.tools["synthesizer"].generate():
                         meta_info = message.get("meta_info", {})
                         current_text = meta_info.get("text", "")
-                        write_to_log = False
-                        if current_text not in all_text_to_be_synthesized:
-                            all_text_to_be_synthesized.append(current_text)
-                            write_to_log = True
 
                         is_first_message = meta_info.get("is_first_message", False)
                         sequence_id = meta_info.get("sequence_id", None)
@@ -9082,7 +9086,11 @@ class TaskManager(BaseManager):
                                 if meta_info.get("end_of_synthesizer_stream", False):
                                     self._turn_audio_flushed.set()
 
-                            if write_to_log:
+                            # Every chunk of a reply carries its text; a later turn can repeat a reply word for word.
+                            # Fixed lines all share sequence -1, so request_id tells a line said twice apart.
+                            response_key = (sequence_id, meta_info.get("request_id"), current_text)
+                            if current_text and response_key not in logged_responses:
+                                logged_responses.add(response_key)
                                 logger.info(f"Writing response to log {meta_info.get('text')}")
                                 convert_to_request_log(
                                     message=current_text,
