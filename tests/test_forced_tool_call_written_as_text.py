@@ -4,6 +4,8 @@ Under a named tool_choice, a self-hosted Gemma can pad the call's JSON with whit
 the server then cannot read the cut-off JSON as a call and streams it back as content.
 """
 
+import copy
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -44,8 +46,9 @@ def reply(text, finish_reason, piece=None):
     )
 
 
-async def forced_turn(events):
-    llm = OpenAiLLM(model="gemma4", llm_key="k", base_url="https://llm.test/v1", provider="custom", api_tools=API_TOOLS)
+async def forced_turn(events, tool=FETCH_TOOL):
+    api_tools = {**API_TOOLS, "tools": [tool]}
+    llm = OpenAiLLM(model="gemma4", llm_key="k", base_url="https://llm.test/v1", provider="custom", api_tools=api_tools)
     llm._base_url_validated = True
     llm.async_client = Backend(events).client()
     chunks = [
@@ -54,7 +57,7 @@ async def forced_turn(events):
             MSGS,
             meta_info={"sequence_id": 1},
             tool_choice={"type": "function", "function": {"name": FETCH}},
-            tools=[FETCH_TOOL],
+            tools=[tool],
         )
     ]
     calls = [(c.data.called_fun, getattr(c.data, "order_id", None)) for c in chunks if c.is_function_call]
@@ -76,6 +79,36 @@ async def test_a_whole_call_written_as_text_runs_with_its_arguments():
     calls, spoken = await forced_turn(reply(text, "stop"))
 
     assert calls == [(FETCH, ORDER)]
+    assert not spoken.strip()
+
+
+@pytest.mark.parametrize("order_id", ["1) urgent", "a}b", 'say "hi" {'])
+async def test_brackets_inside_an_argument_do_not_end_the_call_early(order_id):
+    text = f'{{"order_id": {json.dumps(order_id)}, "execution_id": "call_123"}}'
+
+    calls, spoken = await forced_turn(reply(text, "stop"))
+
+    assert calls == [(FETCH, order_id)]
+    assert not spoken.strip()
+
+
+@pytest.mark.parametrize("key", ["arguments", "parameters"])
+async def test_a_call_wrapped_with_its_name_runs_with_the_inner_arguments(key):
+    text = f'{{"name": "{FETCH}", "{key}": {{"order_id": "{ORDER}"}}}}'
+
+    calls, spoken = await forced_turn(reply(text, "stop"))
+
+    assert calls == [(FETCH, ORDER)]
+    assert not spoken.strip()
+
+
+async def test_a_call_cut_off_before_a_required_argument_is_dropped_not_spoken():
+    tool = copy.deepcopy(FETCH_TOOL)
+    tool["function"]["parameters"]["required"] = ["order_id"]
+
+    calls, spoken = await forced_turn(reply('{\n  "execution_id": "call_123"' + "\n  " * 50, "length"), tool)
+
+    assert calls == []
     assert not spoken.strip()
 
 

@@ -112,7 +112,8 @@ class OpenAICompatibleLLM(BaseLLM):
     @staticmethod
     def _find_tool_call_end(text):
         """Return the index after the closing brace/paren of a text tool call
-        (functions.x(...) or a bare {...} object), or -1 if incomplete."""
+        (functions.x(...) or a bare {...} object), or -1 if incomplete. Brackets inside
+        double-quoted strings are not counted."""
         m = re.search(r"functions\.\w+\s*[({]", text)
         if m:
             start = m.end() - 1
@@ -121,8 +122,18 @@ class OpenAICompatibleLLM(BaseLLM):
         else:
             return -1
         depth = 0
+        in_string = escaped = False
         for i in range(start, len(text)):
-            if text[i] in "({":
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif text[i] == "\\":
+                    escaped = True
+                elif text[i] == '"':
+                    in_string = False
+            elif text[i] == '"':
+                in_string = True
+            elif text[i] in "({":
                 depth += 1
             elif text[i] in ")}":
                 depth -= 1
@@ -230,10 +241,14 @@ class OpenAICompatibleLLM(BaseLLM):
         candidates = [body, body.rstrip(",") + "}"] if text[-1:].isspace() and body != "{" else [body]
         for candidate in candidates:
             try:
-                if isinstance(json.loads(candidate), dict):
-                    return name, candidate
+                args = json.loads(candidate)
             except json.JSONDecodeError:
-                pass
+                continue
+            inner = args.get("arguments", args.get("parameters"))
+            # An endpoint that ignores tool_choice may wrap the call as {"name", "arguments" or "parameters"}.
+            if args.get("name") == name and isinstance(inner, dict):
+                return name, json.dumps(inner)
+            return name, candidate
         return None
 
     def _try_rescue_text_tool_call(self, text, model_args, meta_info, answer, latency_data):
@@ -252,9 +267,10 @@ class OpenAICompatibleLLM(BaseLLM):
         if isinstance(offered, str):
             offered = json.loads(offered)
 
-        parsed = self._parse_text_tool_call(text) or self._parse_forced_arguments(text, model_args.get("tool_choice"))
-        if parsed:
-            func_name, args_str = parsed
+        parsed = self._parse_text_tool_call(text)
+        forced = None if parsed else self._parse_forced_arguments(text, model_args.get("tool_choice"))
+        if parsed or forced:
+            func_name, args_str = parsed or forced
             args_recovered = False
         else:
             # No functions.NAME(...) form — e.g. a {type:transfer_call_..} shape, a truncated call,
@@ -277,6 +293,11 @@ class OpenAICompatibleLLM(BaseLLM):
 
         if args_recovered and (tool_spec["function"].get("parameters") or {}).get("required"):
             logger.warning(f"Text tool call rescue: '{func_name}' recovered by name but needs model args, dropping")
+            return None
+
+        required = (tool_spec["function"].get("parameters") or {}).get("required") or []
+        if forced and not set(required) <= json.loads(args_str).keys():
+            logger.warning(f"Text tool call rescue: '{func_name}' was cut off before its required args, dropping")
             return None
 
         func_conf = self.api_params[func_name]
