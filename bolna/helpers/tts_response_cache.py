@@ -9,7 +9,15 @@ from dataclasses import dataclass, field
 
 from bolna.constants import PREPROCESS_DIR
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.tts_clips import forget_clip, plausible_length, recall_clip, remember_clip
+from bolna.helpers.tts_clips import (
+    clip_memory_free,
+    forget_clip,
+    holds_clip,
+    keep_clip_if_room,
+    plausible_length,
+    recall_clip,
+    remember_clip,
+)
 from bolna.helpers.utils import (
     BUCKET_NAME,
     get_md5_hash,
@@ -34,6 +42,7 @@ class Manifest:
     keys: dict = field(default_factory=dict)
     loaded_at: float = 0.0
     loading: asyncio.Task | None = None
+    preloading: asyncio.Task | None = None
 
 
 @dataclass
@@ -70,6 +79,13 @@ def decode_clip(blob):
         chunks.append((blob[offset : offset + length], text))
         offset += length
     return header["format"], chunks
+
+
+def readable_clip(blob):
+    try:
+        return bool(blob) and bool(decode_clip(blob)[1])
+    except Exception:
+        return False
 
 
 class TtsResponseCache:
@@ -186,7 +202,7 @@ class TtsResponseCache:
             started = time.perf_counter()
             held = dict(manifest.keys)
             listed = await self._list(prefix)
-            keys = {key: version for key, modified, version in listed if modified >= cutoff}
+            keys = {key: version for key, modified, version, _ in listed if modified >= cutoff}
             # Takes this process stored while the listing was in flight are newer than the listing.
             stored = {key: version for key, version in manifest.keys.items() if held.get(key) != version}
             for key in (held.keys() | keys.keys()) - stored.keys():
@@ -198,11 +214,44 @@ class TtsResponseCache:
             logger.info(
                 f"Loaded {len(manifest.keys)} of {len(listed)} reply clips under {prefix} in {elapsed_ms:.0f} ms"
             )
+            newest_first = sorted(listed, key=lambda item: item[1], reverse=True)
+            self._preload(prefix, manifest, [(key, size) for key, _, _, size in newest_first if key in keys])
         except Exception as e:
             logger.error(f"Could not list reply clips under {prefix}: {e}")
         finally:
             # A failed listing also waits out the refresh interval rather than retrying on every reply.
             manifest.loaded_at = time.time()
+
+    def _preload(self, prefix, manifest, clips):
+        if manifest.preloading is None or manifest.preloading.done():
+            manifest.preloading = asyncio.create_task(self._preload_clips(prefix, clips))
+
+    async def _preload_clips(self, prefix, clips):
+        """Read (key, size) clips into free clip memory in order, so a stored line's first play here is not live."""
+        started = time.perf_counter()
+        count = total_bytes = 0
+        for object_key, size in clips:
+            if holds_clip(object_key) or object_key in _loading:
+                continue
+            if size > clip_memory_free():
+                break
+            _loading.add(object_key)
+            try:
+                blob = await self._read(object_key)
+            except Exception as e:
+                logger.error(f"Could not preload reply clips under {prefix}, stopped at {object_key}: {e}")
+                break
+            finally:
+                _loading.discard(object_key)
+            if not readable_clip(blob):
+                continue
+            if not keep_clip_if_room(object_key, blob):
+                break
+            count += 1
+            total_bytes += len(blob)
+        if count:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            logger.info(f"Preloaded {count} reply clips under {prefix} ({total_bytes} bytes) in {elapsed_ms:.0f} ms")
 
     async def _list(self, prefix):
         if not self.local:
@@ -212,8 +261,8 @@ class TtsResponseCache:
             return []
         listed = []
         for entry in os.scandir(directory):
-            modified = entry.stat().st_mtime
-            listed.append((f"{prefix}{entry.name}", modified, modified))
+            stat = entry.stat()
+            listed.append((f"{prefix}{entry.name}", stat.st_mtime, stat.st_mtime, stat.st_size))
         return listed
 
     def _cutoff(self):

@@ -10,7 +10,7 @@ from bolna.helpers.utils import audio_to_mulaw8k, audio_to_pcm, get_raw_audio_by
 logger = configure_logger(__name__)
 
 # Stored clip bytes a worker process keeps across calls, least recently played evicted first.
-CLIP_MEMORY_BYTES = 32 * 1024 * 1024
+CLIP_MEMORY_BYTES = 256 * 1024 * 1024
 # Spoken length per character outside which a render is a bad take, not a clip worth storing.
 MIN_SECONDS_PER_CHAR = 0.03
 MAX_SECONDS_PER_CHAR = 0.2
@@ -42,6 +42,27 @@ def remember_clip(key, clip):
         evicted_key, evicted = _clips.popitem(last=False)
         _clip_bytes -= len(evicted)
         logger.info(f"Evicted clip {evicted_key} ({len(evicted)} bytes) to keep clip memory under {CLIP_MEMORY_BYTES}")
+
+
+def holds_clip(key):
+    return key in _clips
+
+
+def clip_memory_free():
+    return CLIP_MEMORY_BYTES - _clip_bytes
+
+
+def keep_clip_if_room(key, clip):
+    """Hold clip as the least recently played one if it fits in free clip memory; False when it does not fit."""
+    global _clip_bytes
+    if key in _clips:
+        return True
+    if len(clip) > clip_memory_free():
+        return False
+    _clips[key] = clip
+    _clips.move_to_end(key, last=False)
+    _clip_bytes += len(clip)
+    return True
 
 
 def forget_clip(key):

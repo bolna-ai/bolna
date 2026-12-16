@@ -359,13 +359,13 @@ async def delete_s3_file_by_prefix(bucket_name, file_key):
 
 
 async def list_s3_objects(bucket_name, prefix):
-    """(key, last-modified epoch seconds, ETag) for every object under prefix."""
+    """(key, last-modified epoch seconds, ETag, size in bytes) for every object under prefix."""
     s3 = await s3_client()
     objects = []
     paginator = s3.get_paginator("list_objects_v2")
     async for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
         for item in page.get("Contents", []):
-            objects.append((item["Key"], item["LastModified"].timestamp(), item["ETag"]))
+            objects.append((item["Key"], item["LastModified"].timestamp(), item["ETag"], item["Size"]))
     return objects
 
 

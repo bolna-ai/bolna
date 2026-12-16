@@ -138,14 +138,16 @@ async def test_listing_drops_held_takes_that_were_replaced_or_expired():
     for key in held:
         tts_clips.remember_clip(key, encode_clip("mulaw", CHUNKS))
     listing = [
-        (kept, day_ago, '"a"'),
-        (replaced, now, '"b2"'),
-        (expired, now - 31 * 86400, '"c"'),
+        (kept, day_ago, '"a"', 100),
+        (replaced, now, '"b2"', 100),
+        (expired, now - 31 * 86400, '"c"', 100),
         # Written by a process that stores without a condition, right after this one stored its own take.
-        (overwritten, day_ago, '"d2"'),
+        (overwritten, day_ago, '"d2"', 100),
     ]
+    cache._read = AsyncMock(return_value=None)
     with patch.object(cache_module, "list_s3_objects", AsyncMock(return_value=listing)):
         await cache._load_manifest(prefix, cache_module._manifests[prefix])
+        await cache_module._manifests[prefix].preloading
 
     assert tts_clips.recall_clip(kept) is not None
     assert tts_clips.recall_clip(replaced) is None, "another process relearned the line"
@@ -251,10 +253,12 @@ async def test_manifest_drops_clips_older_than_max_age():
     cache = _cache()
     prefix = cache.prefix("voice", "mulaw")
     fresh, stale = f"{prefix}fresh.clip", f"{prefix}stale.clip"
-    listing = [(fresh, time.time() - 86400, '"a"'), (stale, time.time() - 31 * 86400, '"b"')]
+    listing = [(fresh, time.time() - 86400, '"a"', 100), (stale, time.time() - 31 * 86400, '"b"', 100)]
+    cache._read = AsyncMock(return_value=None)
     with patch.object(cache_module, "list_s3_objects", AsyncMock(return_value=listing)):
         cache.warm(prefix)
         await cache_module._manifests[prefix].loading
+        await cache_module._manifests[prefix].preloading
     assert cache.has(fresh, prefix)
     assert not cache.has(stale, prefix)
 
@@ -270,6 +274,60 @@ async def test_failed_listing_waits_out_the_refresh_interval():
         cache.warm(prefix)
         await cache_module._manifests[prefix].loading
     listing.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_listing_preloads_its_clips_newest_first_into_free_memory_only():
+    cache = _cache()
+    prefix = cache.prefix("voice", "mulaw")
+    blob = encode_clip("mulaw", CHUNKS)
+    newest, middle, oldest = (f"{prefix}{name}.clip" for name in ("newest", "middle", "oldest"))
+    now = time.time()
+    listing = [
+        (oldest, now - 3 * 86400, '"c"', len(blob)),
+        (newest, now - 86400, '"a"', len(blob)),
+        (middle, now - 2 * 86400, '"b"', len(blob)),
+    ]
+    cache._read = AsyncMock(return_value=blob)
+    with (
+        patch.object(tts_clips, "CLIP_MEMORY_BYTES", 3 * len(blob)),
+        patch.object(cache_module, "list_s3_objects", AsyncMock(return_value=listing)),
+    ):
+        tts_clips.remember_clip("played", blob)
+        cache.warm(prefix)
+        await cache_module._manifests[prefix].loading
+        await cache_module._manifests[prefix].preloading
+
+    assert [call.args[0] for call in cache._read.await_args_list] == [newest, middle]
+    assert tts_clips.holds_clip(newest) and tts_clips.holds_clip(middle) and not tts_clips.holds_clip(oldest)
+    assert tts_clips.holds_clip("played")
+
+
+def test_a_preloaded_clip_is_evicted_before_any_played_clip():
+    blob = encode_clip("mulaw", CHUNKS)
+    with patch.object(tts_clips, "CLIP_MEMORY_BYTES", 2 * len(blob)):
+        tts_clips.remember_clip("played", blob)
+        assert tts_clips.keep_clip_if_room("preloaded", blob)
+        assert not tts_clips.keep_clip_if_room("no-room", blob)
+        tts_clips.remember_clip("played-next", blob)
+
+    assert tts_clips.holds_clip("played") and tts_clips.holds_clip("played-next")
+    assert not tts_clips.holds_clip("preloaded")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_stops_the_preload_until_the_next_listing():
+    cache = _cache()
+    prefix = cache.prefix("voice", "mulaw")
+    listing = [(f"{prefix}{n}.clip", time.time() - n, f'"{n}"', 100) for n in range(3)]
+    cache._read = AsyncMock(side_effect=OSError("throttled"))
+    with patch.object(cache_module, "list_s3_objects", AsyncMock(return_value=listing)):
+        cache.warm(prefix)
+        await cache_module._manifests[prefix].loading
+        await cache_module._manifests[prefix].preloading
+
+    cache._read.assert_awaited_once()
+    assert not cache_module._loading
 
 
 def _tm(cache):
