@@ -72,7 +72,7 @@ async def display(outputs):
 
 async def run(args):
     language = "en" if args.mode == "pro" else args.mode
-    model = MULTILINGUAL if language in ("auto", "ko") else f"zoom-scribe-{language}"
+    model = MULTILINGUAL if language == "auto" else f"zoom-scribe-{language}"
     if args.mode == "pro":
         model = "zoom-scribe-en-pro"
     print(f"Sending audio to Zoom Scribe Live ({model})")

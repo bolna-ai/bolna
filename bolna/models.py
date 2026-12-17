@@ -34,6 +34,7 @@ from .enums import (
 )
 from .helpers.expression_tags import NO_TAGS, capabilities_for
 from .constants import (
+    ZOOM_SCRIBE_SILENCE_MS,
     AZURE_TTS_SPEED_MAX,
     AZURE_TTS_SPEED_MIN,
     CARTESIA_VOLUME_MAX,
@@ -462,6 +463,14 @@ class Transcriber(BaseModel):
     bolna_config: Optional[BolnaTranscriberConfig] = None
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def zoom_scribe_default_endpointing(cls, values):
+        if isinstance(values, dict) and values.get("provider") == TranscriberProvider.ZOOM_SCRIBE.value:
+            if values.get("endpointing") is None:
+                return {**values, "endpointing": ZOOM_SCRIBE_SILENCE_MS}
+        return values
 
     @field_validator("provider")
     def validate_model(cls, value):
