@@ -4299,8 +4299,9 @@ class TaskManager(BaseManager):
         turn_id = meta_info.get("turn_id")
         response_uid = meta_info.get("response_uid")
 
-        if "execution_id" in resp and resp["execution_id"] != self.run_id:
-            logger.warning(f"Correcting LLM-generated execution_id: '{resp['execution_id']}' -> '{self.run_id}'")
+        # The call id is ours, not the model's: a reply cut off before it still needs it to fill the request.
+        if resp.get("execution_id") != self.run_id and ("execution_id" in resp or "execution_id" in str(param)):
+            logger.warning(f"Correcting LLM-generated execution_id: '{resp.get('execution_id')}' -> '{self.run_id}'")
             resp["execution_id"] = self.run_id
 
         if called_fun.startswith(END_CALL_FUNCTION_PREFIX):
@@ -6471,6 +6472,18 @@ class TaskManager(BaseManager):
             reason,
         )
 
+    def _drop_eager_reply(self, reason):
+        """Drop the speculative reply. Cancelling its task does nothing once the reply has finished:
+        its audio is then already synthesized and held (WAIT while the caller speaks) under a
+        sequence id that is still valid, so it would play once the caller stops. Retiring the
+        sequence makes the output loop BLOCK that audio instead."""
+        if self.eager_llm_task is not None:
+            self.eager_llm_task.cancel()
+            self.eager_llm_task = None
+        if self.eager_meta_info is not None:
+            self._retire_dropped_response(self.eager_meta_info, reason)
+            self.eager_meta_info = None
+
     def kickoff_llm_generation(self, transcriber_message, meta_info):
         """Start the LLM turn for a final transcript (immediate path and settle-window path)."""
         logger.info(f"Running llm Tasks")
@@ -7016,9 +7029,7 @@ class TaskManager(BaseManager):
                         logger.info(f"TurnResumed: Cancelling speculative LLM task")
 
                         if self.eager_llm_task is not None:
-                            self.eager_llm_task.cancel()
-                            self.eager_llm_task = None
-                            self.eager_meta_info = None
+                            self._drop_eager_reply("eager_turn_resumed")
 
                             snapshot = getattr(self, "eager_history_snapshot", None)
                             if snapshot is not None and len(self.history) > snapshot:
@@ -7094,10 +7105,8 @@ class TaskManager(BaseManager):
                         if was_eager and self.eager_llm_task is not None and self.regen_settle_armed():
                             # A regen is owed the merged turn, so drop the eager reply built without it.
                             logger.info("EagerEOT reply dropped: settle window armed — merging final into regen")
-                            self.eager_llm_task.cancel()
-                            self.eager_llm_task = None
                             eager_stub_text = (self.eager_meta_info or {}).get("eager_transcript")
-                            self.eager_meta_info = None
+                            self._drop_eager_reply("eager_regen_settle")
                             self.eager_history_snapshot = None
                             # Pop only the stub: a merged turn reads differently and the regen answers it.
                             last_row = self.history[-1] if self.history else None
