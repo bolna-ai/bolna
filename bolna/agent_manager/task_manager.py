@@ -70,6 +70,7 @@ from bolna.constants import (
     WEB_BASED_CALL_PROVIDER,
     WEBCALL_TTS_SAMPLE_RATE,
 )
+from bolna.helpers.ssl_context import tcp_connector
 from bolna.helpers.function_calling_helpers import (
     SSRFError,
     outbound_connector,
@@ -1460,8 +1461,9 @@ class TaskManager(BaseManager):
             try:
                 # ``target_url`` is user-controlled only on the direct fallback path;
                 # the dispatch URL is operator-set env config and may be internal.
-                connector = None
-                if not dispatch_url:
+                if dispatch_url:
+                    connector = tcp_connector()
+                else:
                     await validate_outbound_url(target_url)
                     connector = outbound_connector(target_url)
                 convert_to_request_log(
@@ -6037,7 +6039,9 @@ class TaskManager(BaseManager):
             await self.tools["output"].handle(eos_packet)
             return
 
-        async with aiohttp.ClientSession(connector=outbound_connector(url) if customer_url else None) as session:
+        async with aiohttp.ClientSession(
+            connector=outbound_connector(url) if customer_url else tcp_connector()
+        ) as session:
             logger.info(f"Sending the payload to stop the conversation {payload} url {url}")
             while self.tools["input"].is_audio_being_played_to_user():
                 await asyncio.sleep(1)

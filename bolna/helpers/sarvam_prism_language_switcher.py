@@ -18,6 +18,7 @@ import unicodedata
 from dataclasses import dataclass
 
 import aiohttp
+from bolna.helpers.ssl_context import tcp_connector
 
 from bolna.helpers.language_switcher import RUNTIME_FALLBACK_AFTER, LanguageSwitcher
 from bolna.constants import HAN_CHARACTER_RANGES
@@ -1071,7 +1072,9 @@ class SarvamPrismLanguageSwitcher(LanguageSwitcher):
 
     def _http(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(headers={"api-subscription-key": self._api_key})
+            self._session = aiohttp.ClientSession(
+                connector=tcp_connector(), headers={"api-subscription-key": self._api_key}
+            )
         return self._session
 
     def prewarm(self):
