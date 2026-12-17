@@ -63,6 +63,8 @@ from bolna.constants import (
     S2S_GOODBYE_TIMEOUT_S,
     S2S_HOLD_LINE_TIMEOUT_S,
     S2S_STREAM_SID_TIMEOUT_S,
+    S2S_TURN_CLOSE_GRACE_S,
+    S2S_TURN_CLOSE_MAX_WAIT_S,
     STALL_HANGUP_HARD_CAP_S,
     STUCK_AUDIO_GATE_RELEASE_S,
     WEB_BASED_CALL_PROVIDER,
@@ -832,6 +834,8 @@ class TaskManager(BaseManager):
         # so a call where only the agent ever spoke stays False.
         self.user_spoke = False
         self.start_time = time.time()
+        # Time an s2s teardown spent after the hangup waiting on the model, kept out of the billed length.
+        self._s2s_hangup_wait_s = 0.0
 
         # Tasks
         self.extracted_data = None
@@ -10204,13 +10208,59 @@ class TaskManager(BaseManager):
             pass
         finally:
             self.conversation_ended = True
-            for task in loops:
-                task.cancel()
+            # A tool result landing after the hangup would have the model answer, and bill, a caller who has gone.
             for task in list(self._s2s_tool_tasks):
+                task.cancel()
+            event_loop = loops[1]
+            if s2s.has_open_turn() and not event_loop.done():
+                # Gemini closes a turn, and reports its usage, only once it assumes the audio has
+                # played out, so the event loop reads on until then rather than drop the turn's cost.
+                ended_at = time.time()
+                try:
+                    while not event_loop.done():
+                        deadline = min(
+                            max(self._s2s_playout_until, ended_at) + S2S_TURN_CLOSE_GRACE_S,
+                            ended_at + S2S_TURN_CLOSE_MAX_WAIT_S,
+                        )
+                        if deadline <= time.time():
+                            break
+                        await asyncio.wait({event_loop}, timeout=deadline - time.time())
+                except asyncio.CancelledError:
+                    pass  # as above: a cancel ends the call, it must not skip recording it
+                self._s2s_hangup_wait_s = time.time() - ended_at
+                if not s2s.has_open_turn():
+                    outcome = "turn ended"
+                elif event_loop.done():
+                    outcome = "stream ended with the turn open"
+                elif self._s2s_hangup_wait_s >= S2S_TURN_CLOSE_MAX_WAIT_S:
+                    outcome = "cap reached"
+                else:
+                    outcome = "audio plus grace ran out"
+                logger.info(f"S2S hangup wait {self._s2s_hangup_wait_s:.2f}s: {outcome}")
+                if event_loop.done() and not event_loop.cancelled() and event_loop.exception():
+                    logger.error(f"S2S event loop failed while the last turn closed: {event_loop.exception()!r}")
+            for task in loops:
                 task.cancel()
             if self._s2s_tool_tasks:
                 await asyncio.gather(*self._s2s_tool_tasks, return_exceptions=True)
             await asyncio.gather(*loops, return_exceptions=True)
+            # The provider finalises the caller's words only when the model answers, which it now never will.
+            for event in s2s.close_caller_utterance():
+                if isinstance(event, s2s_events.InputTranscript) and event.content:
+                    self.user_spoke = True
+                    self.conversation_history.append_user(event.content)
+            # A turn the caller hung up on (often the welcome) never completes, which is where it is recorded.
+            transcript, usage = s2s.take_unfinished_turn()
+            if transcript:
+                self.conversation_history.append_assistant(transcript)
+                if usage:
+                    logger.info(
+                        f"S2S agent (cut off): {transcript[:200]} | tokens in={usage.input_tokens} out={usage.output_tokens}"
+                    )
+                else:
+                    # Billing prices s2s turns from reported tokens only, so this turn bills nothing.
+                    logger.warning(f"S2S agent (cut off) before the provider reported usage: {transcript[:200]}")
+            self._s2s_record_turn(transcript, usage)
             await s2s.disconnect()
         logger.info("S2S conversation completed")
 
@@ -10332,7 +10382,24 @@ class TaskManager(BaseManager):
         s2s = self.tools["s2s"]
         async for event in s2s.receive_events():
             if self.conversation_ended:
-                break
+                # The caller is gone but the turn on air is still billed, so read on to its close.
+                if isinstance(event, s2s_events.AudioDelta):
+                    self._s2s_extend_playout(self._s2s_encode_output(event.data))
+                elif isinstance(event, s2s_events.InputTranscript) and event.is_final and event.content:
+                    self.user_spoke = True
+                    self.conversation_history.append_user(event.content)
+                elif isinstance(event, s2s_events.TranscriptDelta) and event.is_final and event.content:
+                    self.conversation_history.append_assistant(event.content)
+                elif isinstance(event, s2s_events.S2SError):
+                    logger.error(f"S2S error after the call ended: {event.message} (code={event.code})")
+                elif isinstance(event, s2s_events.Interrupted):
+                    # The barge-in stopped the model, so nothing more is coming; teardown takes any usage already sent.
+                    break
+                elif isinstance(event, s2s_events.ResponseDone):
+                    logger.info(f"S2S turn closed after the call ended: {event.transcript[:200]} | usage={event.usage}")
+                    self._s2s_record_turn(event.transcript, event.usage)
+                    break
+                continue
 
             if isinstance(event, s2s_events.AudioDelta):
                 # Late audio of a cancelled response plays as before but opens no turn of its own.
@@ -10470,27 +10537,19 @@ class TaskManager(BaseManager):
             self._s2s_turn_seq += 1
             self.s2s_response_spoke = False
 
-    async def _s2s_finish_turn(self, event):
-        if self._s2s_agent_speaking:
-            # A turn that produced audio and ran to completion is the agent recovering
-            # from whatever interrupted the previous one; a cancelled one is not.
-            if not event.cancelled:
-                self.interruption_manager.on_successful_response_delivered(self.s2s_speaking_sequence_id)
-            self._s2s_agent_speaking = False
-        self.s2s_close_response()
-
-        usage = event.usage
+    def _s2s_record_turn(self, transcript, usage):
+        """Meter one model turn and write the request log that billing prices the call from."""
         if usage and self.task_id == 0 and self.on_turn_usage:
             self._s2s_track_task(
                 asyncio.create_task(self.on_turn_usage(usage.input_tokens, usage.output_tokens, usage.cached_tokens))
             )
 
-        if event.transcript or usage:
+        if transcript or usage:
             # A turn whose usage never arrived must stay distinguishable from one that spent
             # nothing: zeros would stamp it api_reported and billing would trust that.
             split = (usage or s2s_events.S2SUsage()).modality_split()
             convert_to_request_log(
-                event.transcript,
+                transcript,
                 {"request_id": self.task_id, "sequence_id": -1, "s2s_usage": split},
                 model=self.s2s_model,
                 component=LogComponent.S2S,
@@ -10501,6 +10560,17 @@ class TaskManager(BaseManager):
                 output_tokens=usage.output_tokens if usage else None,
                 cached_tokens=usage.cached_tokens if usage else None,
             )
+
+    async def _s2s_finish_turn(self, event):
+        if self._s2s_agent_speaking:
+            # A turn that produced audio and ran to completion is the agent recovering
+            # from whatever interrupted the previous one; a cancelled one is not.
+            if not event.cancelled:
+                self.interruption_manager.on_successful_response_delivered(self.s2s_speaking_sequence_id)
+            self._s2s_agent_speaking = False
+        self.s2s_close_response()
+
+        self._s2s_record_turn(event.transcript, event.usage)
 
         # The end-of-stream sentinel makes the output handler emit its final mark, which is
         # how the hangup path learns the audio actually reached the caller.
@@ -11027,7 +11097,7 @@ class TaskManager(BaseManager):
 
                 output = {
                     "messages": self._prepare_precise_transcript_messages(self.history),
-                    "conversation_time": time.time() - self.start_time,
+                    "conversation_time": time.time() - self.start_time - self._s2s_hangup_wait_s,
                     "label_flow": self.label_flow,
                     "function_tool_api_call_details": copy.deepcopy(self.function_tool_api_call_details),
                     "lid_detection_events": list(self.__snapshot_lid_events()),
