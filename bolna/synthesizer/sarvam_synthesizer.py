@@ -77,6 +77,7 @@ class SarvamSynthesizer(StreamSynthesizer):
         # (socket, sequence_id) per flush sent. Sarvam has no per-turn cancel, so each flush ends in a
         # `final`, an abandoned turn's included, and the oldest entry owns the next one.
         self.flushed_sequences = deque()
+        self.cut_turn_flush = None  # held so the task is not collected mid-send
         self.api_url = "https://api.sarvam.ai/text-to-speech"
         self.ws_url = f"wss://api.sarvam.ai/text-to-speech/ws?model={model}&send_completion_event=true"
 
@@ -109,6 +110,12 @@ class SarvamSynthesizer(StreamSynthesizer):
                 return sequence_id
         return None
 
+    def pending_flush_owner(self, socket):
+        """Sequence the next frames on `socket` belong to: Sarvam renders flushes in order, each up to its `final`."""
+        return next(
+            (sequence_id for flushed_socket, sequence_id in self.flushed_sequences if flushed_socket is socket), None
+        )
+
     def _process_audio_chunk(self, chunk):
         """WS chunk. Raw PCM after the stream header is one continuous stream, resampled as such;
         per-chunk resampling clicks at every chunk edge. Anything else converts on its own."""
@@ -135,6 +142,26 @@ class SarvamSynthesizer(StreamSynthesizer):
     async def handle_interruption(self):
         self.reset_stream_resampler()
         await super().handle_interruption()
+
+    def abandon_open_turn(self):
+        # A turn cut before its flush stays buffered in Sarvam and opens the next reply. A task started here runs
+        # before the next turn's sender, so this flush goes out ahead of that turn's text.
+        if self.current_turn_socket is not None and not self.last_text_sent:
+            self.cut_turn_flush = asyncio.create_task(
+                self.flush_cut_turn(self.current_turn_socket, self.current_sequence_id)
+            )
+        super().abandon_open_turn()
+
+    async def flush_cut_turn(self, socket, sequence_id):
+        """Flush a cut turn's buffered text under its own sequence, so the audio it renders is dropped as owed to it."""
+        if socket is not self.websocket or not self._is_ws_connected():
+            return
+        self.flushed_sequences.append((socket, sequence_id))
+        try:
+            # Not _send_json: a socket closing under this flush takes the text with it and is no connection error.
+            await socket.send(json.dumps({"type": "flush"}))
+        except Exception as e:
+            logger.info(f"Error flushing cut-off seq={sequence_id}: {e}")
 
     def _process_audio_data(self, audio):
         fmt = get_synth_audio_format(audio)
@@ -177,6 +204,10 @@ class SarvamSynthesizer(StreamSynthesizer):
                 return
 
             await self._wait_for_ws()
+            # Retired while waiting for the socket: a flush now may get no final and hold up every later turn's audio.
+            if not self.should_synthesize_response(sequence_id):
+                logger.info(f"Not synthesizing: sequence_id {sequence_id} retired while waiting for the socket")
+                return
 
             if text != "":
                 try:
@@ -208,6 +239,7 @@ class SarvamSynthesizer(StreamSynthesizer):
     async def receiver(self):
         not_connected_since = None
         draining_ws = None
+        drop_logged_for = None
         while True:
             try:
                 if self.conversation_ended:
@@ -243,8 +275,15 @@ class SarvamSynthesizer(StreamSynthesizer):
                 data = json.loads(response)
 
                 if data.get("type") == "audio":
-                    chunk = base64.b64decode(data["data"]["audio"])
-                    yield chunk
+                    owner = self.pending_flush_owner(draining_ws)
+                    if owner is not None and not self.should_synthesize_response(owner):
+                        # A cut-off turn still renders up to its final; if played, its tail would open the next reply.
+                        if owner != drop_logged_for:
+                            drop_logged_for = owner
+                            logger.info(f"Dropping audio owed to retired seq={owner}")
+                    else:
+                        chunk = base64.b64decode(data["data"]["audio"])
+                        yield chunk
 
                 event_type = data.get("data", {}).get("event_type") or data.get("event_type")
                 if event_type == "final":

@@ -174,6 +174,10 @@ S2S_STREAM_SID_TIMEOUT_S = 12.0
 S2S_GOODBYE_TIMEOUT_S = 10.0
 # How long a transfer waits for the model to speak its hold line before handing the call off.
 S2S_HOLD_LINE_TIMEOUT_S = 10.0
+# After a hangup, how long past the agent's queued audio to wait for the model to close its turn,
+# and the most that wait may take, so a long answer cannot hold the teardown.
+S2S_TURN_CLOSE_GRACE_S = 2.0
+S2S_TURN_CLOSE_MAX_WAIT_S = 15.0
 # Caller audio a speech-to-speech session keeps mapped to its send times. The provider's speech events name audio
 # seconds old (OpenAI's speech_started / speech_stopped as its VAD fires, Gemini's transcript offsets as the words
 # stream), so five minutes covers any lag with room to spare while the map stays bounded for a long call.

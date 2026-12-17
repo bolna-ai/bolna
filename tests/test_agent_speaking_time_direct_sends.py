@@ -68,6 +68,7 @@ def speaking_task_manager(output_provider="plivo"):
     tm.should_record = False
     tm.synthesizer_provider = "elevenlabs"
     tm.expressive_tags = False
+    tm._synthesizer_turn_ended = True
     return tm
 
 
