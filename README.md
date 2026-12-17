@@ -257,21 +257,42 @@ You can populate the `.env` file to use your own keys for providers.
 <summary>ASR Providers</summary><br>
 These are the current supported ASRs Providers:
 
-| Provider     | Environment variable to be added in `.env` file |
-|--------------|-------------------------------------------------|
-| Deepgram     | `DEEPGRAM_AUTH_TOKEN`                           |
+| Provider | Environment variable to be added in `.env` |
+| --- | --- |
+| Deepgram | `DEEPGRAM_AUTH_TOKEN` |
 | Zoom Scribe Live | `ZOOM_AI_API_KEY` |
 | Bolna (self-hosted, OpenAI Realtime transcription protocol) | `REALTIME_TRANSCRIBER_URL` (`{model}` is replaced by the model), `REALTIME_TRANSCRIBER_KEY` |
 
-[Test Zoom Scribe Live with a microphone or WAV file](examples/zoom_scribe_live.md).
+### Zoom Scribe Live
 
-Set `tools_config.transcriber` to use Zoom Scribe Live. For English Pro, use a Zoom AI Services key with premium model access.
+Set `ZOOM_AI_API_KEY` on the Bolna server and configure `tools_config.transcriber`.
+[Try the microphone or WAV example](examples/zoom_scribe_live.md).
 
 ```json
-{"provider": "zoom_scribe", "model": "zoom-scribe-en-pro", "language": "en"}
+{
+  "provider": "zoom_scribe",
+  "model": "zoom-scribe-multilingual",
+  "language": "auto",
+  "language_hints": ["en", "es"],
+  "keywords": "Bolna, Project Atlas",
+  "endpointing": 350
+}
 ```
 
-`zoom-scribe-multilingual` uses continuous language detection. Set `language` to `auto` to allow language changes during a call or to `ko` to limit detection to Korean. The other language-specific models are `zoom-scribe-en`, `zoom-scribe-zh`, `zoom-scribe-fr`, `zoom-scribe-it`, `zoom-scribe-pt`, `zoom-scribe-ja`, `zoom-scribe-ar`, `zoom-scribe-de` and `zoom-scribe-es`.
+| Setting | Behavior |
+| --- | --- |
+| `endpointing` | Scribe ends a turn after 350 ms of silence by default. The adapter clamps the value sent to Scribe to 200–2000 ms. Bolna also uses this setting when timing replies. |
+| `language` | With `zoom-scribe-multilingual`, continuous detection runs throughout the call. Omit the language or use `auto`, `multi`, `multilingual`, `unknown` or an empty string for no initial preference. A specific language sets the starting preference and still allows switching. |
+| `language_hints` | Optional list restricting multilingual detection. The adapter includes the starting language if specified. Omit the list to allow all ten languages. |
+| `keywords` | The first 100 comma-separated phrases go to Scribe as inline vocabulary. Numeric weights are stripped. Free-form `context` is not sent. |
+
+For single-language recognition use `zoom-scribe-en`, `zoom-scribe-zh`, `zoom-scribe-fr`, `zoom-scribe-it`,
+`zoom-scribe-pt`, `zoom-scribe-ja`, `zoom-scribe-ar`, `zoom-scribe-ko`, `zoom-scribe-de` or `zoom-scribe-es`.
+English Pro uses `zoom-scribe-en-pro` and requires premium access.
+
+Bolna streams audio, vocabulary, language settings and the run ID (when provided as `reference_id`)
+to `api.zoom.us`. Each connection uses a fresh `x-zm-trackingid` of the form
+`zoom_ai_community_bolna_<UUID>`. Bolna logs this ID for support.
 
 </details>
 &nbsp;<br>
