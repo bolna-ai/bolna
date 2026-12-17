@@ -23,6 +23,7 @@ from bolna.helpers.utils import (
     select_message_by_language,
     static_node_ends_call,
 )
+from bolna.helpers import expression_tags
 from bolna.helpers.expression_evaluator import evaluate_edge_expression, describe_edge_expression
 from bolna.enums import (
     ChatRole,
@@ -108,6 +109,7 @@ class GraphAgent(BaseAgent):
     def __init__(self, config: GraphAgentConfig, wrap_llm=None):
         super().__init__()
         self.config = config
+        self.expression_guide = ""  # the voice's tag guide, set by the task manager when expressive tags are on
         self.agent_information = self.config.get("agent_information")
         self.current_node_id = self.config.get("current_node_id")
         self.context_data = self.config.get("context_data") or {}
@@ -1305,7 +1307,7 @@ class GraphAgent(BaseAgent):
                     if msg.get("tool_calls"):
                         messages.append({"role": "assistant", "content": None, "tool_calls": msg["tool_calls"]})
                     elif msg.get("content"):
-                        messages.append({"role": "assistant", "content": msg["content"]})
+                        messages.append({"role": "assistant", "content": self._without_tags(msg["content"])})
                 elif role == "tool":
                     content = msg.get("content", "")
                     messages.append({"role": "tool", "tool_call_id": msg.get("tool_call_id", ""), "content": content})
@@ -1316,7 +1318,9 @@ class GraphAgent(BaseAgent):
                 role = msg.get("role")
                 content = msg.get("content")
                 if role in ("user", "assistant") and content:
-                    messages.append({"role": role, "content": content})
+                    messages.append(
+                        {"role": role, "content": self._without_tags(content) if role == "assistant" else content}
+                    )
 
         if len(messages) == 1:
             user_message = history[-1].get("content", "") if history else ""
@@ -1671,6 +1675,10 @@ class GraphAgent(BaseAgent):
         context = self._with_extracted_values(self.context_data)
         return update_prompt_with_context(text, context) if context else text
 
+    def _without_tags(self, text):
+        """An agent line as the router should read it: the words, without the expressive tags the guide asked for."""
+        return expression_tags.remove_tags(text) if self.expression_guide else text
+
     async def _build_messages(self, history: List[dict], meta_info: Optional[dict] = None) -> List[dict]:
         """Build messages array: system prompt + conversation history (+ optional trailing RAG)."""
         current_node = self.get_node_by_id(self.current_node_id)
@@ -1695,6 +1703,8 @@ class GraphAgent(BaseAgent):
             prompt = f"{agent_info}\n\n{node_prompt}"
         else:
             prompt = node_prompt
+        if self.expression_guide:
+            prompt = f"{prompt}\n\n{self.expression_guide}"
 
         # Labels the turns that follow as messages, so they read as the call so far and not
         # as more instructions.
