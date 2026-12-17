@@ -115,7 +115,7 @@ class OpenAITranscriber(BaseTranscriber):
         if self.telephony_provider == "twilio":
             self.encoding = "mulaw"
             self.input_sampling_rate = 8000
-        elif self.telephony_provider in ("plivo", "exotel", "vobiz"):
+        elif self.telephony_provider in ("plivo", "exotel", "vobiz", "vonage"):
             self.encoding = "linear16"
             self.input_sampling_rate = 8000
         else:

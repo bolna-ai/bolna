@@ -35,6 +35,10 @@ class TelephonyOutputHandler(DefaultOutputHandler):
         """Guarded send_text: raises asyncio.TimeoutError instead of hanging on a dead socket."""
         await asyncio.wait_for(self.websocket.send_text(message), timeout=OUTPUT_SEND_TIMEOUT_S)
 
+    async def _send_bytes(self, message):
+        """_send_text for a carrier that takes audio as binary messages."""
+        await asyncio.wait_for(self.websocket.send_bytes(message), timeout=OUTPUT_SEND_TIMEOUT_S)
+
     async def handle_interruption(self):
         pass
 
@@ -43,6 +47,10 @@ class TelephonyOutputHandler(DefaultOutputHandler):
 
     async def form_mark_message(self, mark_id):
         pass
+
+    async def _send_media(self, audio_data, audio_format):
+        media_message = await self.form_media_message(audio_data, audio_format)
+        await self._send_text(json.dumps(media_message))
 
     async def set_stream_sid(self, stream_id):
         self.stream_sid = stream_id
@@ -98,8 +106,7 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                             and meta_info["cached"] is True
                         ):
                             audio_format = "wav"
-                        media_message = await self.form_media_message(audio_chunk, audio_format)
-                        await self._send_text(json.dumps(media_message))
+                        await self._send_media(audio_chunk, audio_format)
                         sent = True
                         if (
                             meta_info.get("message_category", "") == "agent_welcome_message"
