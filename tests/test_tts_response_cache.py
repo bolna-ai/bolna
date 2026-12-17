@@ -21,6 +21,7 @@ CHUNKS = [(b"\x7f" * 8000, "Sure, which day"), (b"\x7e" * 16000, " suits you for
 def _forget():
     cache_module._manifests.clear()
     cache_module._loading.clear()
+    cache_module._recent_loads_fast.clear()
     tts_clips._clips.clear()
     tts_clips._clip_bytes = 0
 
@@ -83,7 +84,7 @@ async def test_line_is_stored_once_it_reaches_min_plays():
     assert client.put_object.await_args.kwargs["IfNoneMatch"] == "*", "only the first take of a line is stored"
     assert at.has(key, prefix)
     assert cache_module._manifests[prefix].keys[key] == '"take1"'
-    assert at.fetch(key) == ("mulaw", CHUNKS)
+    assert await at.fetch(key, prefix) == ("mulaw", CHUNKS)
 
     await _store(_cache(plays=21), client)
     client.put_object.assert_awaited_once()
@@ -114,7 +115,7 @@ async def test_an_expired_take_is_replaced_only_while_it_is_still_stored():
     tts_clips.remember_clip(key, encode_clip("mulaw", CHUNKS[:1]))
     prefix, key = await _store(cache, client)
     assert client.put_object.await_args.kwargs["IfMatch"] == '"abc"'
-    assert cache.fetch(key) == ("mulaw", CHUNKS), "the process that relearned the line plays its new take"
+    assert await cache.fetch(key, prefix) == ("mulaw", CHUNKS), "the process that relearned the line plays its new take"
 
     _forget()
     beaten = _s3("PreconditionFailed", "PreconditionFailed", modified=expired)
@@ -212,19 +213,110 @@ async def test_a_reported_finish_still_needs_a_plausible_length():
 async def test_unreadable_clip_reads_as_missing(blob):
     cache = _cache()
     tts_clips.remember_clip("key", blob)
-    assert cache.fetch("key") is None
+    assert await cache.fetch("key", "prefix") is None
+
+
+def _listed(cache, version='"a"'):
+    prefix = cache.prefix("voice", "mulaw")
+    key = cache.object_key(prefix, TEXT)
+    cache_module._manifests[prefix] = cache_module.Manifest(keys={key: version})
+    return prefix, key
+
+
+def _read_taking(seconds, on_read=None):
+    async def read(object_key):
+        await asyncio.sleep(seconds)
+        if on_read:
+            on_read(object_key)
+        return encode_clip("mulaw", CHUNKS)
+
+    return AsyncMock(side_effect=read)
+
+
+async def _loads_settle():
+    await asyncio.gather(*(load for load, _ in cache_module._loading.values()))
 
 
 @pytest.mark.asyncio
-async def test_a_clip_this_process_lacks_goes_live_and_loads_for_later():
+async def test_a_clip_this_process_lacks_is_waited_for_briefly():
     cache = _cache()
-    cache._read = AsyncMock(return_value=encode_clip("mulaw", CHUNKS))
+    prefix, key = _listed(cache)
+    cache._read = _read_taking(0.01)
 
-    assert cache.fetch("key") is None
-    await asyncio.gather(*list(cache_module._background))
+    assert await cache.fetch(key, prefix) == ("mulaw", CHUNKS)
+    cache._read.assert_awaited_once_with(key)
 
-    assert cache.fetch("key") == ("mulaw", CHUNKS)
-    cache._read.assert_awaited_once_with("key")
+
+@pytest.mark.asyncio
+async def test_a_clip_that_misses_the_wait_goes_live_and_loads_for_the_next_play():
+    cache = _cache()
+    prefix, key = _listed(cache)
+    cache._read = _read_taking(cache_module.MISS_WAIT_S + 0.05)
+
+    assert await cache.fetch(key, prefix) is None
+    await _loads_settle()
+
+    assert await cache.fetch(key, prefix) == ("mulaw", CHUNKS)
+    cache._read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_abandoned_mid_wait_leaves_the_shared_read_running():
+    cache = _cache()
+    prefix, key = _listed(cache)
+    cache._read = _read_taking(0.05)
+
+    abandoned = asyncio.create_task(cache.fetch(key, prefix))
+    waiting = asyncio.create_task(cache.fetch(key, prefix))
+    await asyncio.sleep(0.01)
+    abandoned.cancel()
+
+    assert await waiting == ("mulaw", CHUNKS)
+    cache._read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_slow_recent_loads_skip_the_wait():
+    cache = _cache()
+    prefix, key = _listed(cache)
+    cache_module._recent_loads_fast.extend([False] * 2)
+    cache._read = _read_taking(0.05)
+
+    started = time.perf_counter()
+    assert await cache.fetch(key, prefix) is None
+    assert time.perf_counter() - started < 0.02, "the reply went live without waiting"
+    await _loads_settle()
+    assert tts_clips.recall_clip(key) is not None, "the clip still loads for the next play"
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_read_counts_as_slow_and_holds_no_later_reply():
+    cache = _cache()
+    prefix, key = _listed(cache)
+    cache_module._recent_loads_fast.extend([True] * 10)
+    cache._read = _read_taking(cache_module.MISS_WAIT_S * 3)
+
+    assert await cache.fetch(key, prefix) is None
+    assert cache_module._recent_loads_fast[-1] is False, "counted slow before the read ends"
+    started = time.perf_counter()
+    assert await cache.fetch(key, prefix) is None
+    assert time.perf_counter() - started < 0.02, "a later reply does not wait on the stalled read"
+    await _loads_settle()
+    cache._read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_take_replaced_while_it_loads_is_not_kept():
+    cache = _cache()
+    prefix, key = _listed(cache)
+
+    def replaced(object_key):
+        cache_module._manifests[prefix].keys[object_key] = '"b"'
+
+    cache._read = _read_taking(0.01, replaced)
+
+    assert await cache.fetch(key, prefix) is None
+    assert tts_clips.recall_clip(key) is None, "the next play loads the take now listed"
 
 
 @pytest.mark.asyncio
@@ -289,6 +381,11 @@ def _tm(cache):
     synth = MagicMock(spec=["get_engine", "_upsert_turn_latency"])
     tm.tools = {"output": SimpleNamespace(get_provider=lambda: "plivo"), "synthesizer": synth}
     tm._TaskManager__enqueue_synthesized = MagicMock()
+    tm.conversation_ended = False
+    tm.interruption_manager = MagicMock()
+    tm.interruption_manager.is_valid_sequence.return_value = True
+    tm.turn_audio_flush_claims = 0
+    tm._turn_audio_flushed = asyncio.Event()
     return tm
 
 
@@ -328,6 +425,32 @@ async def test_unreadable_stored_reply_goes_live():
     assert not await tm._TaskManager__replay_cached_reply(TEXT, _reply_meta())
     tm._TaskManager__enqueue_synthesized.assert_not_called()
     assert tm.synthesizer_cached_characters == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read_s, newer_turn_claims_the_flag",
+    [(0.03, False), (cache_module.MISS_WAIT_S + 0.05, True)],
+    ids=["clip_arrives", "wait_times_out"],
+)
+async def test_a_reply_dropped_while_its_clip_loads_plays_nothing(read_s, newer_turn_claims_the_flag):
+    cache = _cache()
+    prefix, key = _listed(cache)
+    cache._read = _read_taking(read_s)
+    tm = _tm(cache)
+    tm.turn_audio_flush_claims = 1
+
+    with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+        reply = asyncio.create_task(tm._TaskManager__replay_cached_reply(TEXT, _reply_meta()))
+        await asyncio.sleep(0.01)
+        tm.interruption_manager.is_valid_sequence.return_value = False
+        if newer_turn_claims_the_flag:
+            tm.turn_audio_flush_claims = 2
+        assert await reply, "neither the clip nor live audio plays"
+
+    tm._TaskManager__enqueue_synthesized.assert_not_called()
+    assert tm.synthesizer_cached_characters == 0 and not tm._replayed_reply_keys
+    assert tm._turn_audio_flushed.is_set() is not newer_turn_claims_the_flag
 
 
 @pytest.mark.asyncio

@@ -8681,7 +8681,14 @@ class TaskManager(BaseManager):
         if object_key in self._replayed_reply_keys:
             return False
         started = time.perf_counter()
-        clip = cache.fetch(object_key)
+        flush_claim = self.turn_audio_flush_claims
+        clip = await cache.fetch(object_key, prefix)
+        if self.conversation_ended or not self.interruption_manager.is_valid_sequence(meta_info["sequence_id"]):
+            logger.info(f"Sequence {meta_info['sequence_id']} was dropped while its reply clip loaded, not playing it")
+            # Nothing reaches the output loop for this turn, so release the flag its end marker would have.
+            if flush_claim == self.turn_audio_flush_claims:
+                self._turn_audio_flushed.set()
+            return True
         if clip is None:
             return False
         audio_format, chunks = clip
