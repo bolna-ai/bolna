@@ -278,6 +278,42 @@ async def test_pre_call_webhook_dispatch_mode(monkeypatch):
     assert "provider" not in body  # common fields added by backend, not here
 
 
+async def test_pre_call_webhook_dispatch_sends_callback_token(monkeypatch):
+    monkeypatch.setenv("PRE_CALL_WEBHOOK_DISPATCH_URL", "https://ts.example/dispatch_pre_call_webhook")
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    me = _make_self()
+
+    with (
+        patch("bolna.agent_manager.task_manager.aiohttp.ClientSession", _FakeSession),
+        patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+    ):
+        TaskManager.fire_pre_call_webhook(me, "https://customer/notify", "custom_task_x", {}, {})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    sent = _FakeSession.last_post
+    assert sent["url"] == "https://ts.example/dispatch_pre_call_webhook"
+    assert sent["kwargs"]["headers"] == {"Authorization": "Bearer callback-secret"}
+
+
+async def test_pre_call_webhook_fallback_never_sends_callback_token(monkeypatch):
+    monkeypatch.delenv("PRE_CALL_WEBHOOK_DISPATCH_URL", raising=False)
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    me = _make_self()
+
+    with (
+        patch("bolna.agent_manager.task_manager.aiohttp.ClientSession", _FakeSession),
+        patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+    ):
+        TaskManager.fire_pre_call_webhook(me, "https://hook.example/notify", "custom_task_x", {}, {})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    sent = _FakeSession.last_post
+    assert sent["url"] == "https://hook.example/notify"
+    assert not sent["kwargs"].get("headers")
+
+
 async def test_pre_call_webhook_lazy_inits_background_tasks():
     """fire_pre_call_webhook must work even if __init__ never set background_tasks
     (regression guard: prod hit 'TaskManager has no attribute background_tasks' after a

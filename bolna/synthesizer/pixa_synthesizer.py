@@ -67,6 +67,8 @@ class PixaSynthesizer(BaseSynthesizer):
         self.current_turn_id = None
         self.current_sequence_id = None
         self.current_tts_start_ms = None
+        self.ws_send_time = None
+        self.current_turn_ttfb = None
         self.current_text = ""
 
         self.api_host = os.environ.get("PIXA_TTS_HOST", "hindi.heypixa.ai")
@@ -102,6 +104,9 @@ class PixaSynthesizer(BaseSynthesizer):
             return audio_bytes
 
     async def handle_interruption(self):
+        # The interrupted turn's end is dropped with its context, so its clock must not carry into the next turn.
+        self.ws_send_time = None
+        self.current_turn_ttfb = None
         try:
             if self.context_id:
                 self.context_ids_to_ignore.add(self.context_id)
@@ -148,6 +153,9 @@ class PixaSynthesizer(BaseSynthesizer):
             if text != "":
                 try:
                     input_message = self.form_payload(text, is_final=False)
+                    # Once per turn, at the first text sent on a ready socket, as the other providers start the clock.
+                    if self.ws_send_time is None:
+                        self.ws_send_time = time.perf_counter()
                     await self.websocket_holder["websocket"].send(json.dumps(input_message))
                 except Exception as e:
                     logger.error(f"Error sending chunk: {e}")
@@ -271,12 +279,10 @@ class PixaSynthesizer(BaseSynthesizer):
                     raise Exception(self.connection_error)
                 if len(self.text_queue) > 0:
                     self.meta_info = self.text_queue.popleft()
-                    try:
-                        if self.current_turn_start_time is not None:
-                            first_result_latency = time.perf_counter() - self.current_turn_start_time
-                            self.meta_info["synthesizer_latency"] = first_result_latency
-                    except Exception:
-                        pass
+                    # The turn's first audio only: the end-of-stream marker is not audio.
+                    if message != b"\x00" and self.current_turn_ttfb is None and self.ws_send_time is not None:
+                        self.current_turn_ttfb = time.perf_counter() - self.ws_send_time
+                        self.meta_info["synthesizer_latency"] = self.current_turn_ttfb
 
                 # Defensive check for meta_info
                 if self.meta_info is None:
@@ -308,8 +314,10 @@ class PixaSynthesizer(BaseSynthesizer):
                                     "turn_id": self.current_turn_id,
                                     "sequence_id": self.current_sequence_id,
                                     "tts_start_ms": self.current_tts_start_ms,
-                                    "first_result_latency_ms": round(
-                                        (self.meta_info.get("synthesizer_latency", 0)) * 1000
+                                    "first_result_latency_ms": (
+                                        round(self.current_turn_ttfb * 1000)
+                                        if self.current_turn_ttfb is not None
+                                        else None
                                     ),
                                     "total_stream_duration_ms": round(total_stream_duration * 1000),
                                 }
@@ -318,6 +326,8 @@ class PixaSynthesizer(BaseSynthesizer):
                             self.current_turn_id = None
                             self.current_sequence_id = None
                             self.current_tts_start_ms = None
+                            self.ws_send_time = None
+                            self.current_turn_ttfb = None
                     except Exception:
                         pass
 

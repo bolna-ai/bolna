@@ -3,6 +3,7 @@ replacement, socket loss, error frames, and the one-shot clip paths. No network.
 
 import asyncio
 import json
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -196,6 +197,34 @@ async def test_the_end_of_the_turn_flushes_an_unfinished_sentence():
     assert _texts(ws) == []
     await synth.sender("", 1, end_of_llm_stream=True)
     assert _texts(ws) == ["One moment"]
+
+
+@pytest.mark.asyncio
+async def test_first_audio_clock_starts_when_the_first_text_is_sent_not_while_it_is_held():
+    synth = _synth()
+    ws = _connected(synth)
+    await synth.sender("One moment", 1)
+    assert _texts(ws) == []
+    assert synth.ws_send_time is None
+
+    await synth.sender("", 1, end_of_llm_stream=True)
+    assert _texts(ws) == ["One moment"]
+    assert synth.ws_send_time is not None
+
+
+@pytest.mark.asyncio
+async def test_first_audio_clock_starts_only_once_the_socket_is_ready():
+    synth = _synth()
+    sending = asyncio.create_task(synth.sender("Thanks for calling.", 1, end_of_llm_stream=True))
+    await asyncio.sleep(0.05)
+
+    connected_at = time.perf_counter()
+    ws = _connected(synth)
+    synth.websocket_ready.set()
+    await sending
+
+    assert _texts(ws) == ["Thanks for calling."]
+    assert synth.ws_send_time >= connected_at
 
 
 async def test_held_text_from_a_retired_turn_is_never_sent():

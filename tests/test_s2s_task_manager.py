@@ -61,6 +61,9 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
     tm._s2s_welcome_sent = True
     tm._s2s_agent_speaking = False
     tm._s2s_turn_seq = 0
+    tm.s2s_response_spoke = False
+    tm.s2s_first_response_closed = False
+    tm.s2s_speaking_sequence_id = 0
     tm._s2s_playout_until = 0.0
     tm.interruption_manager = MagicMock()
     tm.last_transmitted_timestamp = 0
@@ -80,6 +83,7 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
         tool_call_finished=MagicMock(),
         take_unfinished_turn=MagicMock(return_value=("", None)),
         has_open_turn=MagicMock(return_value=False),
+        set_sequence_id_source=MagicMock(),
     )
     output = SimpleNamespace(
         handle=AsyncMock(), handle_interruption=AsyncMock(), get_provider=MagicMock(return_value=io_provider)
@@ -465,7 +469,7 @@ class TestAudioOutput:
 
     def test_hangup_audio_is_tagged_so_it_bypasses_interruption_gating(self):
         tm = make_tm()
-        tm._s2s_turn_seq = 1  # past the welcome turn, which carries its own category
+        tm.s2s_first_response_closed = True  # past the welcome turn, which carries its own category
         assert "message_category" not in tm._s2s_meta()
         tm._s2s_hangup_after_response = True
         assert tm._s2s_meta()["message_category"] == "agent_hangup"
@@ -510,7 +514,8 @@ class TestBargeInAccounting:
 
     async def test_speech_over_agent_audio_counts_as_an_interruption(self):
         tm = make_tm()
-        await self._run_events(tm, [s2s_events.AudioDelta(data=_silence_pcm(4800)), s2s_events.Interrupted()])
+        # 2s of 24k audio, so it is still playing at the barge-in even after a GC pause on a busy runner.
+        await self._run_events(tm, [s2s_events.AudioDelta(data=_silence_pcm(48000)), s2s_events.Interrupted()])
 
         tm.interruption_manager.on_interruption_triggered.assert_called_once()
 
@@ -543,7 +548,7 @@ class TestBargeInAccounting:
         tm.interruption_manager.on_interruption_triggered.assert_not_called()
         tm.interruption_manager.on_user_speech_started.assert_called_once()
 
-    async def test_agent_speech_window_opens_once_per_turn_and_closes_on_done(self):
+    async def test_agent_speech_window_extends_to_each_chunks_playout_end_and_outlives_done(self):
         tm = make_tm()
         await self._run_events(
             tm,
@@ -554,8 +559,10 @@ class TestBargeInAccounting:
             ],
         )
 
-        tm.interruption_manager.on_agent_speech_started.assert_called_once_with(0)
-        tm.interruption_manager.on_agent_speech_ended.assert_called_once()
+        first, second = tm.interruption_manager.on_agent_speech_started.call_args_list
+        assert first.args[0] == second.args[0] == 0
+        assert first.args[1] < second.args[1] == tm._s2s_playout_until
+        tm.interruption_manager.on_agent_speech_ended.assert_not_called()
         assert tm._s2s_turn_seq == 1
 
     async def test_a_completed_turn_after_a_barge_in_counts_as_recovery(self):
@@ -563,7 +570,7 @@ class TestBargeInAccounting:
         await self._run_events(
             tm,
             [
-                s2s_events.AudioDelta(data=_silence_pcm(4800)),
+                s2s_events.AudioDelta(data=_silence_pcm(48000)),  # 2s, still playing at the barge-in
                 s2s_events.Interrupted(),
                 s2s_events.AudioDelta(data=_silence_pcm(4800)),
                 s2s_events.ResponseDone(transcript="sure", usage=None),
@@ -584,7 +591,7 @@ class TestWelcomeMessageMarking:
 
     def test_later_turns_are_not_tagged(self):
         tm = make_tm()
-        tm._s2s_turn_seq = 1
+        tm.s2s_first_response_closed = True
         assert "message_category" not in tm._s2s_meta()
 
     def test_hangup_tagging_wins_over_the_welcome_tag(self):

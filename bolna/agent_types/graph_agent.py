@@ -46,6 +46,7 @@ from bolna.constants import (
     HANGUP_AFTER_REPLY,
     LANGUAGE_NAMES,
     LLM_VENDOR_ENDPOINTS,
+    NODE_LLM_MODEL,
     RESPONSES_API_MODEL_PREFIXES,
     canonical_model,
     default_routing_reasoning_effort,
@@ -146,8 +147,12 @@ class GraphAgent(BaseAgent):
         # an instance. Populated lazily; a graph with no overrides never allocates one.
         self._conversation_llm_cache: "OrderedDict[str, Any]" = OrderedDict()
         self._conversation_llm_cache_max_size = 20
+        # The model each cached override client serves, by the same key.
+        self.conversation_llm_models: Dict[str, str] = {}
         # The client serving the active node; interruption hooks follow this, not self.llm.
         self._active_conversation_llm = None
+        # The active node's own model, None while the agent's LLM serves it.
+        self.active_conversation_model: Optional[str] = None
 
         # Routing runs on its own LLM, built from the same registry as the conversation model.
         self.routing_provider = self.config.get("routing_provider")
@@ -271,7 +276,7 @@ class GraphAgent(BaseAgent):
         cache_key = self._conversation_cache_key(node, override)
         llm = self._conversation_llm_cache.get(cache_key)
         if llm is not None:
-            return self._activate_conversation_llm(llm)
+            return self._activate_conversation_llm(llm, self.conversation_llm_models.get(cache_key))
 
         node_id = (node or {}).get("id")
         try:
@@ -289,20 +294,24 @@ class GraphAgent(BaseAgent):
             llm = self._join_fallback_chain(llm, kwargs.get("provider"), kwargs.get("model"))
         if len(self._conversation_llm_cache) >= self._conversation_llm_cache_max_size:
             evicted_key, evicted = self._conversation_llm_cache.popitem(last=False)
+            self.conversation_llm_models.pop(evicted_key, None)
             self._close_conversation_llm(evicted, evicted_key)
         self._conversation_llm_cache[cache_key] = llm
+        self.conversation_llm_models[cache_key] = kwargs.get("model")
         logger.info(
             f"Conversation LLM override ready: {kwargs.get('model')} on {kwargs.get('provider')} "
             f"(effort={kwargs.get('reasoning_effort')}, responses_api={kwargs.get('use_responses_api', False)}) "
             f"for node {node_id!r}"
         )
-        return self._activate_conversation_llm(llm)
+        return self._activate_conversation_llm(llm, kwargs.get("model"))
 
-    def _activate_conversation_llm(self, llm):
-        """Make llm the serving client. One that did not serve the previous turn cannot chain onto it."""
+    def _activate_conversation_llm(self, llm, model: Optional[str] = None):
+        """Make llm the serving client; model is the node's own, None for the agent's LLM.
+        One that did not serve the previous turn cannot chain onto it."""
         if llm is not self._active_conversation_llm:
             llm.invalidate_response_chain()
         self._active_conversation_llm = llm
+        self.active_conversation_model = model
         return llm
 
     def _conversation_cache_key(self, node: Optional[dict], override: dict) -> str:
@@ -331,6 +340,7 @@ class GraphAgent(BaseAgent):
             self._conversation_llm_for(node)
         # Prewarming resolves nodes that are not active yet; the first turn re-resolves its own.
         self._active_conversation_llm = self.llm
+        self.active_conversation_model = None
 
     def _build_conversation_llm(self, override: dict, node_id=None):
         """Derive a client from the override's (provider, model), not by patching the agent's.
@@ -1608,6 +1618,9 @@ class GraphAgent(BaseAgent):
         if ends_call:
             # A chained Responses request does not resend the system prompt, which carries the closing instruction.
             node_llm.invalidate_response_chain()
+        if meta_info is not None:
+            # Set every turn: a follow-up's meta_info is copied from a turn that may have run on another node.
+            meta_info[NODE_LLM_MODEL] = self.active_conversation_model
         spoke = False
         async for chunk in node_llm.generate_stream(
             messages, synthesize=synthesize, meta_info=meta_info, tool_choice=tool_choice, tools=tools

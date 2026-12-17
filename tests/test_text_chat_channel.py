@@ -11,6 +11,7 @@ from fastapi import WebSocketDisconnect
 from pydantic import ValidationError
 
 import bolna.agent_manager.task_manager as task_manager_module
+from bolna.agent_manager.models import ComponentLatencies
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.enums import ChatFirstTurn, HangupReason, LogComponent, LogDirection
 from bolna.helpers.conversation_history import ConversationHistory
@@ -46,6 +47,10 @@ def make_chat_tm():
     tm._chat_lid_turns = []
     tm._chat_reply_script = None
     tm._chat_lid_events = []
+    # A tool follow-up records its own LLM row.
+    tm.llm_latencies = ComponentLatencies()
+    tm.llm_config = {}
+    tm.conversation_start_init_ts = 0
     return tm
 
 

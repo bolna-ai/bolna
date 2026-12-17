@@ -577,3 +577,32 @@ def test_provider_health_names_each_speech_provider_by_its_configured_model():
     pool.serving_config = {"provider": "polly", "provider_config": {"engine": "neural", "voice": "Kajal"}}
     tm.tools = {"synthesizer": pool}
     assert component_model("synthesizer") is None
+
+
+def test_a_multilingual_pool_gives_the_language_detector_the_calls_soniox_regions(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tmmod, "SUPPORTED_TRANSCRIBER_PROVIDERS", {"soniox": recorder(calls, "soniox")})
+    pool = MagicMock()
+    monkeypatch.setattr(tmmod, "TranscriberPool", pool)
+    leg = {"provider": "soniox", "model": "stt-rt-v5"}
+    tm = setup_tm(
+        {
+            "tools_config": {
+                "input": {"provider": "plivo"},
+                "language_switch_lid_provider": "soniox",
+                "transcriber": {
+                    "provider": "soniox",
+                    "active": "hi",
+                    "multilingual": {"hi": {**leg, "language": "hi"}, "en": {**leg, "language": "en"}},
+                },
+            }
+        },
+        kwargs={"soniox_regions": ["in", "eu"]},
+    )
+    tm._TaskManager__language_switch_enabled = lambda: False
+
+    TaskManager._TaskManager__setup_transcriber.__get__(tm, TaskManager)()
+
+    pool_kwargs = pool.call_args.kwargs
+    assert pool_kwargs["lid_provider"] == "soniox"
+    assert pool_kwargs["lid_config"]["soniox_regions"] == ["in", "eu"]
