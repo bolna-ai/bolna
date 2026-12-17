@@ -13,9 +13,12 @@ load_dotenv()
 
 # Vonage carries L16 as 20 ms messages, 320 bytes at 8 kHz.
 FRAME_BYTES = 320
+FRAME_S = 0.02
 # It queues 3072 messages, about 60 s of audio. A reply is handed over faster than it plays, so past this much queued
 # audio the next chunk waits; the rest of the queue is room for that chunk and the marks.
 MAX_QUEUED_AUDIO_S = 30
+# A chunk longer than that room, like a long cached clip, sends its frames only while the queue holds less than this.
+QUEUE_LIMIT_S = 55
 
 
 class VonageOutputHandler(TelephonyOutputHandler):
@@ -33,29 +36,42 @@ class VonageOutputHandler(TelephonyOutputHandler):
         # A chunk is many messages: a clear sent between them would leave the rest of the chunk playing.
         self._send_lock = asyncio.Lock()
         self._interruptions = 0
+        # Interruptions waiting for that lock. The chunk holding it stops at its next frame, so clear isn't held up.
+        self._pending_interruptions = 0
         # Audio short of a full frame, sent with the next chunk of the reply.
         self._partial_frame = b""
+        # When the audio sent so far will have played; until then the rest of it is in Vonage's queue.
+        self._playing_until = 0.0
 
     async def handle_interruption(self):
-        async with self._send_lock:
-            if self._closed:
-                return
-            try:
-                logger.info("interrupting because user spoke in between")
-                self._interruptions += 1
-                self._partial_frame = b""
-                await self._send_text(json.dumps({"action": "clear"}))
-                self.mark_event_meta_data.clear_data()
-            except Exception as e:
-                logger.info(f"WebSocket closed during interruption: {e}")
-                self._closed = True
+        self._pending_interruptions += 1
+        try:
+            async with self._send_lock:
+                if self._closed:
+                    return
+                try:
+                    logger.info("interrupting because user spoke in between")
+                    self._interruptions += 1
+                    self._partial_frame = b""
+                    self._playing_until = 0.0
+                    await self._send_text(json.dumps({"action": "clear"}))
+                    self.mark_event_meta_data.clear_data()
+                except Exception as e:
+                    logger.info(f"WebSocket closed during interruption: {e}")
+                    self._closed = True
+        finally:
+            self._pending_interruptions -= 1
 
     async def form_mark_message(self, mark_id):
         return {"action": "notify", "payload": {"name": mark_id}}
 
     async def _send_media(self, audio_data, audio_format):
         for start in range(0, len(audio_data), FRAME_BYTES):
+            await self._wait_for_queue_space(QUEUE_LIMIT_S)
+            if self._pending_interruptions or self._closed:
+                return  # the caller cut the reply off, or the call ended
             await self._send_bytes(audio_data[start : start + FRAME_BYTES])
+            self._playing_until = max(self._playing_until, time.time()) + FRAME_S
 
     def _to_frames(self, audio, meta_info):
         """The chunk as L16 in whole frames, with what the last one left over in front. The end of a reply is padded
@@ -81,18 +97,15 @@ class VonageOutputHandler(TelephonyOutputHandler):
             audio, self._partial_frame = audio[:-remainder], audio[-remainder:]
         return audio or b"\x00"
 
-    async def _wait_for_queue_space(self):
-        while (
-            not self._closed
-            and self.mark_event_meta_data.get_all_audio_playing_until() - time.time() > MAX_QUEUED_AUDIO_S
-        ):
+    async def _wait_for_queue_space(self, max_queued_s):
+        while not self._closed and not self._pending_interruptions and self._playing_until - time.time() > max_queued_s:
             await asyncio.sleep(0.1)
 
     async def handle(self, ws_data_packet):
         interruptions = self._interruptions
-        await self._wait_for_queue_space()
+        await self._wait_for_queue_space(MAX_QUEUED_AUDIO_S)
         async with self._send_lock:
-            if interruptions != self._interruptions:
+            if interruptions != self._interruptions or self._pending_interruptions:
                 return  # the caller cut the reply off while this chunk waited
             audio, meta_info = ws_data_packet.get("data"), ws_data_packet.get("meta_info")
             if audio:
