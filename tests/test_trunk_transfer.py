@@ -54,6 +54,7 @@ def _make_tm(mode, *, has_transfer, provider="trunk"):
     tm.transfer_call_params = {"provider": provider}
     tm.s2s_config = None
     tm.is_web_based_call = False
+    tm.max_call_seconds = 0
     tm.start_time = time.time()
     tm.stream_sid_ts = None
     tm.welcome_message_delay = 0
@@ -68,9 +69,10 @@ def _make_tm(mode, *, has_transfer, provider="trunk"):
     tm.response_in_pipeline = False
     tm._synthesis_awaiting_first_audio = False
     tm.repeat_after_silence_seconds = cfg["repeat"]
+    tm.opening_node = None
+    tm.fixed_line_categories = set()
     tm.max_silence_repeats = DEFAULT_MAX_SILENCE_REPEATS
     tm._silence_repeats_sent = 0
-    tm._silence_period = None
     tm.hang_conversation_after = cfg["hang_after"]
     tm.trigger_user_online_message_after = cfg["trigger_online"]
     tm.asked_if_user_is_still_there = False
@@ -180,7 +182,7 @@ class _FakeSession:
     """Stands in for aiohttp.ClientSession: one canned /process_transfer answer, payload captured."""
 
     def __init__(self, status=200, body='{"success": true}'):
-        self.status, self.body, self.posted = status, body, None
+        self.status, self.body, self.posted, self.headers = status, body, None, None
 
     def __call__(self, *args, **kwargs):
         return self
@@ -191,14 +193,15 @@ class _FakeSession:
     async def __aexit__(self, *exc):
         return False
 
-    def post(self, url, json=None):
-        self.posted = json
+    def post(self, url, json=None, headers=None, **kwargs):
+        self.posted, self.headers = json, headers
         return _FakeResponse(self.status, self.body)
 
 
 @pytest.fixture
 def transfer_webhook(fast_clock, monkeypatch):
     monkeypatch.setattr(task_manager_module, "convert_to_request_log", MagicMock())
+    monkeypatch.setenv("CALL_TRANSFER_WEBHOOK_URL", "http://backend/process_transfer")
 
     def _install(**kwargs):
         session = _FakeSession(**kwargs)
@@ -211,7 +214,7 @@ def transfer_webhook(fast_clock, monkeypatch):
 async def _call_transfer_tool(tm):
     """The LLM's transfer_call, down the same tool-call path a live turn takes."""
     await tm._TaskManager__execute_function_call(
-        "http://backend/process_transfer",
+        None,
         "POST",
         None,
         None,
@@ -240,6 +243,41 @@ async def test_a_trunk_transfer_post_carries_the_trunk_label_and_a_call_sid(tran
     assert (session.posted["provider"], session.posted["call_sid"]) == ("trunk", call_sid)
     assert tm.tools["input"].io_provider == "freeswitch"
     assert tm._trunk_transfer_ringing()
+
+
+async def test_the_operator_transfer_post_carries_the_callback_token(transfer_webhook, monkeypatch):
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    session = transfer_webhook()
+
+    await _call_transfer_tool(tm)
+
+    assert session.headers == {"Authorization": "Bearer callback-secret"}
+
+
+@pytest.mark.parametrize(
+    "secret,headers",
+    [("callback-secret\n", {"Authorization": "Bearer callback-secret"}), (" \n", {})],
+)
+def test_the_callback_token_is_stripped_before_it_becomes_a_header(monkeypatch, secret, headers):
+    monkeypatch.setenv("TS_CALLBACK_SECRET", secret)
+
+    assert task_manager_module.operator_callback_headers() == headers
+
+
+async def test_a_customer_transfer_url_never_gets_the_callback_token(transfer_webhook, monkeypatch):
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    monkeypatch.setattr(task_manager_module, "validate_outbound_url", AsyncMock())
+    monkeypatch.setattr(task_manager_module, "outbound_connector", MagicMock(return_value=None))
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    session = transfer_webhook()
+
+    await tm._execute_transfer_call_webhook(
+        "transfer_call", "https://customer.example/transfer", None, {"tool_call_id": "call-1"}, {}
+    )
+
+    assert session.posted is not None
+    assert session.headers is None
 
 
 @pytest.mark.parametrize(
@@ -271,3 +309,20 @@ async def test_stopping_a_fork_the_node_already_dropped_closes_nothing(client_st
 
     assert handler.websocket.close.await_count == (client_state == WebSocketState.CONNECTED)
     assert handler.running is False
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["ringing", "refused"])
+async def test_no_hangup_closes_the_fork_while_a_trunk_transfer_rings(refused):
+    # A refused transfer dialled nothing, so its hangup still goes through.
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    tm.has_transfer = True
+    tm._trunk_transfer_refused = refused
+    tm._hangup_processing = False
+    tm.hangup_decision_at = None
+    tm.call_hangup_message_config = None
+    tm._TaskManager__end_without_goodbye = AsyncMock()
+
+    await tm.process_call_hangup()
+
+    assert tm._TaskManager__end_without_goodbye.await_count == refused
+    assert tm.hangup_triggered is refused
