@@ -83,6 +83,7 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
         tool_call_finished=MagicMock(),
         take_unfinished_turn=MagicMock(return_value=("", None)),
         has_open_turn=MagicMock(return_value=False),
+        close_caller_utterance=MagicMock(return_value=[]),
         set_sequence_id_source=MagicMock(),
     )
     output = SimpleNamespace(
@@ -269,6 +270,8 @@ class TestHangupMidTurn:
         tm.s2s = SimpleNamespace(welcome_audio_gate_ms=0)
         tm.kwargs["agent_welcome_message"] = ""
         tm.on_turn_usage = AsyncMock()
+        tm.user_spoke = False
+        tm._s2s_hangup_wait_s = 0.0
         gemini = GeminiLiveS2S(system_prompt="p", voice="Kore", model="gemini-3.1-flash-live-preview", api_key="k")
         gemini.connect = AsyncMock()
         gemini._ws = _GoesQuietAfter(
@@ -373,19 +376,61 @@ class TestHangupMidTurn:
 
         assert delivered == []
 
-    async def test_the_callers_last_words_are_kept_with_the_answer_after_hangup(self):
-        # Gemini finalises the caller's words only once it starts answering, which can be after the hangup.
+    async def test_the_callers_last_words_are_kept_without_waiting_for_a_reply(self):
+        # Gemini closes the caller's words only by answering, and with the caller gone that reply
+        # would be heard by nobody yet still billed.
         tm, _ = await self._run_call(
             lambda tm: [
                 {"serverContent": {"inputTranscription": {"text": "Okay, bye."}}},
                 lambda: _hang_up(tm),
-                {"serverContent": {"outputTranscription": {"text": "Goodbye!"}}},
-                {"serverContent": {"turnComplete": True}},
             ]
         )
 
         tm.conversation_history.append_user.assert_called_once_with("Okay, bye.")
-        tm.conversation_history.append_assistant.assert_called_once_with("Goodbye!")
+        assert tm.user_spoke is True
+        assert tm._s2s_hangup_wait_s == 0.0
+
+    async def test_a_welcome_asked_for_but_not_yet_spoken_at_hangup_is_still_billed(self):
+        # Gemini is already generating the welcome; the caller just hung up before its first audio.
+        tm, request_log = await self._run_call(
+            lambda tm: [
+                lambda: tm.tools["s2s"].trigger_response("Say: Hi."),
+                lambda: _hang_up(tm),
+                {"serverContent": {"outputTranscription": {"text": "Hi."}}},
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        tm.conversation_history.append_assistant.assert_called_once_with("Hi.")
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+
+    async def test_a_reply_interrupted_after_the_hangup_ends_the_wait(self):
+        # Gemini stops generating on a barge-in, so nothing is left to wait for.
+        tm, _ = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Our plans start "}}},
+                lambda: _hang_up(tm),
+                {"serverContent": {"interrupted": True}},
+            ]
+        )
+
+        tm.conversation_history.append_assistant.assert_called_once_with("Our plans start")
+        assert tm._s2s_hangup_wait_s < 0.2
+
+    async def test_caller_words_gemini_finalises_after_the_hangup_count_as_the_caller_speaking(self):
+        tm, _ = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Sure, "}}},
+                lambda: _hang_up(tm),
+                {"serverContent": {"inputTranscription": {"text": "thanks"}}},
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        tm.conversation_history.append_user.assert_called_once_with("thanks")
+        assert tm.user_spoke is True
 
     async def test_the_wait_for_a_long_answer_is_capped(self):
         five_seconds = base64.b64encode(_silence_pcm(24000 * 5)).decode()

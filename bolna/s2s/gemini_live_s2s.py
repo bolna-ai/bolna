@@ -107,6 +107,8 @@ class GeminiLiveS2S(BaseS2SProvider):
         self.input_transcript_end_wall: Optional[float] = None
         # The model has started answering; caller words arriving now are late fragments of the answered utterance.
         self.model_answering = False
+        # A complete turn has gone to Gemini (greeting, tool results, keypad), so a reply is coming before its first audio.
+        self._reply_requested = False
 
     def _take_input_transcript(self) -> str:
         """Return the caller's accumulated words and reset, so they are emitted once."""
@@ -117,11 +119,16 @@ class GeminiLiveS2S(BaseS2SProvider):
     def take_unfinished_turn(self) -> tuple[str, Optional[S2SUsage]]:
         transcript, self._current_response_transcript = self._current_response_transcript.strip(), ""
         usage, self._turn_usage = self._turn_usage, None
-        self.cancel_turn()
+        if self.has_open_turn():
+            # The hangup cut the reply the way a barge-in does, so its latency row stays, marked cancelled.
+            self.cancel_turn()
+        else:
+            self.clear_turn()
         return transcript, usage
 
     def has_open_turn(self) -> bool:
-        return self._turn_start_time is not None or bool(self._current_response_transcript)
+        # Only a reply already coming: the caller's own words would just prompt a new one nobody hears, yet billed.
+        return self.model_answering or self._reply_requested
 
     def close_caller_utterance(self) -> list:
         """Events for a caller utterance the model has started answering, or that ended unanswered. Late fragments of
@@ -151,6 +158,7 @@ class GeminiLiveS2S(BaseS2SProvider):
         self.reset_audio_frame_state()
         # A new session has no answer under way, and an interrupted one never sends its turnComplete.
         self.model_answering = False
+        self._reply_requested = False
         logger.debug(f"Gemini Live socket open in {round((time.time() - started) * 1000)}ms")
         await self._send({"setup": self._build_setup()})
 
@@ -378,6 +386,7 @@ class GeminiLiveS2S(BaseS2SProvider):
                     # what the caller heard before barging in goes unrecorded.
                     yield TranscriptDelta(content=partial, is_final=True)
                 self.model_answering = False
+                self._reply_requested = False
                 yield Interrupted()
                 continue
 
@@ -421,6 +430,7 @@ class GeminiLiveS2S(BaseS2SProvider):
                 for event in self.close_caller_utterance():
                     yield event
                 self.model_answering = False
+                self._reply_requested = False
                 transcript = self._current_response_transcript.strip()
                 if transcript:
                     yield TranscriptDelta(content=transcript, is_final=True)
@@ -452,6 +462,7 @@ class GeminiLiveS2S(BaseS2SProvider):
         # Gemini resumes generating on its own once the results land, so there is no
         # separate trigger the way OpenAI needs response.create.
         await self._send({"toolResponse": {"functionResponses": responses}})
+        self._reply_requested = True
         # Only once the results are on the wire can held caller audio no longer cancel them.
         self._pending_tool_calls.difference_update(response["id"] for response in responses)
         if not self._pending_tool_calls:
@@ -463,6 +474,7 @@ class GeminiLiveS2S(BaseS2SProvider):
         await self._send(
             {"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}], "turnComplete": True}}
         )
+        self._reply_requested = True
 
     async def send_dtmf(self, digits: str) -> None:
         if self._holding_input() or self._held_audio or self._held_dtmf:
@@ -480,6 +492,7 @@ class GeminiLiveS2S(BaseS2SProvider):
                 }
             }
         )
+        self._reply_requested = True
 
     async def disconnect(self) -> None:
         self._closed = True

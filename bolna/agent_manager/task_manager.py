@@ -10228,6 +10228,15 @@ class TaskManager(BaseManager):
                 except asyncio.CancelledError:
                     pass  # as above: a cancel ends the call, it must not skip recording it
                 self._s2s_hangup_wait_s = time.time() - ended_at
+                if not s2s.has_open_turn():
+                    outcome = "turn ended"
+                elif event_loop.done():
+                    outcome = "stream ended with the turn open"
+                elif self._s2s_hangup_wait_s >= S2S_TURN_CLOSE_MAX_WAIT_S:
+                    outcome = "cap reached"
+                else:
+                    outcome = "audio plus grace ran out"
+                logger.info(f"S2S hangup wait {self._s2s_hangup_wait_s:.2f}s: {outcome}")
                 if event_loop.done() and not event_loop.cancelled() and event_loop.exception():
                     logger.error(f"S2S event loop failed while the last turn closed: {event_loop.exception()!r}")
             for task in loops:
@@ -10235,6 +10244,11 @@ class TaskManager(BaseManager):
             if self._s2s_tool_tasks:
                 await asyncio.gather(*self._s2s_tool_tasks, return_exceptions=True)
             await asyncio.gather(*loops, return_exceptions=True)
+            # The provider finalises the caller's words only when the model answers, which it now never will.
+            for event in s2s.close_caller_utterance():
+                if isinstance(event, s2s_events.InputTranscript) and event.content:
+                    self.user_spoke = True
+                    self.conversation_history.append_user(event.content)
             # A turn the caller hung up on (often the welcome) never completes, which is where it is recorded.
             transcript, usage = s2s.take_unfinished_turn()
             if transcript:
@@ -10372,11 +10386,15 @@ class TaskManager(BaseManager):
                 if isinstance(event, s2s_events.AudioDelta):
                     self._s2s_extend_playout(self._s2s_encode_output(event.data))
                 elif isinstance(event, s2s_events.InputTranscript) and event.is_final and event.content:
+                    self.user_spoke = True
                     self.conversation_history.append_user(event.content)
                 elif isinstance(event, s2s_events.TranscriptDelta) and event.is_final and event.content:
                     self.conversation_history.append_assistant(event.content)
                 elif isinstance(event, s2s_events.S2SError):
                     logger.error(f"S2S error after the call ended: {event.message} (code={event.code})")
+                elif isinstance(event, s2s_events.Interrupted):
+                    # The barge-in stopped the model, so nothing more is coming; teardown takes any usage already sent.
+                    break
                 elif isinstance(event, s2s_events.ResponseDone):
                     logger.info(f"S2S turn closed after the call ended: {event.transcript[:200]} | usage={event.usage}")
                     self._s2s_record_turn(event.transcript, event.usage)

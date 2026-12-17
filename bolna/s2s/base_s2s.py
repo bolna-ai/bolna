@@ -155,6 +155,10 @@ class BaseS2SProvider(ABC):
         """Whether a turn is under way whose usage arrives only when the provider closes it."""
         return False
 
+    def close_caller_utterance(self) -> list:
+        """Events finalising caller words the provider is still holding open."""
+        return []
+
     @abstractmethod
     async def connect(self) -> None:
         """Open the session and block until the provider accepts the config."""
