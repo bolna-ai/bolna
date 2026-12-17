@@ -106,6 +106,7 @@ def test_graph_agent_is_told_whether_the_call_is_multilingual(monkeypatch, trans
     }
     tm.kwargs, tm.context_data, tm.llm_config = {}, None, {}
     tm._language, tm.turn_based_conversation, tm.run_id = "hi", False, "run"
+    tm.tools, tm.expressive_tags = {}, False
 
     with patch("bolna.agent_manager.task_manager.GraphAgent") as graph_agent:
         tm._TaskManager__get_agent_object(None, "graph_agent")

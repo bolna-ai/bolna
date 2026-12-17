@@ -32,6 +32,7 @@ from .enums import (
     NodeType,
     VariableType,
 )
+from .helpers.expression_tags import NO_TAGS, capabilities_for
 from .constants import (
     AZURE_TTS_SPEED_MAX,
     AZURE_TTS_SPEED_MIN,
@@ -525,6 +526,9 @@ PronunciationRules = Annotated[
     List[PronunciationRule], Field(max_length=PRONUNCIATION_RULES_MAX), AfterValidator(unique_pronunciation_words)
 ]
 
+# Below this the LLM cut lands inside words often enough that a tag can't be put back together reliably.
+EXPRESSIVE_TAGS_MIN_BUFFER = 20
+
 
 class Synthesizer(BaseModel):
     provider: str
@@ -536,8 +540,18 @@ class Synthesizer(BaseModel):
     caching: Optional[bool] = True
     # Word -> say-as pairs to build a provider dictionary from; synthesis applies dictionaries by ID only.
     pronunciation_rules: Optional[PronunciationRules] = None
+    # Neutral pause, speed, spelling and mood tags in replies, turned into the voice's own SSML or audio tags.
+    expressive_tags: Optional[bool] = False
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Synthesizer"], AfterValidator(no_nested_fallbacks)]] = None
+
+    @model_validator(mode="after")
+    def expressive_tags_only_where_supported(self):
+        too_small = self.buffer_size is not None and self.buffer_size < EXPRESSIVE_TAGS_MIN_BUFFER
+        model = getattr(self.provider_config, "model", None)
+        if self.expressive_tags and (capabilities_for(self.provider, model) == NO_TAGS or too_small):
+            self.expressive_tags = False
+        return self
 
     @model_validator(mode="before")
     def preprocess(cls, values):
