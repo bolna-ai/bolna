@@ -1,6 +1,7 @@
 import asyncio
 import audioop
 from collections import defaultdict
+from contextlib import nullcontext
 from functools import lru_cache, partial
 from datetime import datetime
 import io
@@ -62,6 +63,8 @@ from bolna.constants import (
     S2S_GOODBYE_TIMEOUT_S,
     S2S_HOLD_LINE_TIMEOUT_S,
     S2S_STREAM_SID_TIMEOUT_S,
+    S2S_TURN_CLOSE_GRACE_S,
+    S2S_TURN_CLOSE_MAX_WAIT_S,
     STALL_HANGUP_HARD_CAP_S,
     STUCK_AUDIO_GATE_RELEASE_S,
     WEB_BASED_CALL_PROVIDER,
@@ -85,6 +88,7 @@ from bolna.helpers.language_lock import (
     with_language_lock_reminder,
 )
 from bolna.helpers.conversation_history import ConversationHistory
+from bolna.helpers.transcript_events import TRANSCRIPT_MODES, LiveTranscript
 from .base_manager import BaseManager
 from .interruption_manager import InterruptionManager
 from bolna.agent_types import *
@@ -503,6 +507,8 @@ class TaskManager(BaseManager):
     # branch would raise AttributeError there — and that loop's handler sits outside its while,
     # so the loop would exit and the caller would hear nothing at all.
     lid_playback_gate = None
+    # Also class-level: the live-transcript hooks run on every call's hot paths, before __init__ may have set it.
+    live_transcript = None
 
     def __init__(
         self,
@@ -636,6 +642,8 @@ class TaskManager(BaseManager):
         self.is_web_based_call = kwargs.get("is_web_based_call", False)
         # The call's own length cap in seconds (an embeddable widget key's longest call), 0 when it has none.
         self.max_call_seconds = int(kwargs.get("max_call_seconds") or 0)
+        # What the app asked for when it connected; only TRANSCRIPT_MODES stream a transcript.
+        self.transcript_mode = kwargs.get("transcript_mode")
         # self.callee_silent = True
         # TODO check if we need to toggle this based on some config
         self.yield_chunks = False
@@ -826,6 +834,8 @@ class TaskManager(BaseManager):
         # so a call where only the agent ever spoke stays False.
         self.user_spoke = False
         self.start_time = time.time()
+        # Time an s2s teardown spent after the hangup waiting on the model, kept out of the billed length.
+        self._s2s_hangup_wait_s = 0.0
 
         # Tasks
         self.extracted_data = None
@@ -894,6 +904,7 @@ class TaskManager(BaseManager):
 
         # Output stuff
         self.output_task = None
+        self.client_events_task = None
         self.buffered_output_queue = asyncio.Queue()
 
         # Memory
@@ -1578,6 +1589,20 @@ class TaskManager(BaseManager):
     @history.setter
     def history(self, value):
         self.conversation_history._messages = value
+
+    def _start_client_events(self):
+        """Stream transcript lines to the app on a FreeSWITCH web call that asked for them."""
+        if self.transcript_mode not in TRANSCRIPT_MODES or self.tools["input"].io_provider != "freeswitch":
+            return
+        self.live_transcript = LiveTranscript(
+            self.transcript_mode,
+            self.conversation_history,
+            self.tools["input"],
+            self.tools["output"],
+            self.mark_event_meta_data,
+            self._trim_partial_to_complete_words,
+        )
+        self.client_events_task = asyncio.create_task(self.live_transcript.run())
 
     def graph_node(self):
         """The node a graph agent is on now; None for any other agent."""
@@ -3570,28 +3595,29 @@ class TaskManager(BaseManager):
         if self.regen_settle_armed():
             self.regen_settle_task.cancel()
         self.regen_settle_payload = None
-        await self.tools["output"].handle_interruption()
-        # That cleared the pending final-chunk mark, whose echo is the only other thing that turns this flag off.
-        if self.tools["input"].is_audio_being_played_to_user():
-            self.tools["input"].update_is_audio_being_played(False, AudioPlaybackReason.DOWNSTREAM_CLEANUP)
-        # Queued agent audio was cleared too, so the speaking window ends now, not at its playback end.
-        self.interruption_manager.on_agent_speech_ended()
-        # Before handle_interruption, which may itself drop the open turn's timer without recording it.
-        self.tools["synthesizer"].abandon_open_turn()
-        await self.tools["synthesizer"].handle_interruption()
+        with self.live_transcript.interruption() if self.live_transcript else nullcontext():
+            await self.tools["output"].handle_interruption()
+            # That cleared the pending final-chunk mark, whose echo is the only other thing that turns this flag off.
+            if self.tools["input"].is_audio_being_played_to_user():
+                self.tools["input"].update_is_audio_being_played(False, AudioPlaybackReason.DOWNSTREAM_CLEANUP)
+            # Queued agent audio was cleared too, so the speaking window ends now, not at its playback end.
+            self.interruption_manager.on_agent_speech_ended()
+            # Before handle_interruption, which may itself drop the open turn's timer without recording it.
+            self.tools["synthesizer"].abandon_open_turn()
+            await self.tools["synthesizer"].handle_interruption()
 
-        # handle_interruption clears the welcome's pending mark; its ACK would
-        # otherwise be the only signal that flips this flag.
-        if not self.tools["input"].welcome_message_played():
-            self.tools["input"].is_welcome_message_played = True
+            # handle_interruption clears the welcome's pending mark; its ACK would
+            # otherwise be the only signal that flips this flag.
+            if not self.tools["input"].welcome_message_played():
+                self.tools["input"].is_welcome_message_played = True
 
-        # Credit the chunk that was mid-playback, or the next reply re-asks what the caller already heard.
-        await self.sync_history(
-            self.mark_event_meta_data.fetch_cleared_mark_event_data().items(),
-            current_ts,
-            extend_with_playback_estimate=True,
-            caller_onset=caller_onset,
-        )
+            # Credit the chunk that was mid-playback, or the next reply re-asks what the caller already heard.
+            await self.sync_history(
+                self.mark_event_meta_data.fetch_cleared_mark_event_data().items(),
+                current_ts,
+                extend_with_playback_estimate=True,
+                caller_onset=caller_onset,
+            )
         self.tools["input"].reset_response_heard_by_user()
 
         self.interruption_manager.invalidate_pending_responses()
@@ -4277,8 +4303,9 @@ class TaskManager(BaseManager):
         turn_id = meta_info.get("turn_id")
         response_uid = meta_info.get("response_uid")
 
-        if "execution_id" in resp and resp["execution_id"] != self.run_id:
-            logger.warning(f"Correcting LLM-generated execution_id: '{resp['execution_id']}' -> '{self.run_id}'")
+        # The call id is ours, not the model's: a reply cut off before it still needs it to fill the request.
+        if resp.get("execution_id") != self.run_id and ("execution_id" in resp or "execution_id" in str(param)):
+            logger.warning(f"Correcting LLM-generated execution_id: '{resp.get('execution_id')}' -> '{self.run_id}'")
             resp["execution_id"] = self.run_id
 
         if called_fun.startswith(END_CALL_FUNCTION_PREFIX):
@@ -6449,6 +6476,18 @@ class TaskManager(BaseManager):
             reason,
         )
 
+    def _drop_eager_reply(self, reason):
+        """Drop the speculative reply. Cancelling its task does nothing once the reply has finished:
+        its audio is then already synthesized and held (WAIT while the caller speaks) under a
+        sequence id that is still valid, so it would play once the caller stops. Retiring the
+        sequence makes the output loop BLOCK that audio instead."""
+        if self.eager_llm_task is not None:
+            self.eager_llm_task.cancel()
+            self.eager_llm_task = None
+        if self.eager_meta_info is not None:
+            self._retire_dropped_response(self.eager_meta_info, reason)
+            self.eager_meta_info = None
+
     def kickoff_llm_generation(self, transcriber_message, meta_info):
         """Start the LLM turn for a final transcript (immediate path and settle-window path)."""
         logger.info(f"Running llm Tasks")
@@ -6924,6 +6963,8 @@ class TaskManager(BaseManager):
 
                         self.interruption_manager.update_required_delay(len(self.history))
                         self.interruption_manager.on_interim_transcript_received()
+                        if self.live_transcript:
+                            self.live_transcript.caller_speaking(transcript_content, self.tools.get("transcriber"))
 
                         # Trigger background voicemail check on interim transcripts (non-blocking)
                         if self.voicemail_handler.enabled and not self.voicemail_handler.detected:
@@ -6992,9 +7033,7 @@ class TaskManager(BaseManager):
                         logger.info(f"TurnResumed: Cancelling speculative LLM task")
 
                         if self.eager_llm_task is not None:
-                            self.eager_llm_task.cancel()
-                            self.eager_llm_task = None
-                            self.eager_meta_info = None
+                            self._drop_eager_reply("eager_turn_resumed")
 
                             snapshot = getattr(self, "eager_history_snapshot", None)
                             if snapshot is not None and len(self.history) > snapshot:
@@ -7070,10 +7109,8 @@ class TaskManager(BaseManager):
                         if was_eager and self.eager_llm_task is not None and self.regen_settle_armed():
                             # A regen is owed the merged turn, so drop the eager reply built without it.
                             logger.info("EagerEOT reply dropped: settle window armed — merging final into regen")
-                            self.eager_llm_task.cancel()
-                            self.eager_llm_task = None
                             eager_stub_text = (self.eager_meta_info or {}).get("eager_transcript")
-                            self.eager_meta_info = None
+                            self._drop_eager_reply("eager_regen_settle")
                             self.eager_history_snapshot = None
                             # Pop only the stub: a merged turn reads differently and the regen answers it.
                             last_row = self.history[-1] if self.history else None
@@ -9294,6 +9331,8 @@ class TaskManager(BaseManager):
                 is_welcome = meta_info.get("message_category") == "agent_welcome_message"
                 if is_welcome or meta_info.get("sequence_id") not in (None, -1):
                     self._synthesis_awaiting_first_audio = True
+                if self.live_transcript and not meta_info["is_md5_hash"]:
+                    self.live_transcript.reply_text(meta_info, text)
                 if meta_info["is_md5_hash"]:
                     logger.info(
                         "sending preprocessed audio response to {}".format(
@@ -9458,6 +9497,8 @@ class TaskManager(BaseManager):
                         if sent:
                             if sequence_id is not None:
                                 self._sent_audio_sequences.add(sequence_id)
+                            if self.live_transcript:
+                                self.live_transcript.reply_playing(message["meta_info"])
                             self._commit_staged_assistant_history(sequence_id)
                             self.__observe_tts_audio(message)
                         # Track when agent audio first starts flowing, fixed lines (sequence_id -1) included.
@@ -10167,13 +10208,59 @@ class TaskManager(BaseManager):
             pass
         finally:
             self.conversation_ended = True
-            for task in loops:
-                task.cancel()
+            # A tool result landing after the hangup would have the model answer, and bill, a caller who has gone.
             for task in list(self._s2s_tool_tasks):
+                task.cancel()
+            event_loop = loops[1]
+            if s2s.has_open_turn() and not event_loop.done():
+                # Gemini closes a turn, and reports its usage, only once it assumes the audio has
+                # played out, so the event loop reads on until then rather than drop the turn's cost.
+                ended_at = time.time()
+                try:
+                    while not event_loop.done():
+                        deadline = min(
+                            max(self._s2s_playout_until, ended_at) + S2S_TURN_CLOSE_GRACE_S,
+                            ended_at + S2S_TURN_CLOSE_MAX_WAIT_S,
+                        )
+                        if deadline <= time.time():
+                            break
+                        await asyncio.wait({event_loop}, timeout=deadline - time.time())
+                except asyncio.CancelledError:
+                    pass  # as above: a cancel ends the call, it must not skip recording it
+                self._s2s_hangup_wait_s = time.time() - ended_at
+                if not s2s.has_open_turn():
+                    outcome = "turn ended"
+                elif event_loop.done():
+                    outcome = "stream ended with the turn open"
+                elif self._s2s_hangup_wait_s >= S2S_TURN_CLOSE_MAX_WAIT_S:
+                    outcome = "cap reached"
+                else:
+                    outcome = "audio plus grace ran out"
+                logger.info(f"S2S hangup wait {self._s2s_hangup_wait_s:.2f}s: {outcome}")
+                if event_loop.done() and not event_loop.cancelled() and event_loop.exception():
+                    logger.error(f"S2S event loop failed while the last turn closed: {event_loop.exception()!r}")
+            for task in loops:
                 task.cancel()
             if self._s2s_tool_tasks:
                 await asyncio.gather(*self._s2s_tool_tasks, return_exceptions=True)
             await asyncio.gather(*loops, return_exceptions=True)
+            # The provider finalises the caller's words only when the model answers, which it now never will.
+            for event in s2s.close_caller_utterance():
+                if isinstance(event, s2s_events.InputTranscript) and event.content:
+                    self.user_spoke = True
+                    self.conversation_history.append_user(event.content)
+            # A turn the caller hung up on (often the welcome) never completes, which is where it is recorded.
+            transcript, usage = s2s.take_unfinished_turn()
+            if transcript:
+                self.conversation_history.append_assistant(transcript)
+                if usage:
+                    logger.info(
+                        f"S2S agent (cut off): {transcript[:200]} | tokens in={usage.input_tokens} out={usage.output_tokens}"
+                    )
+                else:
+                    # Billing prices s2s turns from reported tokens only, so this turn bills nothing.
+                    logger.warning(f"S2S agent (cut off) before the provider reported usage: {transcript[:200]}")
+            self._s2s_record_turn(transcript, usage)
             await s2s.disconnect()
         logger.info("S2S conversation completed")
 
@@ -10295,7 +10382,24 @@ class TaskManager(BaseManager):
         s2s = self.tools["s2s"]
         async for event in s2s.receive_events():
             if self.conversation_ended:
-                break
+                # The caller is gone but the turn on air is still billed, so read on to its close.
+                if isinstance(event, s2s_events.AudioDelta):
+                    self._s2s_extend_playout(self._s2s_encode_output(event.data))
+                elif isinstance(event, s2s_events.InputTranscript) and event.is_final and event.content:
+                    self.user_spoke = True
+                    self.conversation_history.append_user(event.content)
+                elif isinstance(event, s2s_events.TranscriptDelta) and event.is_final and event.content:
+                    self.conversation_history.append_assistant(event.content)
+                elif isinstance(event, s2s_events.S2SError):
+                    logger.error(f"S2S error after the call ended: {event.message} (code={event.code})")
+                elif isinstance(event, s2s_events.Interrupted):
+                    # The barge-in stopped the model, so nothing more is coming; teardown takes any usage already sent.
+                    break
+                elif isinstance(event, s2s_events.ResponseDone):
+                    logger.info(f"S2S turn closed after the call ended: {event.transcript[:200]} | usage={event.usage}")
+                    self._s2s_record_turn(event.transcript, event.usage)
+                    break
+                continue
 
             if isinstance(event, s2s_events.AudioDelta):
                 # Late audio of a cancelled response plays as before but opens no turn of its own.
@@ -10433,27 +10537,19 @@ class TaskManager(BaseManager):
             self._s2s_turn_seq += 1
             self.s2s_response_spoke = False
 
-    async def _s2s_finish_turn(self, event):
-        if self._s2s_agent_speaking:
-            # A turn that produced audio and ran to completion is the agent recovering
-            # from whatever interrupted the previous one; a cancelled one is not.
-            if not event.cancelled:
-                self.interruption_manager.on_successful_response_delivered(self.s2s_speaking_sequence_id)
-            self._s2s_agent_speaking = False
-        self.s2s_close_response()
-
-        usage = event.usage
+    def _s2s_record_turn(self, transcript, usage):
+        """Meter one model turn and write the request log that billing prices the call from."""
         if usage and self.task_id == 0 and self.on_turn_usage:
             self._s2s_track_task(
                 asyncio.create_task(self.on_turn_usage(usage.input_tokens, usage.output_tokens, usage.cached_tokens))
             )
 
-        if event.transcript or usage:
+        if transcript or usage:
             # A turn whose usage never arrived must stay distinguishable from one that spent
             # nothing: zeros would stamp it api_reported and billing would trust that.
             split = (usage or s2s_events.S2SUsage()).modality_split()
             convert_to_request_log(
-                event.transcript,
+                transcript,
                 {"request_id": self.task_id, "sequence_id": -1, "s2s_usage": split},
                 model=self.s2s_model,
                 component=LogComponent.S2S,
@@ -10464,6 +10560,17 @@ class TaskManager(BaseManager):
                 output_tokens=usage.output_tokens if usage else None,
                 cached_tokens=usage.cached_tokens if usage else None,
             )
+
+    async def _s2s_finish_turn(self, event):
+        if self._s2s_agent_speaking:
+            # A turn that produced audio and ran to completion is the agent recovering
+            # from whatever interrupted the previous one; a cancelled one is not.
+            if not event.cancelled:
+                self.interruption_manager.on_successful_response_delivered(self.s2s_speaking_sequence_id)
+            self._s2s_agent_speaking = False
+        self.s2s_close_response()
+
+        self._s2s_record_turn(event.transcript, event.usage)
 
         # The end-of-stream sentinel makes the output handler emit its final mark, which is
         # how the hangup path learns the audio actually reached the caller.
@@ -10708,6 +10815,7 @@ class TaskManager(BaseManager):
                 # Create transcriber and synthesizer tasks
                 tasks = []
                 # tasks = [asyncio.create_task(self.tools['input'].handle())]
+                self._start_client_events()
 
                 if self.__is_s2s():
                     # One socket replaces the transcriber, LLM and synthesizer legs; the S2S
@@ -10887,6 +10995,7 @@ class TaskManager(BaseManager):
             # Construct output
             tasks_to_cancel = []
             tasks_to_cancel.append(process_task_cancellation(self.first_message_task_new, "first_message_task_new"))
+            tasks_to_cancel.append(process_task_cancellation(self.client_events_task, "client_events_task"))
             tasks_to_cancel.append(process_task_cancellation(self.llm_task, "llm_task"))
             tasks_to_cancel.append(process_task_cancellation(self.llm_queue_task, "llm_queue_task"))
             tasks_to_cancel.append(process_task_cancellation(self.chat_watchdog_task, "chat_watchdog_task"))
@@ -10988,7 +11097,7 @@ class TaskManager(BaseManager):
 
                 output = {
                     "messages": self._prepare_precise_transcript_messages(self.history),
-                    "conversation_time": time.time() - self.start_time,
+                    "conversation_time": time.time() - self.start_time - self._s2s_hangup_wait_s,
                     "label_flow": self.label_flow,
                     "function_tool_api_call_details": copy.deepcopy(self.function_tool_api_call_details),
                     "lid_detection_events": list(self.__snapshot_lid_events()),
