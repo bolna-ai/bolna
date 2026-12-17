@@ -1,0 +1,33 @@
+name: Dependency Review
+
+# Advisory: a red result does not block merging. Before making this a required check,
+# drop the paths filter, or PRs that skip it will wait on it forever.
+on:
+  pull_request:
+    branches: ["master"]
+    paths:
+      - "**/pyproject.toml"
+      - "**/requirements*.txt"
+      - ".github/workflows/dependency-review.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  dependency-review:
+    name: Dependency Review (advisory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/dependency-review-action@v5
+        with:
+          fail-on-severity: high
+          fail-on-scopes: runtime
+          license-check: false
+          show-patched-versions: true
+          comment-summary-in-pr: on-failure
