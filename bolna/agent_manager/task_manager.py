@@ -1,6 +1,7 @@
 import asyncio
 import audioop
 from collections import defaultdict
+from contextlib import nullcontext
 from functools import lru_cache, partial
 from datetime import datetime
 import io
@@ -85,6 +86,7 @@ from bolna.helpers.language_lock import (
     with_language_lock_reminder,
 )
 from bolna.helpers.conversation_history import ConversationHistory
+from bolna.helpers.transcript_events import TRANSCRIPT_MODES, LiveTranscript
 from .base_manager import BaseManager
 from .interruption_manager import InterruptionManager
 from bolna.agent_types import *
@@ -503,6 +505,8 @@ class TaskManager(BaseManager):
     # branch would raise AttributeError there — and that loop's handler sits outside its while,
     # so the loop would exit and the caller would hear nothing at all.
     lid_playback_gate = None
+    # Also class-level: the live-transcript hooks run on every call's hot paths, before __init__ may have set it.
+    live_transcript = None
 
     def __init__(
         self,
@@ -636,6 +640,8 @@ class TaskManager(BaseManager):
         self.is_web_based_call = kwargs.get("is_web_based_call", False)
         # The call's own length cap in seconds (an embeddable widget key's longest call), 0 when it has none.
         self.max_call_seconds = int(kwargs.get("max_call_seconds") or 0)
+        # What the app asked for when it connected; only TRANSCRIPT_MODES stream a transcript.
+        self.transcript_mode = kwargs.get("transcript_mode")
         # self.callee_silent = True
         # TODO check if we need to toggle this based on some config
         self.yield_chunks = False
@@ -894,6 +900,7 @@ class TaskManager(BaseManager):
 
         # Output stuff
         self.output_task = None
+        self.client_events_task = None
         self.buffered_output_queue = asyncio.Queue()
 
         # Memory
@@ -1578,6 +1585,20 @@ class TaskManager(BaseManager):
     @history.setter
     def history(self, value):
         self.conversation_history._messages = value
+
+    def _start_client_events(self):
+        """Stream transcript lines to the app on a FreeSWITCH web call that asked for them."""
+        if self.transcript_mode not in TRANSCRIPT_MODES or self.tools["input"].io_provider != "freeswitch":
+            return
+        self.live_transcript = LiveTranscript(
+            self.transcript_mode,
+            self.conversation_history,
+            self.tools["input"],
+            self.tools["output"],
+            self.mark_event_meta_data,
+            self._trim_partial_to_complete_words,
+        )
+        self.client_events_task = asyncio.create_task(self.live_transcript.run())
 
     def graph_node(self):
         """The node a graph agent is on now; None for any other agent."""
@@ -3570,28 +3591,29 @@ class TaskManager(BaseManager):
         if self.regen_settle_armed():
             self.regen_settle_task.cancel()
         self.regen_settle_payload = None
-        await self.tools["output"].handle_interruption()
-        # That cleared the pending final-chunk mark, whose echo is the only other thing that turns this flag off.
-        if self.tools["input"].is_audio_being_played_to_user():
-            self.tools["input"].update_is_audio_being_played(False, AudioPlaybackReason.DOWNSTREAM_CLEANUP)
-        # Queued agent audio was cleared too, so the speaking window ends now, not at its playback end.
-        self.interruption_manager.on_agent_speech_ended()
-        # Before handle_interruption, which may itself drop the open turn's timer without recording it.
-        self.tools["synthesizer"].abandon_open_turn()
-        await self.tools["synthesizer"].handle_interruption()
+        with self.live_transcript.interruption() if self.live_transcript else nullcontext():
+            await self.tools["output"].handle_interruption()
+            # That cleared the pending final-chunk mark, whose echo is the only other thing that turns this flag off.
+            if self.tools["input"].is_audio_being_played_to_user():
+                self.tools["input"].update_is_audio_being_played(False, AudioPlaybackReason.DOWNSTREAM_CLEANUP)
+            # Queued agent audio was cleared too, so the speaking window ends now, not at its playback end.
+            self.interruption_manager.on_agent_speech_ended()
+            # Before handle_interruption, which may itself drop the open turn's timer without recording it.
+            self.tools["synthesizer"].abandon_open_turn()
+            await self.tools["synthesizer"].handle_interruption()
 
-        # handle_interruption clears the welcome's pending mark; its ACK would
-        # otherwise be the only signal that flips this flag.
-        if not self.tools["input"].welcome_message_played():
-            self.tools["input"].is_welcome_message_played = True
+            # handle_interruption clears the welcome's pending mark; its ACK would
+            # otherwise be the only signal that flips this flag.
+            if not self.tools["input"].welcome_message_played():
+                self.tools["input"].is_welcome_message_played = True
 
-        # Credit the chunk that was mid-playback, or the next reply re-asks what the caller already heard.
-        await self.sync_history(
-            self.mark_event_meta_data.fetch_cleared_mark_event_data().items(),
-            current_ts,
-            extend_with_playback_estimate=True,
-            caller_onset=caller_onset,
-        )
+            # Credit the chunk that was mid-playback, or the next reply re-asks what the caller already heard.
+            await self.sync_history(
+                self.mark_event_meta_data.fetch_cleared_mark_event_data().items(),
+                current_ts,
+                extend_with_playback_estimate=True,
+                caller_onset=caller_onset,
+            )
         self.tools["input"].reset_response_heard_by_user()
 
         self.interruption_manager.invalidate_pending_responses()
@@ -6937,6 +6959,8 @@ class TaskManager(BaseManager):
 
                         self.interruption_manager.update_required_delay(len(self.history))
                         self.interruption_manager.on_interim_transcript_received()
+                        if self.live_transcript:
+                            self.live_transcript.caller_speaking(transcript_content, self.tools.get("transcriber"))
 
                         # Trigger background voicemail check on interim transcripts (non-blocking)
                         if self.voicemail_handler.enabled and not self.voicemail_handler.detected:
@@ -9303,6 +9327,8 @@ class TaskManager(BaseManager):
                 is_welcome = meta_info.get("message_category") == "agent_welcome_message"
                 if is_welcome or meta_info.get("sequence_id") not in (None, -1):
                     self._synthesis_awaiting_first_audio = True
+                if self.live_transcript and not meta_info["is_md5_hash"]:
+                    self.live_transcript.reply_text(meta_info, text)
                 if meta_info["is_md5_hash"]:
                     logger.info(
                         "sending preprocessed audio response to {}".format(
@@ -9467,6 +9493,8 @@ class TaskManager(BaseManager):
                         if sent:
                             if sequence_id is not None:
                                 self._sent_audio_sequences.add(sequence_id)
+                            if self.live_transcript:
+                                self.live_transcript.reply_playing(message["meta_info"])
                             self._commit_staged_assistant_history(sequence_id)
                             self.__observe_tts_audio(message)
                         # Track when agent audio first starts flowing, fixed lines (sequence_id -1) included.
@@ -10717,6 +10745,7 @@ class TaskManager(BaseManager):
                 # Create transcriber and synthesizer tasks
                 tasks = []
                 # tasks = [asyncio.create_task(self.tools['input'].handle())]
+                self._start_client_events()
 
                 if self.__is_s2s():
                     # One socket replaces the transcriber, LLM and synthesizer legs; the S2S
@@ -10896,6 +10925,7 @@ class TaskManager(BaseManager):
             # Construct output
             tasks_to_cancel = []
             tasks_to_cancel.append(process_task_cancellation(self.first_message_task_new, "first_message_task_new"))
+            tasks_to_cancel.append(process_task_cancellation(self.client_events_task, "client_events_task"))
             tasks_to_cancel.append(process_task_cancellation(self.llm_task, "llm_task"))
             tasks_to_cancel.append(process_task_cancellation(self.llm_queue_task, "llm_queue_task"))
             tasks_to_cancel.append(process_task_cancellation(self.chat_watchdog_task, "chat_watchdog_task"))
