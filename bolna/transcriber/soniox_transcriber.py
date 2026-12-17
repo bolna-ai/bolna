@@ -12,17 +12,21 @@ from .base_transcriber import BaseTranscriber
 from bolna.helpers.asr_keywords import keyword_terms
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import build_soniox_config, create_ws_data_packet, soniox_ws_url, timestamp_ms
+from bolna.helpers.utils import (
+    build_soniox_config,
+    create_ws_data_packet,
+    resolve_soniox_endpoints,
+    soniox_ws_url,
+    timestamp_ms,
+)
 from bolna.enums import TelephonyProvider
 from bolna.constants import (
     MEASURED_FRAME_PROVIDERS,
-    SONIOX_AUTO_LANGUAGE_VALUES,
+    AUTO_LANGUAGE_VALUES,
     SONIOX_DEFAULT_MULTILINGUAL_HINTS,
     SONIOX_ENDPOINT_TOKEN,
     SONIOX_FINALIZE_DISCARD_S,
     SONIOX_FINALIZE_TOKEN,
-    SONIOX_REGION_HOSTS,
-    SONIOX_WEBSOCKET_HOST,
 )
 
 logger = configure_logger(__name__)
@@ -47,6 +51,8 @@ class SonioxTranscriber(BaseTranscriber):
         context=None,
         process_interim_results="true",
         language_hints=None,
+        hinglish_mode=False,
+        language_hints_strict=False,
         **kwargs,
     ):
         super().__init__(input_queue)
@@ -59,10 +65,13 @@ class SonioxTranscriber(BaseTranscriber):
         self.keywords = keywords
         self.context = (context or "").strip()
         self.language_hints = language_hints
+        self.hinglish = bool(hinglish_mode) and not language_hints and (language or "").lower() == "hi"
+        self.language_hints_strict = bool(language_hints_strict)
         self.transcriber_output_queue = output_queue
         self.connected_via_dashboard = kwargs.get("enforce_streaming", True)
+        self.run_id = kwargs.get("run_id")
 
-        self.endpoints = self._resolve_endpoints(kwargs.get("soniox_regions"), kwargs.get("transcriber_key"))
+        self.endpoints = resolve_soniox_endpoints(kwargs.get("soniox_regions"), kwargs.get("transcriber_key"))
         self._use_endpoint(0)
         self._rejected_for_capacity = False
 
@@ -138,8 +147,10 @@ class SonioxTranscriber(BaseTranscriber):
         if self.language_hints:
             return [h for h in self.language_hints if h]
         lang = (self.language or "").lower()
-        if lang in SONIOX_AUTO_LANGUAGE_VALUES:
+        if lang in AUTO_LANGUAGE_VALUES:
             return SONIOX_DEFAULT_MULTILINGUAL_HINTS
+        if self.hinglish:
+            return ["hi", "en"]
         return [self.language]
 
     def _build_soniox_context(self):
@@ -154,34 +165,19 @@ class SonioxTranscriber(BaseTranscriber):
 
     def _build_config(self):
         """First WebSocket frame: stream config (the api_key rides in the connect-time header)."""
+        hints = self._resolve_language_hints() or None
         return build_soniox_config(
             self.model,
             self.soniox_audio_format,
             self.sampling_rate,
             max_endpoint_delay_ms=self.max_endpoint_delay_ms,
             endpoint_sensitivity=self.endpoint_sensitivity,
-            language_hints=self._resolve_language_hints() or None,
+            language_hints=hints,
+            # Strict with no hints would leave Soniox nothing to restrict to.
+            language_hints_strict=True if hints and (self.hinglish or self.language_hints_strict) else None,
             context=self._build_soniox_context(),
+            client_reference_id=self.run_id,
         )
-
-    @staticmethod
-    def _resolve_endpoints(regions, transcriber_key):
-        """The regions, in order, whose key is in env, else the env host; a customer key always uses the env host."""
-        if regions and not transcriber_key:
-            endpoints = [
-                {"label": region, "host": SONIOX_REGION_HOSTS[region], "api_key": api_key}
-                for region in regions
-                if region in SONIOX_REGION_HOSTS and (api_key := os.getenv(f"SONIOX_{region.upper()}_API_KEY"))
-            ]
-            if endpoints:
-                return endpoints
-        return [
-            {
-                "label": "default",
-                "host": os.getenv("SONIOX_HOST", SONIOX_WEBSOCKET_HOST),
-                "api_key": transcriber_key or os.getenv("SONIOX_API_KEY"),
-            }
-        ]
 
     def _use_endpoint(self, index):
         self._endpoint_index = index
@@ -289,6 +285,7 @@ class SonioxTranscriber(BaseTranscriber):
                     frame_seconds = self._audio_frame_seconds(len(data), measured=bool(ws_data_packet.get("keepalive")))
                     self.record_audio_frame(frame_seconds, timestamp_ms())
                     self.count_audio_sent(len(data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+                    self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
                 try:
                     await ws.send(data)
                 except ConnectionClosedError as e:
@@ -345,7 +342,7 @@ class SonioxTranscriber(BaseTranscriber):
             entry["is_final"] = False
         self.current_turn_interim_details[-1]["is_final"] = True
 
-    def _build_finalized_turn_latency(self, final_transcript):
+    def _build_finalized_turn_latency(self, final_transcript, speech_end_stamp):
         self._mark_last_interim_final()
         first_interim_to_final_ms, last_interim_to_final_ms = self.calculate_interim_to_final_latencies(
             self.current_turn_interim_details
@@ -360,6 +357,7 @@ class SonioxTranscriber(BaseTranscriber):
                 "interim_details": self.current_turn_interim_details,
                 "first_interim_to_final_ms": first_interim_to_final_ms,
                 "last_interim_to_final_ms": last_interim_to_final_ms,
+                **speech_end_stamp,
             }
         )
 
@@ -464,9 +462,11 @@ class SonioxTranscriber(BaseTranscriber):
                     final = self.final_transcript.strip()
                     if final and not self.is_transcript_sent_for_processing:
                         logger.info(f"Soniox endpoint reached, yielding transcript: {final}")
-                        self._build_finalized_turn_latency(final)
                         self.meta_info["user_stop_offset_ms"] = self.user_stop_offset_ms
-                        self.meta_info["user_stop_ts_wall"] = self.turn_speech_end_wall()
+                        speech_end_stamp = self.stamp_caller_speech_end(
+                            self._turn_first_speech_epoch_ms, provider_end_wall=self.turn_speech_end_wall()
+                        )
+                        self._build_finalized_turn_latency(final, speech_end_stamp)
                         if self._last_detected_language:
                             self.meta_info["transcriber_detected_language"] = self._last_detected_language
                         yield create_ws_data_packet({"type": "transcript", "content": final}, self.meta_info)
@@ -529,13 +529,16 @@ class SonioxTranscriber(BaseTranscriber):
             self._reset_turn_state()
             return
 
+        self.meta_info["user_stop_offset_ms"] = self.user_stop_offset_ms
+        # The last word received can't tell whether the caller stopped, so it is only the estimate.
+        speech_end_stamp = self.stamp_caller_speech_end(
+            self._turn_first_speech_epoch_ms, estimated_end_wall=self.turn_speech_end_wall()
+        )
         try:
-            self._build_finalized_turn_latency(transcript_to_send)
+            self._build_finalized_turn_latency(transcript_to_send, speech_end_stamp)
         except Exception as e:
             logger.error(f"Soniox force-finalize: error building turn latencies: {e}")
 
-        self.meta_info["user_stop_offset_ms"] = self.user_stop_offset_ms
-        self.meta_info["user_stop_ts_wall"] = self.turn_speech_end_wall()
         if self._last_detected_language:
             self.meta_info["transcriber_detected_language"] = self._last_detected_language
 
@@ -554,8 +557,9 @@ class SonioxTranscriber(BaseTranscriber):
                     and not self.is_transcript_sent_for_processing
                     and (self.final_transcript.strip() or self.current_turn_interim_details)
                 ):
-                    elapsed = time.time() - self.last_interim_time
-                    if elapsed > self.interim_timeout:
+                    now = time.time()
+                    elapsed = now - self.last_interim_time
+                    if self.should_force_finalize(elapsed, self.interim_timeout, now):
                         logger.warning(
                             f"Soniox utterance timeout: no endpoint for {elapsed:.1f}s, "
                             f"force-finalizing turn {self.current_turn_id}"

@@ -2,6 +2,7 @@ import io
 import uuid
 import asyncio
 import re
+import time
 
 from pydub import AudioSegment
 from bolna.helpers.logger_config import configure_logger
@@ -11,6 +12,9 @@ logger = configure_logger(__name__)
 
 
 class BaseSynthesizer:
+    # Set where a one-shot render is verified to match the stream's voice and loudness, so a stored clip can replace it.
+    one_shot_matches_stream = False
+
     def __init__(self, task_manager_instance=None, stream=True, buffer_size=40, event_loop=None):
         self.stream = stream
         self.buffer_size = buffer_size
@@ -21,6 +25,9 @@ class BaseSynthesizer:
         self.first_chunk_generated = False
         self.synthesized_characters = 0
         self.model = "default"
+        self._timed_turn_key = None
+        self._timed_turn = None
+        self._timed_turn_started = None
 
     def _upsert_turn_latency(self, entry: dict) -> None:
         """Replace existing turn_latencies entry with matching sequence_id, or append if new.
@@ -34,6 +41,34 @@ class BaseSynthesizer:
                 self.turn_latencies[i] = entry
                 return
         self.turn_latencies.append(entry)
+
+    # One record per turn, in the shape the streaming providers write and the call timeline reads.
+    def _begin_turn_timing(self, meta_info, started):
+        key = (meta_info.get("sequence_id"), meta_info.get("message_category"))
+        if key == self._timed_turn_key:
+            return
+        self._timed_turn_key, self._timed_turn_started = key, started
+        self._timed_turn = {
+            "turn_id": meta_info.get("turn_id"),
+            "sequence_id": key[0],
+            "tts_start_ms": meta_info.get("tts_start_ms"),
+            "message_category": key[1],
+        }
+        # Written before any audio, so a turn interrupted mid-request still shows its start.
+        self._upsert_turn_latency(dict(self._timed_turn))
+
+    def _finish_chunk_timing(self, meta_info, characters, started, finished, clip_received=False):
+        """clip_received: a one-shot render returned its whole clip at `finished`, which is then the turn's first
+        audio unless audio came earlier. A turn with no audio back keeps first_result_latency_ms None."""
+        turn = self._timed_turn
+        if clip_received and turn.get("first_result_latency_ms") is None:
+            turn["first_result_latency_ms"] = round((finished - started) * 1000)
+        turn.setdefault("first_result_latency_ms", None)
+        turn["characters"] = turn.get("characters", 0) + characters
+        turn["total_stream_duration_ms"] = round((finished - self._timed_turn_started) * 1000)
+        self._upsert_turn_latency(dict(turn))
+        if meta_info.get("end_of_llm_stream"):
+            self._timed_turn_key = None
 
     async def synthesize_pcm_clip(self, text, sample_rate):
         """Override where the provider renders PCM natively; None → caller converts."""
@@ -152,7 +187,13 @@ class BaseSynthesizer:
             # A bare end_of_llm_stream marker carries no text and only closes the turn.
             audio = None
             if text and text.strip():
-                audio = self._process_http_audio(await self._fetch_http_audio(text, meta_info))
+                started = time.perf_counter()
+                self._begin_turn_timing(meta_info, started)
+                fetched = await self._fetch_http_audio(text, meta_info)
+                self._finish_chunk_timing(
+                    meta_info, len(text), started, time.perf_counter(), clip_received=bool(fetched)
+                )
+                audio = self._process_http_audio(fetched)
             # A failed render still terminates the turn: a None packet crashes the output handler.
             if not audio:
                 audio = b"\x00"
@@ -194,14 +235,20 @@ class BaseSynthesizer:
     # Text utilities
     # ------------------------------------------------------------------
 
+    def with_cut_space(self, text):
+        """Restore the space the LLM cut dropped; a piece with no space is treated as a long token cut mid-way."""
+        # shortcut: a one-word piece cut at a space (two long words filling a small buffer) still glues; exact once the wrappers mark their cuts.
+        return text + " " if text and " " in text else text
+
     def text_chunker(self, text):
-        """Split text into chunks, ensuring to not break sentences."""
+        """Split text into word-sized chunks, each ending in one space."""
         splitters = (".", ",", "?", "!", ";", ":", "—", "-", "(", ")", "[", "]", "}", " ")
 
         buffer = ""
-        for char in text:
+        for i, char in enumerate(text):
             buffer += char
-            if char in splitters:
+            # Punctuation breaks only at the end of a word, so "3.5", "2,50,000" and "i.e." stay whole.
+            if char in splitters and (char == " " or i + 1 == len(text) or text[i + 1].isspace()):
                 if buffer != " ":
                     yield buffer.strip() + " "
                 buffer = ""

@@ -1,18 +1,17 @@
 import asyncio
 import json
-import os
 
 from dotenv import load_dotenv
 
 from bolna.constants import (
     SONIOX_DEFAULT_MULTILINGUAL_HINTS,
     SONIOX_ENDPOINT_TOKEN,
-    SONIOX_WEBSOCKET_HOST,
+    SONIOX_HINT_LANGUAGES,
 )
 from bolna.enums import TelephonyProvider
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import build_soniox_config, soniox_ws_url
+from bolna.helpers.utils import build_soniox_config, resolve_soniox_endpoints, soniox_ws_url
 
 from .base import LIDBackend
 
@@ -21,7 +20,8 @@ logger = configure_logger(__name__)
 
 
 class SonioxLID(LIDBackend):
-    """LID via Soniox stt-rt-v5, unbiased (multilingual hints, no language lock).
+    """LID via Soniox stt-rt-v5, no language lock. Hinted with the agent's languages when one is outside the
+    default set and Soniox accepts them all (e.g. English + Mandarin), otherwise with the default multilingual set.
 
     Finalized tokens accumulate into one segment per utterance (flushed on <end>) so
     segment cadence matches SarvamLID. Soniox returns no language probability → prob None.
@@ -31,8 +31,11 @@ class SonioxLID(LIDBackend):
 
     def __init__(self, on_language, config):
         super().__init__(on_language, config)
-        self._api_key = config.get("soniox_api_key") or os.getenv("SONIOX_API_KEY", "")
-        self._host = config.get("soniox_host") or SONIOX_WEBSOCKET_HOST
+        # Keys are region-bound, so the tap uses the call's Soniox regions like the transcriber does.
+        self.endpoints = resolve_soniox_endpoints(config.get("soniox_regions"))
+        self.endpoint_index = 0
+        self.refused_by_region = False
+        self.select_endpoint()
         self._telephony = config.get("telephony_provider", "")
         # Telephony streams 8kHz; Soniox accepts mulaw/pcm natively, no resampling.
         if self._telephony in TelephonyProvider.telephony_values():
@@ -42,7 +45,21 @@ class SonioxLID(LIDBackend):
             self._audio_format = "pcm_s16le"
             self._input_sr = int(config.get("sampling_rate", 16000))
         self.set_input_audio_format(self._audio_format, self._input_sr)
+        self.language_hints = self.hints_for(config.get("labels"))
         self._pending = self._empty_pending()
+        # Soniox's latest message still held unconfirmed words: the caller is mid-utterance.
+        self.hearing_speech = False
+
+    @staticmethod
+    def hints_for(labels) -> list:
+        """The agent's own languages when one is outside the default set (e.g. Mandarin), so Soniox isn't
+        steered toward languages the agent doesn't speak; otherwise the default set, as before. A label Soniox
+        rejects as a hint (od, as, multi, ...) keeps the default set, since one bad hint fails the whole stream."""
+        languages = list(dict.fromkeys((label or "").split("-")[0].lower() for label in labels or [] if label))
+        outside_default = any(language not in SONIOX_DEFAULT_MULTILINGUAL_HINTS for language in languages)
+        if outside_default and all(language in SONIOX_HINT_LANGUAGES for language in languages):
+            return languages
+        return list(SONIOX_DEFAULT_MULTILINGUAL_HINTS)
 
     @staticmethod
     def _empty_pending() -> dict:
@@ -53,7 +70,7 @@ class SonioxLID(LIDBackend):
             self._MODEL,
             self._audio_format,
             self._input_sr,
-            language_hints=list(SONIOX_DEFAULT_MULTILINGUAL_HINTS),
+            language_hints=self.language_hints,
         )
 
     def _flush_pending_segment(self):
@@ -94,11 +111,36 @@ class SonioxLID(LIDBackend):
         if self.on_language is not None and lang:
             asyncio.create_task(self.on_language(lang, None))  # legacy per-segment signal
 
+    def select_endpoint(self):
+        endpoint = self.endpoints[self.endpoint_index]
+        self._host = endpoint["host"]
+        self._api_key = endpoint["api_key"] or ""
+
+    def _on_reconnect_reset(self):
+        # The unconfirmed words were the dead socket's; the new one has heard nothing yet.
+        self.hearing_speech = False
+        # Only a refusal (bad key, over capacity) moves to the next region; a dropped socket retries the same one.
+        if self.refused_by_region:
+            self.refused_by_region = False
+            self.endpoint_index = (self.endpoint_index + 1) % len(self.endpoints)
+            self.select_endpoint()
+
+    def utterance_pending(self) -> bool:
+        """An utterance is buffered only on <end>, which lands tens of ms after the main recognizer's final for
+        the same words; until then they are here, confirmed or not."""
+        return bool(self._pending["text"].strip()) or self.hearing_speech
+
     def _handle_message(self, data: dict):
         if data.get("error_code") is not None:
+            self.refused_by_region = str(data.get("error_code")) in ("401", "429")
             raise ConnectionError(f"{data.get('error_code')}: {data.get('error_message')}")
+        tokens = data.get("tokens", [])
+        self.hearing_speech = any(
+            token.get("text") and token.get("text") != SONIOX_ENDPOINT_TOKEN and not token.get("is_final")
+            for token in tokens
+        )
         pending = self._pending
-        for token in data.get("tokens", []):
+        for token in tokens:
             text = token.get("text", "")
             if not text:
                 continue

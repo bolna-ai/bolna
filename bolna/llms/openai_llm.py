@@ -22,11 +22,18 @@ from openai import (
 import websockets
 from websockets.protocol import State as WSState
 
-from bolna.constants import DEFAULT_LANGUAGE_CODE, default_reasoning_effort, is_reasoning_model
+from bolna.constants import (
+    DEFAULT_LANGUAGE_CODE,
+    LLM_VENDOR_ENDPOINTS,
+    default_reasoning_effort,
+    is_reasoning_model,
+    routes_thinking_on_responses,
+)
 from bolna.enums import LLMProvider, ResponseStreamEvent, ResponseItemType, Verbosity
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import compute_function_pre_call_message, now_ms
 from bolna.helpers.function_calling_helpers import guard_llm_base_url, resolve_tool_name, tool_names
+from .first_chunk_deadline import chat_chunk_has_output
 from .openai_base import OpenAICompatibleLLM
 from .schema_forced_tool_call import SCHEMA_FORCED_TOOL_PROVIDERS, force_tools_by_schema
 from .message_models import strip_internal_keys
@@ -39,6 +46,10 @@ load_dotenv()
 
 # OpenAI hosts verified to serve Responses over WebSocket; any other endpoint streams over HTTP.
 RESPONSES_WS_HOSTS = frozenset({"api.openai.com", "eu.api.openai.com", "in.api.openai.com"})
+
+
+# OpenAI cannot continue from the chained previous_response_id: the turn is re-run on full history
+STALE_CHAIN_ERROR_CODES = ("previous_response_not_found", "unsupported_native_response_reference")
 
 
 def responses_ws_url(base_url: Optional[str]) -> Optional[str]:
@@ -145,19 +156,6 @@ class OpenAIWSConnection:
                 if self._needs_reset:
                     self.discard_socket()
 
-    async def cancel_response(self, response_id: str):
-        """Best-effort cancel: signal the server to terminate the in-flight
-        response. We do not drain events here — the concurrent stream_response
-        loop is the sole recv consumer and will see the resulting terminal
-        event itself. Holding the lock would block the cancel until the
-        stream completes naturally, defeating its purpose."""
-        if self._ws is None or self._ws.state is not WSState.OPEN:
-            return
-        try:
-            await self._ws.send(json.dumps({"type": ResponseStreamEvent.CANCEL, "response_id": response_id}))
-        except Exception:
-            pass
-
     async def disconnect(self):
         # Settle any in-flight pre-warm first: it assigns _ws after the fact, so closing
         # before it lands would leave a live socket nobody owns.
@@ -236,23 +234,36 @@ class OpenAiLLM(OpenAICompatibleLLM):
         self.model_args.update({max_tokens_key: self.max_tokens, "temperature": self.temperature, "model": self.model})
 
         provider = kwargs.get("provider")
+        # Named on latency rows; a client built without a provider serves OpenAI or an endpoint given by base_url.
+        self.provider = provider or LLMProvider.OPENAI.value
         model_endpoint = (kwargs.get("openai_model_endpoints") or {}).get(model)
         if model_endpoint and provider in (None, LLMProvider.OPENAI.value):
             # A model with its own OpenAI endpoint runs there; every other model keeps the caller's.
             kwargs = {**kwargs, **model_endpoint}
-        self_hosted = provider in (LLMProvider.CUSTOM.value, LLMProvider.BOLNA.value)
+        vendor_endpoint = LLM_VENDOR_ENDPOINTS.get(provider)
+        if vendor_endpoint:
+            vendor_url, key_env = vendor_endpoint
+            vendor_key = kwargs.get("llm_key") or os.getenv(key_env)
+            if not vendor_key:
+                raise ValueError(f"No API key for LLM provider {provider}: pass llm_key or set {key_env}")
+            kwargs = {**kwargs, "base_url": vendor_url, "llm_key": vendor_key}
+        compatible_endpoint = vendor_endpoint is not None or provider in (
+            LLMProvider.CUSTOM.value,
+            LLMProvider.BOLNA.value,
+        )
         self._forces_tools_by_schema = provider in SCHEMA_FORCED_TOOL_PROVIDERS
+        self._routes_on_responses = routes_thinking_on_responses(model, provider)
         is_custom = provider == LLMProvider.CUSTOM.value
-        if self_hosted:
+        if compatible_endpoint:
             if kwargs.get("extra_body"):
                 self.model_args["extra_body"] = kwargs["extra_body"]
         else:
             self.model_args["service_tier"] = kwargs.get("service_tier", "default")
 
         # http2=False: cancelled h2 requests leak streams until the connection pins at 100 (barge-in)
-        http_client = get_shared_http_client(base_url=kwargs.get("base_url"), http2=False)
+        http_client = get_shared_http_client(base_url=kwargs.get("base_url"), http2=False, guarded=is_custom)
 
-        if self_hosted:
+        if compatible_endpoint:
             base_url = kwargs.get("base_url")
             api_key = kwargs.get("llm_key", None)
             run_id = kwargs.get("run_id")
@@ -284,14 +295,17 @@ class OpenAiLLM(OpenAICompatibleLLM):
                 self.tools = [i for i in my_assistant.tools if i.type == "function"]
             # logger.info(f'thread id : {self.thread_id}')
         self.run_id = kwargs.get("run_id", None)
+        # A customer's own endpoint keeps whatever first-token tail it has; every endpoint bolna runs gets the deadline.
+        if not is_custom:
+            self._init_first_chunk_deadline()
 
-        # Self-hosted endpoints speak chat completions only; Responses-API chaining is OpenAI-specific.
-        use_responses_api = kwargs.get("use_responses_api", False) and not self_hosted
+        # Responses-API chaining is OpenAI-specific.
+        use_responses_api = kwargs.get("use_responses_api", False) and not compatible_endpoint
         self._init_responses_api(use_responses_api, compact_threshold=kwargs.get("compact_threshold"))
 
         self._ws_transport = None
         ws_url = responses_ws_url(base_url)
-        if self.use_responses_api and not self_hosted and ws_url:
+        if self.use_responses_api and not compatible_endpoint and ws_url:
             self._ws_transport = OpenAIWSConnection(api_key=api_key, url=ws_url)
             self._ws_transport.start_connect()
 
@@ -338,7 +352,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
             "stream_options": {"include_usage": True},
         }
 
-        if not is_reasoning_model(self.model):
+        if not is_reasoning_model(self.model_family):
             model_args["stop"] = ["User:"]
 
         if self.trigger_function_call:
@@ -365,8 +379,14 @@ class OpenAiLLM(OpenAICompatibleLLM):
         finish_reason = None
 
         forced = force_tools_by_schema(model_args) if self._forces_tools_by_schema else None
+
+        def open_stream():
+            return self.async_client.chat.completions.create(**model_args)
+
         try:
-            completion_stream = await self.async_client.chat.completions.create(**model_args)
+            completion_stream, opened_at = await self._open_stream_with_deadline(
+                open_stream, open_stream, meta_info, chat_chunk_has_output
+            )
         except AuthenticationError as e:
             logger.error(f"OpenAI authentication failed: Invalid or expired API key - {e}")
             raise
@@ -389,13 +409,10 @@ class OpenAiLLM(OpenAICompatibleLLM):
             logger.error(f"OpenAI unexpected error: {e}")
             raise
 
-        _connection_latency_ms: Optional[float] = None
+        connection_latency_ms = round(opened_at - start_time, 2)
         chunks = forced.stream(completion_stream) if forced else completion_stream
         async for chunk in chunks:
             now = now_ms()
-            # First chunk = TCP+TLS+HTTP headers received, before any content or token.
-            if _connection_latency_ms is None:
-                _connection_latency_ms = round(now - start_time, 2)
             if hasattr(chunk, "service_tier") and chunk.service_tier:
                 service_tier = chunk.service_tier
                 if latency_data:
@@ -414,7 +431,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
                     sequence_id=meta_info.get("sequence_id") if meta_info else None,
                     first_token_latency_ms=first_token_time - start_time,
                     total_stream_duration_ms=None,
-                    connection_latency_ms=_connection_latency_ms,
+                    connection_latency_ms=connection_latency_ms,
                     service_tier=service_tier,
                     llm_host=self.llm_host,
                 )
@@ -652,8 +669,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
                 if evt_type == ResponseStreamEvent.ERROR:
                     error_info = evt.get("error", {})
                     error_code = error_info.get("code", "")
-                    if error_code == "previous_response_not_found" and self.previous_response_id:
-                        logger.warning(f"WS previous_response_id not found, retrying with full history")
+                    if error_code in STALE_CHAIN_ERROR_CODES and self.previous_response_id:
+                        logger.warning(f"WS previous_response_id unusable ({error_code}), retrying with full history")
                         async for chunk in self._retry_full_history(
                             messages, synthesize, request_json, meta_info, tool_choice, tools
                         ):
@@ -728,6 +745,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
                         sequence_id=meta_info.get("sequence_id") if meta_info else None,
                         first_token_latency_ms=first_token_time - start_time,
                         total_stream_duration_ms=None,
+                        connection_latency_ms=latency_data.connection_latency_ms if latency_data else None,
                         service_tier=ws_service_tier,
                         llm_host=llm_host,
                     )
@@ -875,11 +893,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
         self.started_streaming = False
 
     def cancel_in_flight_response(self):
-        """Cancel the in-flight WS response and drop the chain — a lost cancel race can leave a
-        server-committed function_call this client never saw, poisoning every later chained
-        request. Chain state only: the hint sync_history sets right after this must survive."""
+        """Drop the WS chain, keeping the hint. No response.cancel: OpenAI answers it with an error frame."""
         if self._ws_transport and self.previous_response_id:
-            asyncio.ensure_future(self._ws_transport.cancel_response(self.previous_response_id))
             self.previous_response_id = None
             self._in_flight_response_id = None
             self._pending_call_ids = set()

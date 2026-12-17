@@ -188,6 +188,17 @@ async def test_settle_skipped_when_detector_already_quiet(language_switch_tm, mo
     tm.switch_language.assert_awaited_once()
 
 
+async def test_settle_paid_when_the_detector_is_still_closing_this_turn(language_switch_tm, monkeypatch):
+    # An old segment alone used to skip the wait while the detector still held this turn's words.
+    tm = language_switch_tm()
+    monkeypatch.setenv("LANGUAGE_SWITCH_SETTLE_MS", "250")  # the fixture zeroes it
+    tm.tools["transcriber"].lid_buffer_age.return_value = 6.0
+    tm.tools["transcriber"].lid_utterance_pending.return_value = True
+    started = asyncio.get_event_loop().time()
+    await _run(tm)
+    assert asyncio.get_event_loop().time() - started >= 0.25
+
+
 async def test_settle_still_paid_when_a_segment_just_landed(language_switch_tm, monkeypatch):
     # A segment arrived <settle ago, so more of this turn may still be in flight — wait for it.
     tm = language_switch_tm()
