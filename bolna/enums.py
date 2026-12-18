@@ -60,6 +60,7 @@ class SynthesizerProvider(str, Enum):
     DEEPGRAM = "deepgram"
     AZURETTS = "azuretts"
     CARTESIA = "cartesia"
+    MURF = "murf"
     SMALLEST = "smallest"
     SARVAM = "sarvam"
     RIME = "rime"
@@ -97,6 +98,7 @@ class TranscriberProvider(str, Enum):
     GEMINI = "gemini"
     # Our self-hosted ASR, over the OpenAI Realtime transcription protocol.
     BOLNA = "bolna"
+    MURF = "murf"
 
     @classmethod
     def all_values(cls):

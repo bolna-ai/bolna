@@ -8,6 +8,7 @@ from .synthesizer import (
     DeepgramSynthesizer,
     AzureSynthesizer,
     CartesiaSynthesizer,
+    MurfSynthesizer,
     SmallestSynthesizer,
     SarvamSynthesizer,
     RimeSynthesizer,
@@ -32,6 +33,7 @@ from .transcriber import (
     SonioxTranscriber,
     GeminiTranscriber,
     RealtimeTranscriber,
+    MurfTranscriber,
 )
 from .input_handlers import (
     DefaultInputHandler,
@@ -98,6 +100,7 @@ SUPPORTED_SYNTHESIZER_MODELS = {
     SynthesizerProvider.DEEPGRAM.value: DeepgramSynthesizer,
     SynthesizerProvider.AZURETTS.value: AzureSynthesizer,
     SynthesizerProvider.CARTESIA.value: CartesiaSynthesizer,
+    SynthesizerProvider.MURF.value: MurfSynthesizer,
     SynthesizerProvider.SMALLEST.value: SmallestSynthesizer,
     SynthesizerProvider.SARVAM.value: SarvamSynthesizer,
     SynthesizerProvider.RIME.value: RimeSynthesizer,
@@ -125,6 +128,7 @@ SUPPORTED_TRANSCRIBER_PROVIDERS = {
     TranscriberProvider.SONIOX.value: SonioxTranscriber,
     TranscriberProvider.GEMINI.value: GeminiTranscriber,
     TranscriberProvider.BOLNA.value: RealtimeTranscriber,
+    TranscriberProvider.MURF.value: MurfTranscriber,
 }
 
 # Backwards compatibility
