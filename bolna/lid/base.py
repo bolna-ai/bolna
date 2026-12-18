@@ -26,6 +26,9 @@ class LIDBackend:
     """
 
     # Per-incident reconnect cap: the counter resets after _RECONNECT_RESET_WINDOW_S
+    provider_name: str = ""
+    model_name: str | None = None
+
     _MAX_RECONNECTS = 2
     _RECONNECT_DELAY_S = 0.5
     _RECONNECT_RESET_WINDOW_S = 30.0

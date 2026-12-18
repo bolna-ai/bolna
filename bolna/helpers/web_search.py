@@ -193,6 +193,16 @@ def resolve_api_key(cfg, fallback_openai_key: str | None = None) -> str | None:
     return os.getenv(PROVIDER_KEY_ENV[cfg.provider])
 
 
+def web_search_key_source(cfg, fallback_openai_key: str | None = None) -> str | None:
+    """Whose key a search runs on: "agent" (its own web_search key), "agent_llm" (its OpenAI LLM key),
+    "platform" (Bolna's env key), or None when no key resolves and nothing is sent."""
+    if cfg.api_key:
+        return "agent"
+    if cfg.provider == "openai" and fallback_openai_key:
+        return "agent_llm"
+    return "platform" if os.getenv(PROVIDER_KEY_ENV[cfg.provider]) else None
+
+
 async def run_web_search(query: str, cfg, *, fallback_openai_key: str | None = None, run_id=None) -> str:
     """Return text for the tool result. Never raises: failures become an apology-friendly error string."""
     query = (query or "").strip()

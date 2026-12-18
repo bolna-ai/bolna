@@ -31,6 +31,8 @@ class SarvamLID(LIDBackend):
         sampling_rate      — 16000
     """
 
+    provider_name = "sarvam"
+    model_name = "saaras:v4"
     _WS_BASE = "wss://{host}/speech-to-text/ws"
 
     def __init__(self, on_language, config):

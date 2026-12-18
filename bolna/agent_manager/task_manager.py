@@ -191,7 +191,7 @@ from ..helpers.tts_response_cache import Capture, TtsResponseCache
 from ..helpers import expression_tags
 from ..helpers.observable_variable import ObservableVariable
 from bolna.models import EXPRESSIVE_TAGS_MIN_BUFFER, MemoryVariable, S2SConfig, WebSearchConfig, tts_render_settings
-from bolna.helpers.web_search import SEARCH_UNAVAILABLE, run_web_search
+from bolna.helpers.web_search import SEARCH_UNAVAILABLE, run_web_search, web_search_key_source
 from bolna.helpers.call_memory import CallMemory
 from .models import ComponentLatencies, TranscriberLatencies
 from .voicemail_handler import VoicemailHandler
@@ -921,6 +921,7 @@ class TaskManager(BaseManager):
 
         # Stores structured API call records for dashboard/backend persistence.
         self.function_tool_api_call_details = []
+        self.web_search_usage = []
         # Records every language switch — manual tool call (legacy) or LLM-driven
         # (triggered_by="lid_llm") — used post-call for precision / latency analysis.
         self.language_switch_events: list[dict] = []
@@ -2123,11 +2124,12 @@ class TaskManager(BaseManager):
             runtime_args={"tool_call_id": tool_call_id, "query": query},
             api_params={"query": query, "provider": provider},
         )
+        fallback_key = self._web_search_openai_fallback_key()
         try:
             result = await run_web_search(
                 query,
                 self.web_search_config,
-                fallback_openai_key=self._web_search_openai_fallback_key(),
+                fallback_openai_key=fallback_key,
                 run_id=self.run_id,
             )
         except asyncio.CancelledError:
@@ -2135,6 +2137,18 @@ class TaskManager(BaseManager):
             self._finalize_api_call_detail(api_call_detail, error="cancelled before the search finished")
             raise
         error = f"search unavailable (provider={provider})" if result == SEARCH_UNAVAILABLE else None
+        key_source = web_search_key_source(self.web_search_config, fallback_key)
+        if key_source is not None:
+            # A search that timed out or errored after the request left was still sent to the provider.
+            self.web_search_usage.append(
+                {
+                    "provider": provider,
+                    "model": self.web_search_config.model if provider == "openai" else None,
+                    "key_source": key_source,
+                    "ok": error is None,
+                    "ts": time.time(),
+                }
+            )
         self._finalize_api_call_detail(api_call_detail, response=result, error=error)
         if api_call_detail is not None and api_call_detail.get("response_json") is None:
             api_call_detail["response_json"] = cap_tool_payload({"result": result}, "response_json")
@@ -7696,7 +7710,14 @@ class TaskManager(BaseManager):
         detector_seconds = pool.lid_audio_seconds()
         if switcher is None and not detector_seconds:
             return
-        record = {"type": "lid_usage", "ts": time.time(), "detector_audio_seconds": detector_seconds}
+        detector_provider, detector_model = pool.lid_detector()
+        record = {
+            "type": "lid_usage",
+            "ts": time.time(),
+            "detector_audio_seconds": detector_seconds,
+            "detector_provider": detector_provider,
+            "detector_model": detector_model,
+        }
         if switcher is None:
             events.append(record)
             return
@@ -11197,6 +11218,7 @@ class TaskManager(BaseManager):
                     "conversation_time": time.time() - self.start_time - self._s2s_hangup_wait_s,
                     "label_flow": self.label_flow,
                     "function_tool_api_call_details": copy.deepcopy(self.function_tool_api_call_details),
+                    "web_search_usage": list(self.web_search_usage),
                     "lid_detection_events": list(self.__snapshot_lid_events()),
                     "asr_lid_events": self._collect_flux_lid_events(),
                     "language_switch_events": list(self.language_switch_events),

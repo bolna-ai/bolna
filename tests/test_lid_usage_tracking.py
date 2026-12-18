@@ -113,6 +113,7 @@ def make_tm(events=None, seconds=63.0, switcher=True):
     pool = MagicMock(spec=TranscriberPool)
     pool.lid_detection_events = events if events is not None else []
     pool.lid_audio_seconds.return_value = seconds
+    pool.lid_detector.return_value = ("soniox", "stt-rt-v5")
     pool._record_detector_health = MagicMock()
     tm.tools = {"transcriber": pool}
     if switcher:
@@ -141,6 +142,7 @@ def test_snapshot_appends_one_usage_record():
     assert usage[0]["judge_input_tokens"] == 11000
     assert usage[0]["judge_requests"] == 2
     assert usage[0]["detector_audio_seconds"] == 63.0
+    assert (usage[0]["detector_provider"], usage[0]["detector_model"]) == ("soniox", "stt-rt-v5")
     assert usage[0]["judge_model"] == "bedrock/haiku"
     assert usage[0]["judge_models"] == ["bedrock/haiku"]
 
@@ -174,3 +176,21 @@ def test_no_switcher_no_audio_writes_nothing():
     tm, pool = make_tm(seconds=None, switcher=False)
     events = tm._TaskManager__snapshot_lid_events()
     assert [e for e in events if e.get("type") == "lid_usage"] == []
+
+
+def test_a_detector_with_no_judge_still_says_which_provider_ran():
+    tm, pool = make_tm(switcher=False)
+    [usage] = [e for e in tm._TaskManager__snapshot_lid_events() if e.get("type") == "lid_usage"]
+    assert usage["detector_audio_seconds"] == 63.0
+    assert usage["detector_provider"] == "soniox"
+
+
+def test_the_detector_that_ran_wins_over_the_configured_name():
+    pool = object.__new__(TranscriberPool)
+    pool._lid_provider_name = "unknown-vendor"
+    from bolna.lid import SarvamLID
+
+    pool._lid = object.__new__(SarvamLID)
+    assert pool.lid_detector() == ("sarvam", "saaras:v4")
+    pool._lid = None
+    assert pool.lid_detector() == (None, None)

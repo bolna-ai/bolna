@@ -935,6 +935,14 @@ class TranscriberPool:
             return None
         return lid.audio_seconds_fed()
 
+    def lid_detector(self) -> tuple[str | None, str | None]:
+        """(provider, model) of the detector that ran. LIDProvider falls back to sarvam for an unknown name,
+        so the backend's own identity wins over the configured one."""
+        lid = self._lid
+        if lid is None:
+            return None, None
+        return (getattr(lid, "provider_name", "") or self._lid_provider_name or None), getattr(lid, "model_name", None)
+
     async def cleanup(self):
         """Clean up all transcribers, cancel pool tasks, and stop LID tap."""
         for task_name, task in [("router", self._router_task), ("keepalive", self._keepalive_task)]:

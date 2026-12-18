@@ -27,6 +27,8 @@ class SonioxLID(LIDBackend):
     segment cadence matches SarvamLID. Soniox returns no language probability → prob None.
     """
 
+    provider_name = "soniox"
+    model_name = "stt-rt-v5"
     _MODEL = "stt-rt-v5"
 
     def __init__(self, on_language, config):

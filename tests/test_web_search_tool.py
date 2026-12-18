@@ -253,6 +253,7 @@ def _recording_tm(provider="exa"):
     tm.run_id = "run-1"
     tm.web_search_config = _cfg(provider=provider)
     tm.function_tool_api_call_details = []
+    tm.web_search_usage = []
     tm._web_search_openai_fallback_key = MagicMock(return_value=None)
     tm._sanitize_api_call_headers = TaskManager._sanitize_api_call_headers
     tm._finalize_api_call_detail = TaskManager._finalize_api_call_detail
@@ -316,3 +317,37 @@ async def test_cancelled_search_is_recorded_and_reraised():
     [detail] = tm.function_tool_api_call_details
     assert detail["status"] == "error"
     assert "cancelled" in detail["error"]
+
+
+@pytest.mark.parametrize(
+    "cfg_key, fallback, env, expected",
+    [
+        ("own", None, True, "agent"),
+        (None, "sk-llm", True, "agent_llm"),
+        (None, None, True, "platform"),
+        (None, None, False, None),
+    ],
+)
+async def test_each_search_request_is_recorded_with_whose_key_paid(monkeypatch, cfg_key, fallback, env, expected):
+    monkeypatch.setenv("OPENAI_API_KEY", "bolna-key") if env else monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    tm = _recording_tm(provider="openai")
+    tm.web_search_config = _cfg(provider="openai", api_key=cfg_key)
+    tm._web_search_openai_fallback_key = MagicMock(return_value=fallback)
+    with patch("bolna.agent_manager.task_manager.run_web_search", AsyncMock(return_value="Search results")):
+        await TaskManager._run_web_search(tm, "ai news", META, "call-1")
+
+    if expected is None:
+        assert tm.web_search_usage == []
+    else:
+        [usage] = tm.web_search_usage
+        assert (usage["provider"], usage["key_source"], usage["ok"]) == ("openai", expected, True)
+
+
+async def test_a_failed_search_is_still_a_request_the_provider_billed(monkeypatch):
+    monkeypatch.setenv("EXA_API_KEY", "bolna-key")
+    tm = _recording_tm(provider="exa")
+    with patch("bolna.agent_manager.task_manager.run_web_search", AsyncMock(return_value=SEARCH_UNAVAILABLE)):
+        await TaskManager._run_web_search(tm, "ai news", META, "call-1")
+
+    [usage] = tm.web_search_usage
+    assert (usage["provider"], usage["key_source"], usage["ok"]) == ("exa", "platform", False)
