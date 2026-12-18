@@ -4,12 +4,18 @@ The offending objects (FunctionCallPayload, APIParams, a tools_params entry, lit
 all carry an api_token, auth headers or a BYOK api_key next to the fields worth logging.
 """
 
+import asyncio
+import json
 from pathlib import Path
 
-from bolna.helpers.function_calling_helpers import header_names, redacted_url, tool_names
+import pytest
+
+from bolna.helpers import function_calling_helpers as fch
+from bolna.helpers.function_calling_helpers import header_names, redact_urls, redacted_url, tool_names
 from bolna.llms.types import FunctionCallPayload
 
 TOKEN = "super-secret-tool-token"
+SECRET_URL = "https://user:SECRET@tool.example/book?api_key=SECRET"
 AUTH_HEADER = "Bearer super-secret-header"
 
 BOLNA = Path(__file__).resolve().parent.parent / "bolna"
@@ -81,3 +87,43 @@ def test_redacted_url_keeps_the_endpoint_and_drops_query_values():
     )
     assert redacted_url("https://tool.example/book") == "https://tool.example/book"
     assert redacted_url(None) is None
+
+
+def test_redacted_url_drops_a_password_in_the_address():
+    assert redacted_url("https://user:SECRET@tool.example/book") == "https://tool.example/book"
+    assert redacted_url("https://user:SECRET@tool.example:8443/book?k=SECRET") == (
+        "https://tool.example:8443/book?redacted=k"
+    )
+
+
+def test_redact_urls_cleans_every_url_quoted_in_an_error():
+    error = "404, message='Not Found', url='https://tool.example/book?api_key=SECRET' via wss://user:SECRET@x.example/s"
+    assert redact_urls(error) == (
+        "404, message='Not Found', url='https://tool.example/book?redacted=api_key' via wss://x.example/s"
+    )
+    assert redact_urls("Cannot connect to host tool.example:443") == "Cannot connect to host tool.example:443"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [asyncio.TimeoutError(), RuntimeError(f"bad response, url='{SECRET_URL}'")],
+    ids=["timeout", "client_error"],
+)
+async def test_a_failed_tool_request_tells_the_model_nothing_of_the_urls_secrets(monkeypatch, failure):
+    rows = []
+
+    async def fail(url):
+        raise failure
+
+    monkeypatch.setattr(fch, "validate_outbound_url", fail)
+    monkeypatch.setattr(fch, "convert_to_request_log", lambda message, *a, **k: rows.append(message))
+
+    result = await fch.trigger_api(SECRET_URL, "get", None, None, None, {}, "run-1", return_response_metadata=True)
+
+    assert result["body"].startswith("ERROR CALLING API")
+    assert "SECRET" not in json.dumps(result) + json.dumps(rows)
+
+
+def test_the_gladia_session_url_is_not_logged():
+    source = (BOLNA / "transcriber" / "gladia_transcriber.py").read_text()
+    assert not [line for line in source.splitlines() if "logger." in line and "gladia_ws_url" in line]

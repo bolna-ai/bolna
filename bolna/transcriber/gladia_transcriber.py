@@ -256,7 +256,7 @@ class GladiaTranscriber(BaseTranscriber):
                 self.gladia_session_id, self.gladia_ws_url = await self._create_gladia_session()
 
                 # Step 2: Connect to WebSocket
-                logger.info(f"Connecting to Gladia WebSocket: {self.gladia_ws_url}")
+                logger.info(f"Connecting to Gladia WebSocket for session {self.gladia_session_id}")
 
                 ws = await asyncio.wait_for(
                     websockets.connect(self.gladia_ws_url, ssl=get_ssl_context(self.gladia_ws_url)), timeout=timeout
