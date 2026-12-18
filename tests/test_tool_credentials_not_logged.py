@@ -105,6 +105,34 @@ def test_redact_urls_cleans_every_url_quoted_in_an_error():
 
 
 @pytest.mark.parametrize(
+    "error, cleaned",
+    [
+        ("url='http://[2001:db8::1]:8080/api?key=SECRET'", "url='http://[2001:db8::1]:8080/api?redacted=key'"),
+        ("at HTTPS://tool.example/x?f=(a)&token=SECRET now", "at https://tool.example/x?redacted=f,token now"),
+        ("see (https://tool.example/book) and retry", "see (https://tool.example/book) and retry"),
+    ],
+    ids=["ipv6_host", "bracket_in_query", "no_query"],
+)
+def test_redact_urls_reads_a_url_to_its_end(error, cleaned):
+    assert redact_urls(error) == cleaned
+
+
+@pytest.mark.parametrize(
+    "url", ["https://[tool.example]/x?k=SECRET", "http://user:SECRET@[::1/x", "https://a]/x?k=SECRET"]
+)
+def test_a_url_that_does_not_parse_is_still_redacted(url):
+    assert "SECRET" not in redacted_url(url) + redact_urls(f"failed: {url}")
+
+
+async def test_a_tool_url_that_does_not_parse_is_refused_not_raised(monkeypatch):
+    monkeypatch.setattr(fch, "convert_to_request_log", lambda *a, **k: None)
+
+    result = await fch.trigger_api("https://[tool.example]/x?k=SECRET", "get", None, None, None, {}, "run-1")
+
+    assert str(result).startswith("ERROR CALLING API") and "SECRET" not in str(result)
+
+
+@pytest.mark.parametrize(
     "failure",
     [asyncio.TimeoutError(), RuntimeError(f"bad response, url='{SECRET_URL}'")],
     ids=["timeout", "client_error"],

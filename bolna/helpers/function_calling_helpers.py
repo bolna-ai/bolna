@@ -45,9 +45,15 @@ class SSRFError(ValueError):
     """Raised when an outbound request targets a non-public address."""
 
 
+_URL_CREDENTIALS = re.compile(r"//[^/?#@]*@")
+
+
 def redacted_url(url):
     """URL with query-parameter values and any user:password dropped: a tool's key is often configured in either."""
-    parts = urlsplit(str(url or ""))
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return _URL_CREDENTIALS.sub("//", str(url).partition("?")[0])
     if not parts.query and "@" not in parts.netloc:
         return url
     names = ",".join(sorted({k for k, _ in parse_qsl(parts.query, keep_blank_values=True)}))
@@ -55,7 +61,7 @@ def redacted_url(url):
     return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, query, ""))
 
 
-_URL_IN_TEXT = re.compile(r"\b(?:https?|wss?)://[^\s'\"<>)\]]+")
+_URL_IN_TEXT = re.compile(r"\b(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
 
 
 def redact_urls(text):
