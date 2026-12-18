@@ -1,6 +1,7 @@
 from datetime import datetime
 from functools import lru_cache
 from typing import Union, Optional
+from urllib.parse import quote
 import json
 import asyncio
 import time
@@ -238,6 +239,11 @@ def resolve_deepgram_mip_opt_out(value=None):
 def safe_log_text(text, limit=120):
     """Strip control chars from caller text and truncate — blocks forged log entries."""
     return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))[:limit]
+
+
+def url_part(value) -> str:
+    """A value as one URL path segment or one query value: it adds no segment, parameter or fragment."""
+    return quote(str(value), safe="")
 
 
 def create_ws_data_packet(data, meta_info=None, is_md5_hash=False, llm_generated=False):

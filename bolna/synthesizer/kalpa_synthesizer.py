@@ -42,7 +42,7 @@ from websockets.exceptions import InvalidHandshake
 from .stream_synthesizer import StreamSynthesizer
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import StreamingPcmResampler, audio_to_mulaw8k, pcm_to_ulaw, resample
+from bolna.helpers.utils import StreamingPcmResampler, audio_to_mulaw8k, pcm_to_ulaw, resample, url_part
 from bolna.memory.cache.inmemory_scalar_cache import InmemoryScalarCache
 
 logger = configure_logger(__name__)
@@ -1070,7 +1070,7 @@ class KalpaSynthesizer(StreamSynthesizer):
         try:
             start_time = time.perf_counter()
             voice_id = await self._resolve_voice_id()
-            ws_url = f"wss://{self.kalpa_host}/v1/tts/{voice_id}/stream"
+            ws_url = f"wss://{self.kalpa_host}/v1/tts/{url_part(voice_id)}/stream"
             websocket_conn = await asyncio.wait_for(
                 websockets.connect(ws_url, ssl=get_ssl_context(ws_url)),
                 timeout=10.0,
@@ -1174,7 +1174,7 @@ class KalpaSynthesizer(StreamSynthesizer):
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        url = f"https://{self.kalpa_host}/v1/tts/{voice_id}"
+        url = f"https://{self.kalpa_host}/v1/tts/{url_part(voice_id)}"
         async with aiohttp.ClientSession() as session:
             for attempt in range(HTTP_RETRIES + 1):
                 async with session.post(url, headers=headers, json=payload) as response:
