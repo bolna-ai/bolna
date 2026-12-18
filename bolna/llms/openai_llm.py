@@ -352,7 +352,10 @@ class OpenAiLLM(OpenAICompatibleLLM):
             "stream_options": {"include_usage": True},
         }
 
-        if not is_reasoning_model(self.model_family):
+        if is_reasoning_model(self.model_family):
+            if self.model_args.get("reasoning_effort") != "none":
+                model_args.pop("temperature", None)
+        else:
             model_args["stop"] = ["User:"]
 
         if self.trigger_function_call:
