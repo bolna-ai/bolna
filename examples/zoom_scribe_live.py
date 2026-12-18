@@ -63,9 +63,7 @@ async def display(outputs):
             print("Speech detected")
         elif isinstance(data, dict):
             if data["type"] == "transcript":
-                language = meta.get("transcriber_detected_language")
-                label = f" [{language}]" if language else ""
-                print(f"FINAL{label} {data['content']}", flush=True)
+                print(f"FINAL {data['content']}", flush=True)
             elif data["type"] == "interim_transcript_received":
                 print(f"Partial: {data['content']}", flush=True)
 
@@ -100,8 +98,6 @@ async def run(args):
         await inputs.put({"meta_info": {"eos": True}})
         await asyncio.wait_for(worker, timeout=30)
         await reader
-        if not transcriber.session_closed.is_set():
-            raise ConnectionError("Zoom did not confirm session closure")
     finally:
         for task in (source, worker, reader):
             task.cancel()

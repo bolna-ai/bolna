@@ -1,11 +1,15 @@
 import asyncio
 import json
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
 import websockets
 
 from bolna import __version__
+from bolna.agent_manager.task_manager import TaskManager
+from bolna.helpers.conversation_history import ConversationHistory
+from bolna.helpers.utils import resample
 from bolna.models import Transcriber
 from bolna.providers import SUPPORTED_TRANSCRIBER_PROVIDERS
 from bolna.transcriber.transcriber_pool import TranscriberPool
@@ -107,8 +111,6 @@ async def test_scribe_streams_binary_pcm_and_delivers_final_results_before_close
     assert packets[0]["data"] == "speech_started"
     assert [p["data"]["content"] for p in packets[1:-1]] == ["a cat", "a cab", "a cab", "please"]
     assert [p["data"]["type"] for p in packets[1:-1]] == ["interim_transcript_received"] * 2 + ["transcript"] * 2
-    assert packets[-3]["meta_info"]["transcriber_detected_language"] == "en"
-    assert "transcriber_detected_language" not in packets[-2]["meta_info"]
     assert packets[-1]["data"] == "transcriber_connection_closed"
     assert packets[-1]["meta_info"]["transcriber_duration"] == 0.1
     assert "connection_error" not in packets[-1]["meta_info"]
@@ -136,15 +138,54 @@ async def test_pro_errors_are_surfaced_without_falling_back(monkeypatch, reply, 
             await t.connect()
 
 
-@pytest.mark.parametrize(
-    "endpointing, expected", [(None, 350), (0, 200), (150, 200), (500, 500), (900, 900), (3000, 2000)]
-)
-def test_zoom_endpointing_and_watchdog(endpointing, expected):
-    agent = Transcriber(provider="zoom_scribe", model=MULTILINGUAL, endpointing=endpointing)
+@pytest.mark.parametrize("endpointing", [0, 100, 900, None])
+def test_agent_endpointing_is_independent_of_scribe_turn_silence(endpointing):
+    agent = Transcriber(provider="zoom_scribe", endpointing=endpointing)
+    assert agent.endpointing == endpointing
+    assert agent.model == MULTILINGUAL
     t = ZoomScribeTranscriber("default", **agent.model_dump())
-    assert t.session_update()["turn_detection"] == {"silence_duration_ms": expected}
-    assert t.stuck_turn_s == pytest.approx(t.STUCK_TURN_S + max(0, expected - 350) / 1000)
-    assert Transcriber(provider="bolna").endpointing == 500
+    assert t.session_update()["turn_detection"] == {"silence_duration_ms": 350}
+    assert Transcriber(provider="zoom_scribe").endpointing == 500
+    assert Transcriber().model == "nova-2"
+
+
+def test_zoom_specific_silence_and_watchdog():
+    agent = Transcriber(provider="zoom_scribe", zoom_scribe_config={"silence_duration_ms": 850})
+    t = ZoomScribeTranscriber("default", **agent.model_dump())
+    assert t.session_update()["turn_detection"] == {"silence_duration_ms": 850}
+    assert t.stuck_turn_s == pytest.approx(t.STUCK_TURN_S + 0.5)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"model": "nova-2"},
+        {"language": "hi"},
+        {"model": "zoom-scribe-en", "language": "es"},
+        {"language_hints": ["en", "hi"]},
+        {"model": "zoom-scribe-en", "language_hints": ["hi"]},
+        {"zoom_scribe_config": {"silence_duration_ms": 199}},
+        {"zoom_scribe_config": {"silence_duration_ms": 2001}},
+    ],
+)
+def test_bad_zoom_settings_fail_on_save_including_pool_and_fallbacks(invalid):
+    zoom = {"provider": "zoom_scribe", **invalid}
+    with pytest.raises(ValueError):
+        Transcriber(**zoom)
+    with pytest.raises(ValueError):
+        Transcriber(fallbacks=[zoom])
+    with pytest.raises(ValueError, match=r"multilingual.en"):
+        Transcriber(multilingual={"en": zoom})
+    with pytest.raises(ValueError, match=r"multilingual.en.fallbacks"):
+        Transcriber(multilingual={"en": {"fallbacks": [zoom]}})
+
+
+def test_pool_default_model_and_validated_silence_survive_serialization():
+    zoom = {"provider": "zoom_scribe", "zoom_scribe_config": {"silence_duration_ms": "600"}, "custom": True}
+    leg = Transcriber(multilingual={"en": zoom}).model_dump()["multilingual"]["en"]
+    assert leg["model"] == MULTILINGUAL
+    assert leg["zoom_scribe_config"]["silence_duration_ms"] == 600
+    assert leg["custom"] is True
 
 
 @pytest.mark.parametrize(
@@ -186,14 +227,8 @@ def test_keyword_limit(caplog):
     assert "term100" not in caplog.text
 
 
-def test_language_is_scoped_to_one_final_and_empty_speech_is_attributed_to_zoom():
+def test_empty_speech_is_attributed_to_zoom():
     t = ZoomScribeTranscriber("default")
-    (final,) = t.handle_event(
-        {"type": "transcription.completed", "item_id": "1", "language": "es", "transcript": "hola"}
-    )
-    assert final["meta_info"]["transcriber_detected_language"] == "es"
-    (partial,) = t.handle_event({"type": "transcription.delta", "item_id": "2", "delta": "hello"})
-    assert "transcriber_detected_language" not in partial["meta_info"]
     t.handle_event({"type": "transcription.completed", "item_id": "3", "transcript": ""})
     assert t.speech_without_transcript_events[-1]["provider"] == "zoom_scribe"
 
@@ -242,3 +277,108 @@ async def test_unexpected_close_reports_error_and_reconnect_changes_tracking_id(
         assert "connection_error" not in output.get_nowait()["meta_info"]
         assert t.session_closed.is_set()
     assert ids[0] != ids[1]
+
+
+@pytest.mark.parametrize("provider,rate", [("plivo", 8000), ("default", 16000)])
+async def test_linear16_preserves_split_samples_and_drops_only_an_incomplete_tail(provider, rate):
+    q = asyncio.Queue()
+    t = ZoomScribeTranscriber(provider, input_queue=q)
+    t.watchdog_task = MagicMock()
+    t.session_closed.set()
+    ws = AsyncMock()
+    pcm = bytes(range(256)) * 9
+    for part in (pcm[:1], pcm[1:303], pcm[303:810], pcm[810:] + b"x"):
+        q.put_nowait({"data": part})
+    q.put_nowait({"meta_info": {"eos": True}})
+    await t.sender_stream(ws)
+    frames = [call.args[0] for call in ws.send.await_args_list]
+    assert json.loads(frames.pop()) == {"type": "session.close"}
+    assert all(len(frame) % 2 == 0 for frame in frames)
+    expected = resample(pcm, 16000, format="pcm", original_sample_rate=rate) if rate == 8000 else pcm
+    assert b"".join(frames) == expected
+    assert t.connection_error is None
+
+
+async def test_idle_keepalive_then_audio_and_normal_hangup_without_close_ack(monkeypatch):
+    received = []
+    q, out = asyncio.Queue(), asyncio.Queue()
+
+    async def serve(ws):
+        await ws.recv()
+        await ws.send(json.dumps({"type": "session.updated", "model": MULTILINGUAL}))
+        received.append(await ws.recv())
+        q.put_nowait({"data": b"\x01\x02" * 160, "meta_info": {"io": "default"}})
+        q.put_nowait({"meta_info": {"eos": True}})
+        async for packet in ws:
+            received.append(packet)
+
+    async with websockets.serve(serve, "127.0.0.1", 0, subprotocols=["live-asr"]) as server:
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr("bolna.transcriber.zoom_scribe_transcriber.LIVE_URL", f"ws://127.0.0.1:{port}")
+        t = ZoomScribeTranscriber("default", input_queue=q, output_queue=out, transcriber_key="test-key")
+        t.KEEPALIVE_S = 0.05
+        t.EOS_DRAIN_S = 0.02
+        await asyncio.wait_for(t.transcribe(), timeout=5)
+    assert received[:2] == [bytes(3200), b"\x01\x02" * 160]
+    assert len(received) == 3 and json.loads(received[-1]) == {"type": "session.close"}
+    assert len(t.caller_frame_levels) == 1
+    assert t.audio_cursor_s == pytest.approx(0.11)
+    closed = out.get_nowait()
+    assert closed["data"] == "transcriber_connection_closed"
+    assert "connection_error" not in closed["meta_info"]
+
+
+async def test_language_switch_before_playback_supersedes_unheard_reply(monkeypatch):
+    # Two items in one caller utterance. Exercise Bolna's normal split-utterance handling.
+    t = ZoomScribeTranscriber("default")
+    tm = MagicMock()
+    tm.tools = {"input": MagicMock(), "transcriber": t}
+    tm._speech_started_before_welcome = False
+    tm.voicemail_handler.detected = False
+    tm.language_detector.collect_transcript = AsyncMock()
+    tm.conversation_history = ConversationHistory()
+    tm._TaskManager__cleanup_downstream_tasks = AsyncMock()
+    tm.regen_settle_armed.return_value = False
+    tm.regen_settle_can_fire = TaskManager.regen_settle_can_fire.__get__(tm)
+    monkeypatch.setattr("bolna.agent_manager.task_manager.convert_to_request_log", MagicMock())
+    t.handle_event({"type": "input_audio_buffer.speech_started", "item_id": "1"})
+    for i, (language, text) in enumerate([("en", "Book a flight"), ("es", "a Madrid")], 1):
+        tm._inflight_response_activity.return_value = dict(
+            response_in_pipeline=i == 2,
+            audio_playing=False,
+            pending_marks=False,
+            pending_sequences=False,
+            pending_generation=False,
+        )
+        event = {"type": "transcription.completed", "item_id": str(i), "language": language, "transcript": text}
+        (final,) = t.handle_event(event)
+        assert t.handle_event(event) == []
+        await TaskManager._handle_transcriber_output(tm, "llm", final["data"]["content"], final["meta_info"])
+    tm.kickoff_llm_generation.assert_called_once()
+    tm._TaskManager__cleanup_downstream_tasks.assert_awaited_once()
+    tm.arm_regen_settle.assert_called_once()
+    assert tm.arm_regen_settle.call_args.args[0] == "Book a flight a Madrid"
+    assert [row["content"] for row in tm.conversation_history.messages] == ["Book a flight a Madrid"]
+
+
+async def test_keepalive_flushes_resampled_speech_before_silence():
+    q = asyncio.Queue()
+    t = ZoomScribeTranscriber("plivo", input_queue=q)
+    t.watchdog_task = MagicMock()
+    t.KEEPALIVE_S = 0.02
+    t.session_closed.set()
+    pcm = b"\xff\x07" * 6
+    q.put_nowait({"data": pcm})
+    frames = []
+
+    async def collect(frame):
+        if isinstance(frame, bytes):
+            frames.append(frame)
+            if frame == bytes(3200):
+                q.put_nowait({"meta_info": {"eos": True}})
+
+    ws = AsyncMock()
+    ws.send.side_effect = collect
+    await asyncio.wait_for(t.sender_stream(ws), 2)
+    assert frames == [resample(pcm, 16000, format="pcm", original_sample_rate=8000), bytes(3200)]
+    assert len(t.caller_frame_levels) == 1

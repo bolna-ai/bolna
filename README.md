@@ -275,16 +275,18 @@ Set `ZOOM_AI_API_KEY` on the Bolna server and configure `tools_config.transcribe
   "language": "auto",
   "language_hints": ["en", "es"],
   "keywords": "Bolna, Project Atlas",
-  "endpointing": 350
+  "zoom_scribe_config": {"silence_duration_ms": 350}
 }
 ```
 
 | Setting | Behavior |
 | --- | --- |
-| `endpointing` | Scribe ends a turn after 350 ms of silence by default. The adapter clamps the value sent to Scribe to 200–2000 ms. Bolna also uses this setting when timing replies. |
+| `zoom_scribe_config.silence_duration_ms` | Scribe ends a turn after 350 ms of silence by default. Bolna accepts 200–2000 ms for this option. The agent’s `endpointing` still controls reply timing independently. |
 | `language` | With `zoom-scribe-multilingual`, continuous detection runs throughout the call. Omit the language or use `auto`, `multi`, `multilingual`, `unknown` or an empty string for no initial preference. A specific language sets the starting preference and still allows switching. |
 | `language_hints` | Optional list restricting multilingual detection. The adapter includes the starting language if specified. Omit the list to allow all ten languages. |
 | `keywords` | The first 100 comma-separated phrases go to Scribe as inline vocabulary. Numeric weights are stripped. Free-form `context` is not sent. |
+
+If you omit `model`, Zoom Scribe defaults to `zoom-scribe-multilingual`. Bolna validates the model, language and hints when saving the agent.
 
 For single-language recognition use `zoom-scribe-en`, `zoom-scribe-zh`, `zoom-scribe-fr`, `zoom-scribe-it`,
 `zoom-scribe-pt`, `zoom-scribe-ja`, `zoom-scribe-ar`, `zoom-scribe-ko`, `zoom-scribe-de` or `zoom-scribe-es`.
@@ -293,6 +295,8 @@ English Pro uses `zoom-scribe-en-pro` and requires premium access.
 Bolna streams audio, vocabulary, language settings and the run ID (when provided as `reference_id`)
 to `api.zoom.us`. Each connection uses a fresh `x-zm-trackingid` of the form
 `zoom_ai_community_bolna_<UUID>`. Bolna logs this ID for support.
+When audio stops arriving, Bolna sends 100 ms of silence every five seconds to keep the session open.
+This silence counts towards sent audio duration. It does not extend the 120-minute session limit.
 
 </details>
 &nbsp;<br>
