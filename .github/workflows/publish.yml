@@ -10,13 +10,15 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
-  publish:
+  # Build tools run here, in a job that cannot tag, release or upload.
+  build:
     runs-on: ubuntu-latest
-    environment: pypi
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,7 +38,8 @@ jobs:
             exit 0
           fi
           VERSION=$(grep -oP '(?<=__version__ = ")[^"]+' bolna/__init__.py)
-          LATEST_TAG=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || echo "0.0.0")
+          LATEST_TAG=$(git tag --merged HEAD | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
+          LATEST_TAG=${LATEST_TAG:-0.0.0}
           HIGHEST=$(printf '%s\n%s\n' "$VERSION" "$LATEST_TAG" | sort -V | tail -1)
           # An untagged commit whose version is not above the latest tag still carries unreleased
           # code: two PRs bumped from the same tag, or a fork PR the bump workflow cannot push to.
@@ -49,22 +52,41 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "publish=true" >> "$GITHUB_OUTPUT"
 
-      - name: Create tag and GitHub Release
-        if: steps.check.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.check.outputs.version }}
-        run: |
-          git tag "$VERSION"
-          git push origin "$VERSION"
-          gh release create "$VERSION" --title "$VERSION" --generate-notes
-
       - name: Build
         if: steps.check.outputs.publish == 'true'
         run: |
           pip install build
           python -m build
 
-      - name: Publish to PyPI
+      - name: Upload distributions
         if: steps.check.outputs.publish == 'true'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
