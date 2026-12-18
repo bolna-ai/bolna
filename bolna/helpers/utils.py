@@ -193,6 +193,7 @@ def render_prompt(template, data, missing=""):
         data = {}
 
     def rendered(match):
+        """The text a token becomes, or None when it stays as written."""
         double = match.group("double")
         path = double if double is not None else match.group("single")
         spec = match.group("spec")
@@ -200,27 +201,38 @@ def render_prompt(template, data, missing=""):
         if not found:
             # Unresolved spec tokens stay literal — more likely pseudo-JSON like "{name: string}" than a variable.
             if missing is None or spec:
-                return match.group(0)
+                return None
             return "{" + path + "}" if double is not None else missing
         if spec:
             # Partial fill leaves specs alone; applying one here would bake a seed-time value into the template.
             if missing is None or _OVERSIZED_FORMAT_NUMBER.search(spec):
-                return match.group(0)
+                return None
             try:
                 return format(value, spec[1:])
             except Exception:
                 # Broad on purpose: an escaping error upstream would lose every variable, as format_map did.
-                return match.group(0)
+                return None
         return render_variable_value(value, as_json=double is not None)
 
     room = max(MAX_RENDERED_PROMPT_CHARS - len(template), 0)
+    # One render per distinct variable, however often the prompt names it. A text too long to fit keeps its length only.
+    texts, oversize = {}, {}
 
     def substitute(match):
         nonlocal room
-        token, text = match.group(0), rendered(match)
+        token = match.group(0)
+        variable = (match.group("double"), match.group("single"), match.group("spec"))
+        if oversize.get(variable, 0) - len(token) > room:
+            return token
+        text = texts[variable] if variable in texts else rendered(match)
+        if text is None:
+            texts[variable] = None
+            return token
         growth = len(text) - len(token)
         if growth > room:
+            oversize[variable] = len(text)
             return token
+        texts[variable] = text
         room -= growth
         return text
 

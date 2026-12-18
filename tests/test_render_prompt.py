@@ -5,6 +5,8 @@ raised, and because callers swallowed the exception EVERY variable in that promp
 silently went unsubstituted.
 """
 
+import pytest
+
 from bolna.helpers.utils import (
     parse_json_container,
     render_prompt,
@@ -339,6 +341,25 @@ class TestRenderedSizeIsBounded:
     def test_a_template_already_past_the_bound_takes_no_longer_value(self, monkeypatch):
         monkeypatch.setattr("bolna.helpers.utils.MAX_RENDERED_PROMPT_CHARS", 10)
         assert render_prompt("Hello {a}, {empty}welcome.", {"a": "Puneet", "empty": ""}) == "Hello {a}, welcome."
+
+    @pytest.mark.parametrize("bound", [4_000_000, 50], ids=["fits", "does_not_fit"])
+    def test_a_variable_named_many_times_is_rendered_once(self, monkeypatch, bound):
+        calls = []
+
+        def render(value, as_json=False):
+            calls.append(value)
+            return "v" * 40
+
+        monkeypatch.setattr("bolna.helpers.utils.MAX_RENDERED_PROMPT_CHARS", bound)
+        monkeypatch.setattr("bolna.helpers.utils.render_variable_value", render)
+
+        render_prompt("{{ big }} {{big}} {big} " * 300, {"big": {"k": 1}})
+
+        assert len(calls) == 2
+
+    def test_a_token_left_as_written_keeps_its_own_spacing(self):
+        template = "{{ later }} {{later}} {later:>5} {{  later  }}"
+        assert render_prompt(template, {}, missing=None) == template
 
     def test_a_value_holding_its_own_token_cannot_grow_the_prompt_render_after_render(self, monkeypatch):
         monkeypatch.setattr("bolna.helpers.utils.MAX_RENDERED_PROMPT_CHARS", 200)
