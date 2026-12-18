@@ -10116,10 +10116,23 @@ class TaskManager(BaseManager):
         """
         try:
             logger.info(f"handle_init_event has been triggered with metadata = {init_meta_data}")
-            self.context_data["recipient_data"].update(init_meta_data["context_data"])
+            # The client may send init with no meta_data or no context_data, and a call can start
+            # with no context_data at all (the local quickstart passes None). Indexing any of them
+            # raised here, which skipped the welcome below and left the call silent.
+            init_context = (init_meta_data or {}).get("context_data") or {}
+            if not isinstance(self.context_data, dict):
+                self.context_data = {}
+            if not isinstance(self.context_data.get("recipient_data"), dict):
+                self.context_data["recipient_data"] = {}
+            if isinstance(init_context, dict):
+                self.context_data["recipient_data"].update(init_context)
             logger.info(f"Context data updated - {self.context_data}")
 
-            self.prompts["system_prompt"] = update_prompt_with_context(self.prompts["system_prompt"], self.context_data)
+            # A graph agent has no system_prompt in its prompts.
+            if "system_prompt" in self.prompts:
+                self.prompts["system_prompt"] = update_prompt_with_context(
+                    self.prompts["system_prompt"], self.context_data
+                )
 
             if self.system_prompt["content"]:
                 system_prompt = self.system_prompt["content"]
@@ -10147,9 +10160,13 @@ class TaskManager(BaseManager):
                 self.conversation_history.update_welcome_message(agent_welcome_message)
 
             await self.tools["output"].send_init_acknowledgement()
-            self.first_message_task = asyncio.create_task(self.__first_message())
         except Exception as e:
             logger.error(f"Error occurred in handling init event - {e}")
+        finally:
+            # Always greet: transcripts are held until the welcome plays, so a call that never
+            # starts it stays silent and ignores the caller.
+            if self.first_message_task is None:
+                self.first_message_task = asyncio.create_task(self.__first_message())
 
     ########################
     # Speech-to-speech conversation
