@@ -131,8 +131,20 @@ class SarvamSynthesizer(StreamSynthesizer):
             return None
 
     def _process_http_audio(self, audio):
-        """A complete HTTP clip converts in one pass, outside the WS stream."""
-        return self._process_audio_data(audio)
+        """A complete HTTP clip converts in one pass, outside the WS stream. The REST API returns it
+        base64 encoded, and as a whole WAV file it is never the streaming models' bare header."""
+        if not audio:
+            return None
+        if isinstance(audio, str):
+            audio = base64.b64decode(audio)
+        if get_synth_audio_format(audio) != "wav":
+            return self._process_audio_data(audio)
+        try:
+            resampled_audio = resample(audio, int(self.sampling_rate), format="wav")
+        except Exception as e:
+            logger.error(f"Error in resampling audio: {e}")
+            return None
+        return wav_bytes_to_pcm(resampled_audio)
 
     def reset_stream_resampler(self):
         # A finished or abandoned turn's held-back samples must not lead the next turn.
