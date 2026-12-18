@@ -74,6 +74,10 @@ class DeepgramSynthesizer(StreamSynthesizer):
         self.mip_opt_out = resolve_deepgram_mip_opt_out(kwargs.get("mip_opt_out"))
         self.ws_url = f"{DEEPGRAM_TTS_WS_URL}?{self._query()}"
 
+        # Extra TTFB tracking for WS mode
+        self.ws_send_time = None
+        self.current_turn_ttfb = None
+
     def _query(self, **leading):
         params = {**leading, "encoding": self.format, "sample_rate": self.sample_rate, "model": self.model}
         if self.supports_voice_controls:
@@ -83,10 +87,6 @@ class DeepgramSynthesizer(StreamSynthesizer):
         if self.mip_opt_out:
             params["mip_opt_out"] = "true"
         return urlencode(params)
-
-        # Extra TTFB tracking for WS mode
-        self.ws_send_time = None
-        self.current_turn_ttfb = None
 
     def get_sleep_time(self):
         return 0.01 if self.stream else super().get_sleep_time()

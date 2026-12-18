@@ -243,7 +243,8 @@ def safe_log_text(text, limit=120):
 
 def url_part(value) -> str:
     """A value as one URL path segment or one query value: it adds no segment, parameter or fragment."""
-    return quote(str(value), safe="")
+    # A colon separates nothing in either place, and model names carry one.
+    return quote(str(value), safe=":")
 
 
 def create_ws_data_packet(data, meta_info=None, is_md5_hash=False, llm_generated=False):

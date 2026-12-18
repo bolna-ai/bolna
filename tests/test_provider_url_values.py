@@ -1,8 +1,4 @@
-"""A voice or model from an agent's config fills its own slot in a provider URL and nothing else.
-
-Such a value cannot add a path segment, a query parameter or a fragment, so the request reaches the
-endpoint the synthesizer or transcriber means to call.
-"""
+"""A voice or model from an agent's config fills its own slot in a provider URL and adds nothing to it."""
 
 from urllib.parse import parse_qs, urlsplit
 
@@ -12,18 +8,28 @@ from bolna.helpers.utils import url_part
 from bolna.synthesizer.deepgram_synthesizer import DeepgramSynthesizer
 from bolna.synthesizer.elevenlabs_synthesizer import ElevenlabsSynthesizer
 from bolna.synthesizer.gemini_synthesizer import GeminiSynthesizer
+from bolna.synthesizer.sarvam_synthesizer import SarvamSynthesizer
 from bolna.transcriber.deepgram_transcriber import DeepgramTranscriber
 
 HOSTILE = "../voices/x?a=b&c=d#frag@other.example"
 
 
-@pytest.mark.parametrize("value", ["eleven_flash_v2_5", "aura-2-thalia-en", "21m00Tcm4TlvDq8ikWAM", "en-IN"])
+@pytest.mark.parametrize(
+    "value", ["eleven_flash_v2_5", "aura-2-thalia-en", "21m00Tcm4TlvDq8ikWAM", "en-IN", "bulbul:v3"]
+)
 def test_an_ordinary_value_is_unchanged(value):
     assert url_part(value) == value
 
 
 def test_a_value_stays_one_part():
     assert not set("/?&#@ ") & set(url_part(HOSTILE))
+
+
+def test_a_sarvam_model_keeps_its_colon(monkeypatch):
+    monkeypatch.setenv("SARVAM_API_KEY", "k")
+    synth = SarvamSynthesizer(model="bulbul:v3", voice_id="v", language="hi-IN")
+
+    assert synth.ws_url == "wss://api.sarvam.ai/text-to-speech/ws?model=bulbul:v3&send_completion_event=true"
 
 
 def test_an_elevenlabs_voice_cannot_change_the_path_or_the_query(monkeypatch):
