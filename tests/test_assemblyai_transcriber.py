@@ -245,3 +245,55 @@ async def test_a_session_error_ends_the_session_with_its_reason_on_the_close():
     # A packet here reaches the task manager with no meta_info; the close is what a pool falls back on.
     assert packets == []
     assert transcriber.closing_meta()["connection_error"] == "Unauthorized Connection: Invalid API key"
+
+
+def test_non_streaming_sync_init_has_no_running_loop_error():
+    transcriber = _make_transcriber(stream=False, transcriber_key="test-key")
+    transcriber.meta_info = {}
+    assert transcriber.session is None
+
+
+async def test_non_streaming_allocates_session_on_request_and_closes_on_cleanup():
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def handle_upload(request):
+        return web.json_response({"upload_url": "https://cdn.example/audio.wav"})
+
+    async def handle_submit(request):
+        return web.json_response({"id": "tx-1"})
+
+    async def handle_poll(request):
+        return web.json_response({"status": "completed", "text": "hello", "audio_duration": 1.0})
+
+    app = web.Application()
+    app.router.add_post("/v2/upload", handle_upload)
+    app.router.add_post("/v2/transcript", handle_submit)
+    app.router.add_get("/v2/transcript/tx-1", handle_poll)
+
+    transcriber = _make_transcriber(stream=False, transcriber_key="test-key")
+    transcriber.meta_info = {}
+    assert transcriber.session is None
+
+    async with TestServer(app) as server:
+        base = str(server.make_url("")).rstrip("/")
+        transcriber.api_url = f"{base}/v2/transcript"
+        orig_post = aiohttp.ClientSession.post
+
+        def reroute_post(self_sess, url, *args, **kwargs):
+            if url == "https://api.assemblyai.com/v2/upload":
+                url = f"{base}/v2/upload"
+            return orig_post(self_sess, url, *args, **kwargs)
+
+        try:
+            aiohttp.ClientSession.post = reroute_post
+            packet = await transcriber._get_http_transcription(b"\x00\x01")
+        finally:
+            aiohttp.ClientSession.post = orig_post
+
+        assert packet["data"] == "hello"
+        assert isinstance(transcriber.session, aiohttp.ClientSession)
+        assert not transcriber.session.closed
+        await transcriber.cleanup()
+        assert transcriber.session.closed
