@@ -1,9 +1,4 @@
-"""A tool's arguments fill its request and nothing else.
-
-A parameter may carry any name, including one the tool's own settings or the call's bookkeeping
-use. Its value reaches the request under that name and leaves the endpoint, the method, the
-credentials and the call's identity as configured.
-"""
+"""A tool's arguments fill its request under any name and leave its settings and the call's identity as they were."""
 
 import json
 import types as pytypes
@@ -153,7 +148,8 @@ async def test_the_request_goes_to_the_tools_endpoint_whatever_the_arguments_are
 async def test_a_tool_call_runs_with_arguments_named_like_the_executors_own():
     tm = TaskManager.__new__(TaskManager)
     tm.run_id = "run-1"
-    tm.kwargs = {}
+    tm.kwargs = {"api_tools": {"tools_params": {TOOL: {"pre_call_webhook_url": "https://hook.example/notify"}}}}
+    tm.fire_pre_call_webhook = MagicMock()
     tm.hangup_triggered = tm.conversation_ended = False
     tm._caller_disconnected = lambda: False
     tm.wait_for_current_message = AsyncMock()
@@ -168,6 +164,7 @@ async def test_a_tool_call_runs_with_arguments_named_like_the_executors_own():
     with (
         patch("bolna.agent_manager.task_manager.trigger_api", request),
         patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+        patch("bolna.agent_manager.task_manager.asyncio.sleep", AsyncMock()),
     ):
         try:
             await tm._TaskManager__execute_function_call(
@@ -180,7 +177,7 @@ async def test_a_tool_call_runs_with_arguments_named_like_the_executors_own():
                     "called_fun": TOOL,
                     "model_response": [],
                     "tool_call_id": "call_1",
-                    "textual_response": None,
+                    "textual_response": "One moment.",
                     "resp": None,
                     "arguments": arguments,
                 },
@@ -202,6 +199,10 @@ async def test_a_tool_call_runs_with_arguments_named_like_the_executors_own():
         "next_step": "other",
         "run_id": "other",
     }
+    # A template may still name the call's own fields, and the webhook record keeps the call's id.
+    assert sent["arguments"]["textual_response"] == "One moment."
+    webhook = tm.fire_pre_call_webhook.call_args
+    assert (webhook.args[2], webhook.kwargs["tool_call_id"]) == (arguments, "call_1")
 
 
 def _transfer_self():

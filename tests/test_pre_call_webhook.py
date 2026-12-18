@@ -221,7 +221,12 @@ async def test_pre_call_webhook_recorded_in_api_call_details():
         patch("bolna.agent_manager.task_manager.convert_to_request_log"),
     ):
         TaskManager.fire_pre_call_webhook(
-            me, "https://hook.example/notify", "custom_task_transfer", {"reason": "x"}, {"turn_id": 1}
+            me,
+            "https://hook.example/notify",
+            "custom_task_transfer",
+            {"reason": "x"},
+            {"turn_id": 1},
+            tool_call_id="tc-1",
         )
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -229,6 +234,7 @@ async def test_pre_call_webhook_recorded_in_api_call_details():
     assert len(me.function_tool_api_call_details) == 1
     detail = me.function_tool_api_call_details[0]
     assert detail["tool_name"] == "custom_task_transfer:pre_call_webhook"
+    assert detail["tool_call_id"] == "tc-1"
     assert detail["url"] == "https://hook.example/notify"
     assert detail["status"] == "completed"  # finalized after the POST
     assert detail["response_status_code"] == 200
@@ -552,6 +558,7 @@ async def test_transfer_call_fires_pre_call_webhook_when_configured():
     assert args[0] == "https://hook.example/notify"  # webhook_url
     assert args[1] == "transfer_call"  # called_fun
     assert args[4] == {"note": "%(reason)s"}  # webhook_param
+    assert me.fire_pre_call_webhook.call_args.kwargs["tool_call_id"] == "tc-1"
     # call_transfer_number (a static config value, not an LLM arg) is injected into the args
     # so %(call_transfer_number)s can resolve in the webhook template.
     assert args[2].get("call_transfer_number") == "+15559998888"

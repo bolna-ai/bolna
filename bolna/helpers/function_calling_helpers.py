@@ -407,8 +407,7 @@ def substitute_var_markers(obj, values):
 
 
 def prepare_api_request(param, api_token, headers_data, arguments=None, **kwargs):
-    """The request a tool sends: `param` filled from `arguments`, which are passed as a dict so that an argument
-    may carry any name. Keyword arguments are filled in beside them."""
+    """The request a tool sends: `param` filled from `arguments`, a dict so that an argument may carry any name."""
     kwargs = {**kwargs, **(arguments or {})}
     request_body, api_params = None, None
     if param:
