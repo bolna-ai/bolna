@@ -534,7 +534,7 @@ async def _drive_transfer(me):
             "transfer_call",  # called_fun
             model_response=[{"x": 1}],
             tool_call_id="tc-1",
-            reason="billing question",
+            arguments={"reason": "billing question"},
             textual_response=None,
         )
 
