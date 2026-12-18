@@ -281,9 +281,19 @@ def wav_bytes_to_pcm(wav_bytes):
     rate, data = wavfile.read(wav_buffer)
     if data.dtype == np.int16:
         return data.tobytes()
-    if data.dtype == np.float32:
+    if data.dtype in (np.float32, np.float64):
         data = float32_to_int16(data)
         return data.tobytes()
+    if data.dtype == np.uint8:
+        # 8-bit WAV is unsigned with silence at 128, so it has to be re-centred before scaling.
+        return ((data.astype(np.int16) - 128) * 256).astype(np.int16).tobytes()
+    if np.issubdtype(data.dtype, np.integer):
+        # Wider integers are signed and full scale at their own maximum; scipy reads 24-bit samples
+        # left-aligned in an int32, so scaling by the int32 range is correct for those too.
+        scale = 32767.0 / float(np.iinfo(data.dtype).max)
+        scaled = np.clip(np.round(data.astype(np.float64) * scale), -32768, 32767)
+        return scaled.astype(np.int16).tobytes()
+    raise ValueError(f"Unsupported WAV sample format: {data.dtype}")
 
 
 # def wav_bytes_to_pcm(wav_bytes):
