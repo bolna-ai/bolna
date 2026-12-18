@@ -167,6 +167,17 @@ def test_an_unknown_language_falls_back_to_english_rather_than_silence():
     assert acc.get_pre_call_message({"detected_language": "xx"})[0].startswith("Just give me")
 
 
+def test_non_zero_first_index_does_not_raise():
+    """#879 — a provider whose first tool-call delta has index != 0 must not KeyError."""
+    acc = _accumulator()
+    acc.process_delta([_delta(2, "book", '{"date": "friday"}', call_id="call-2")])
+    payload = acc.build_api_payload({"model": "m"}, {"request_id": "q"}, "")
+    assert payload is not None
+    assert payload.called_fun == "book"
+    assert payload.date == "friday"
+    assert payload.tool_call_id == "call-2"
+
+
 def test_parallel_calls_accumulate_independently():
     acc = _accumulator()
     acc.process_delta([_delta(0, "book", '{"date":"fri"}', call_id="i0"), _delta(1, "lookup", '{"q":', call_id="i1")])
