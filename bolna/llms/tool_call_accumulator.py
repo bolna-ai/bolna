@@ -8,6 +8,29 @@ from .types import FunctionCallPayload
 logger = configure_logger(__name__)
 
 
+def words_after_tool_call(
+    buffer: str, spoke_before_call: bool, filler_given: bool, sent_after_call: bool
+) -> str | None:
+    """The model's words left after its tool call, to yield before the call itself.
+
+    Every provider yields the function call before the text still in its buffer, and the task
+    manager acts on the call and stops reading, so words written after the call were never
+    spoken (after end_call the line hung up in silence). Yielded first, they take the path that
+    words written before the call already take.
+
+    Once some words after the call went out mid-stream (past buffer_size), the rest always
+    follows, so a sentence is never cut. Otherwise they are held when the model spoke before the
+    call, whose turn already ended, or when the call was given a filler: a spoken one already
+    covered the wait, and switch_language's silent one means the words may be in the next
+    language, which must not play on the current voice.
+    """
+    if not buffer.strip():
+        return None
+    if sent_after_call or not (spoke_before_call or filler_given):
+        return buffer
+    return None
+
+
 class ToolCallAccumulator:
     """Accumulates streamed tool-call deltas into complete function-call payloads.
 
@@ -25,16 +48,26 @@ class ToolCallAccumulator:
         self.called_fun = None
         self._gave_pre_call_msg = False
         self.received_textual = False
+        self.spoke_before_call = False
+        self.filler_given = False
+        self.sent_after_call = False
 
     def note_content(self, text: str) -> None:
         """Spoken text replaces the filler; an empty or whitespace-only chunk says nothing, so it does not."""
         if text and text.strip():
             self.received_textual = True
 
+    def note_sent(self, text: str) -> None:
+        """Words handed on after the call started: the rest of them must follow, or the sentence is cut."""
+        if self.final_tool_calls and text and text.strip():
+            self.sent_after_call = True
+
     def process_delta(self, tool_calls_delta) -> None:
         """Accumulate streamed tool-call chunks into ``final_tool_calls``."""
         for tool_call in tool_calls_delta or []:
             idx = tool_call.index
+            if not self.final_tool_calls:
+                self.spoke_before_call = self.received_textual
             if idx not in self.final_tool_calls:
                 self.called_fun = resolve_tool_name(tool_call.function.name, self.api_params)
                 logger.info(f"Function given by LLM to trigger is - {self.called_fun}")
@@ -65,7 +98,11 @@ class ToolCallAccumulator:
         detected_lang = meta_info.get("detected_language") if meta_info else None
         active_language = detected_lang or self.language
         pre_msg = compute_function_pre_call_message(active_language, self.called_fun, api_tool_pre_call_message)
+        self.filler_given = pre_msg is not None
         return pre_msg, self.called_fun, api_tool_pre_call_message
+
+    def words_after_call(self, buffer: str) -> str | None:
+        return words_after_tool_call(buffer, self.spoke_before_call, self.filler_given, self.sent_after_call)
 
     def build_api_payload(self, model_args: dict, meta_info: dict, answer: str) -> FunctionCallPayload | None:
         """Build the final API call payload from accumulated tool-call data.
