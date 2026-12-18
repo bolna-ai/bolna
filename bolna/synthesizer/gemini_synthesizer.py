@@ -59,6 +59,16 @@ class GeminiSynthesizer(BaseSynthesizer):
         if caching:
             self.cache = InmemoryScalarCache()
 
+        # Kept for the call's replies so each chunk reuses the open connection; see _call_session.
+        self._session = None
+
+    def _call_session(self):
+        """The session the call's replies share, opened on first use and closed in cleanup().
+        One-shot renders (synthesize) use their own, since clip synthesizers are not always cleaned up."""
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
+        return self._session
+
     def _endpoint(self, project):
         return (
             f"{_VERTEX_HOST}/v1beta1/projects/{project}/locations/{GEMINI_TTS_LOCATION}"
@@ -92,8 +102,9 @@ class GeminiSynthesizer(BaseSynthesizer):
                     return pcm, rate
         return None, None
 
-    async def _fetch_pcm(self, text):
-        """One generateContent call. Returns raw PCM at Gemini's native rate, or (None, None)."""
+    async def _fetch_pcm(self, text, session=None):
+        """One generateContent call. Returns raw PCM at Gemini's native rate, or (None, None).
+        Without a session the call opens and closes its own."""
         # Off the event loop, and bounded like the audio POST so a stalled mint ends the turn.
         try:
             token, adc_project = await asyncio.wait_for(get_gcp_credentials(), timeout=_REQUEST_TIMEOUT_SECONDS)
@@ -113,18 +124,26 @@ class GeminiSynthesizer(BaseSynthesizer):
         }
         timeout = aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(
-                    self._endpoint(project), headers=headers, json=self._build_payload(text)
-                ) as response:
-                    if response.status != 200:
-                        logger.error(f"Gemini TTS HTTP error: {response.status} - {await response.text()}")
-                        return None, None
-                    data = await response.json()
+            if session is not None:
+                data = await self._post(session, project, headers, text, timeout)
+            else:
+                async with aiohttp.ClientSession() as one_shot:
+                    data = await self._post(one_shot, project, headers, text, timeout)
         except Exception as e:
             logger.error(f"Gemini TTS request failed: {e}")
             return None, None
+        if data is None:
+            return None, None
         return self._extract_audio(data)
+
+    async def _post(self, session, project, headers, text, timeout):
+        async with session.post(
+            self._endpoint(project), headers=headers, json=self._build_payload(text), timeout=timeout
+        ) as response:
+            if response.status != 200:
+                logger.error(f"Gemini TTS HTTP error: {response.status} - {await response.text()}")
+                return None
+            return await response.json()
 
     def _to_target(self, pcm, native_rate):
         """Resample to the target rate; mu-law encode for telephony."""
@@ -141,7 +160,7 @@ class GeminiSynthesizer(BaseSynthesizer):
         return "mulaw" if self.use_mulaw else "pcm"
 
     async def _generate_http(self, text):
-        pcm, native_rate = await self._fetch_pcm(text)
+        pcm, native_rate = await self._fetch_pcm(text, self._call_session())
         return self._to_target(pcm, native_rate)
 
     async def generate(self):
@@ -154,3 +173,8 @@ class GeminiSynthesizer(BaseSynthesizer):
         if not pcm:
             return None
         return pcm_to_wav_bytes(pcm, sample_rate=native_rate)
+
+    async def cleanup(self):
+        session, self._session = self._session, None
+        if session is not None and not session.closed:
+            await session.close()

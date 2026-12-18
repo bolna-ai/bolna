@@ -67,6 +67,8 @@ class RimeSynthesizer(StreamSynthesizer):
 
         self.context_id = None
         self.audio_data = b""
+        # Kept for the call's HTTP replies so each chunk reuses the open connection; see _call_session.
+        self._session = None
 
         if caching:
             self.cache = InmemoryScalarCache()
@@ -243,7 +245,18 @@ class RimeSynthesizer(StreamSynthesizer):
             payload["timeScaleFactor"] = self.time_scale_factor
         return payload
 
+    def _call_session(self):
+        """The session the call's HTTP replies share, opened on first use and closed in cleanup().
+        One-shot renders (synthesize) use their own, since clip synthesizers are not always cleaned up."""
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
+        return self._session
+
     async def _generate_http(self, text):
+        return await self._fetch_audio(text, self._call_session())
+
+    async def _fetch_audio(self, text, session=None):
+        """One TTS request. Without a session the call opens and closes its own."""
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -251,20 +264,32 @@ class RimeSynthesizer(StreamSynthesizer):
         }
         payload = self._http_payload(text)
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(self.api_url, headers=headers, json=payload) as response:
-                    if response.status == 200:
-                        return await response.read()
-                    else:
-                        return b"\x00"
+            if session is not None:
+                return await self._post(session, headers, payload)
+            async with aiohttp.ClientSession() as one_shot:
+                return await self._post(one_shot, headers, payload)
         except Exception as e:
             logger.error(f"Rime HTTP error: {e}")
 
+    async def _post(self, session, headers, payload):
+        async with session.post(self.api_url, headers=headers, json=payload) as response:
+            if response.status == 200:
+                return await response.read()
+            return b"\x00"
+
     async def synthesize(self, text):
         try:
-            audio = await self._generate_http(text)
+            audio = await self._fetch_audio(text)
             if self.format == "mp3":
                 audio = convert_audio_to_wav(audio, source_format="mp3")
             return audio
         except Exception as e:
             logger.error(f"Could not synthesize {e}")
+
+    async def cleanup(self):
+        try:
+            await super().cleanup()
+        finally:
+            session, self._session = self._session, None
+            if session is not None and not session.closed:
+                await session.close()
