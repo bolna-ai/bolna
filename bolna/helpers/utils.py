@@ -93,6 +93,11 @@ PROMPT_TOKEN_PATTERN = re.compile(
     r"\{\{\s*(?P<double>" + VARIABLE_PATH + r")\s*\}\}|\{(?P<single>" + VARIABLE_PATH + r")(?P<spec>:[^{}]*)?\}"
 )
 
+# A rendered prompt past this is more than any model reads. Values stop filling in once it is reached.
+MAX_RENDERED_PROMPT_CHARS = 4_000_000
+# A width or precision of four digits pads one value past any prompt's need, and format() allocates it up front.
+_OVERSIZED_FORMAT_NUMBER = re.compile(r"\d{4,}")
+
 
 def parse_json_container(value):
     """A JSON object/array that arrived as a string -> the parsed container, else unchanged.
@@ -178,13 +183,16 @@ def render_prompt(template, data, missing=""):
     missing=None is partial-fill mode: substitute only what resolves and leave every
     other token byte-identical. Agent template seeding needs this, because its leftover
     placeholders are the runtime variables and must survive to the live call.
+
+    The result never passes MAX_RENDERED_PROMPT_CHARS (or the template's own length when that
+    is longer): a token whose value would cross it stays as written.
     """
     if not template or not isinstance(template, str):
         return template
     if not isinstance(data, dict):
         data = {}
 
-    def substitute(match):
+    def rendered(match):
         double = match.group("double")
         path = double if double is not None else match.group("single")
         spec = match.group("spec")
@@ -196,7 +204,7 @@ def render_prompt(template, data, missing=""):
             return "{" + path + "}" if double is not None else missing
         if spec:
             # Partial fill leaves specs alone; applying one here would bake a seed-time value into the template.
-            if missing is None:
+            if missing is None or _OVERSIZED_FORMAT_NUMBER.search(spec):
                 return match.group(0)
             try:
                 return format(value, spec[1:])
@@ -204,6 +212,17 @@ def render_prompt(template, data, missing=""):
                 # Broad on purpose: an escaping error upstream would lose every variable, as format_map did.
                 return match.group(0)
         return render_variable_value(value, as_json=double is not None)
+
+    room = max(MAX_RENDERED_PROMPT_CHARS - len(template), 0)
+
+    def substitute(match):
+        nonlocal room
+        token, text = match.group(0), rendered(match)
+        growth = len(text) - len(token)
+        if growth > room:
+            return token
+        room -= growth
+        return text
 
     try:
         return PROMPT_TOKEN_PATTERN.sub(substitute, template)

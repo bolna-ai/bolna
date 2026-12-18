@@ -321,3 +321,28 @@ class TestUnresolvedNestedPaths:
     def test_flat_miss_renders_missing_and_partial_fill_keeps_the_token(self):
         assert render_prompt("{nope}", {"a": 1}) == ""
         assert render_prompt("{{a.b}}", {}, missing=None) == "{{a.b}}"
+
+
+class TestRenderedSizeIsBounded:
+    def test_an_ordinary_format_spec_still_applies(self):
+        assert render_prompt("{score:>6}|{score:08.2f}", DATA) == "   720|00720.00"
+
+    def test_a_four_digit_width_or_precision_leaves_the_token_as_written(self):
+        template = "{score:>1500000000} {score:.1000f} {name:^9999}"
+        assert render_prompt(template, DATA) == template
+
+    def test_values_stop_filling_in_once_the_prompt_is_as_long_as_any_model_reads(self, monkeypatch):
+        monkeypatch.setattr("bolna.helpers.utils.MAX_RENDERED_PROMPT_CHARS", 30)
+        # 18 chars of template: the first value fits in the 12 left, the second would not.
+        assert render_prompt("{a} and {b} and {a}", {"a": "x" * 12, "b": "y" * 12}) == "x" * 12 + " and {b} and {a}"
+
+    def test_a_template_already_past_the_bound_takes_no_longer_value(self, monkeypatch):
+        monkeypatch.setattr("bolna.helpers.utils.MAX_RENDERED_PROMPT_CHARS", 10)
+        assert render_prompt("Hello {a}, {empty}welcome.", {"a": "Puneet", "empty": ""}) == "Hello {a}, welcome."
+
+    def test_a_value_holding_its_own_token_cannot_grow_the_prompt_render_after_render(self, monkeypatch):
+        monkeypatch.setattr("bolna.helpers.utils.MAX_RENDERED_PROMPT_CHARS", 200)
+        prompt = "{a}"
+        for _ in range(40):
+            prompt = render_prompt(prompt, {"a": "{a}{a}"})
+        assert len(prompt) <= 200
