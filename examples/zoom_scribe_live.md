@@ -14,9 +14,9 @@ Enter your Zoom AI Services key at the hidden prompt. If you already set
 `ZOOM_AI_API_KEY`, the script uses it automatically. Keep the key out of source files.
 
 When you see `Microphone ON`, say a sentence in English, pause for two seconds,
-then speak Mandarin. Look for `FINAL [en]` and `FINAL [zh]`. After 30 seconds
+then speak Mandarin. Check that the `FINAL` lines contain both languages. After 30 seconds
 the script stops recording and waits for the last results and session closure.
-Single-language models may omit the language tag. The `ko` example uses
+The `ko` example uses
 `zoom-scribe-ko`. In auto mode all ten languages are available. The default
 silence between turns is 350 ms. Use the [agent configuration](../README.md#zoom-scribe-live)
 to set language candidates, vocabulary or a different silence duration.

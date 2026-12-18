@@ -878,7 +878,7 @@ def resample(audio_bytes, target_sample_rate, format="mp3", pcm_channels=1, orig
 
 class StreamingPcmResampler:
     """resample(format="pcm") for audio arriving in pieces: output equals resampling the whole stream,
-    so piece edges don't click. The last few samples wait for the next piece; reset() drops them."""
+    so piece edges don't click. flush() emits the held tail and resets the stream. reset() alone discards it."""
 
     def __init__(self, original_sample_rate, target_sample_rate):
         divisor = math.gcd(original_sample_rate, target_sample_rate)
@@ -895,6 +895,14 @@ class StreamingPcmResampler:
         # Absolute input index of history[0]; kept a multiple of down so outputs land on whole indices.
         self.history_start = 0
         self.next_output = 0
+
+    def flush(self):
+        """Finish the stream with zero padding, returning only samples due for real input."""
+        input_samples = self.history_start + len(self.history)
+        remaining = (input_samples * self.up + self.down - 1) // self.down - self.next_output
+        tail = self.process(bytes(2 * self.margin))[: 2 * remaining] if remaining > 0 else b""
+        self.reset()
+        return tail
 
     def process(self, pcm_bytes):
         if self.up == self.down:

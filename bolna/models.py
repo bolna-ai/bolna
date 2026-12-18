@@ -15,6 +15,11 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 from .providers import *
+from .transcriber.zoom_scribe_transcriber import (
+    MULTILINGUAL as ZOOM_MULTILINGUAL,
+    ZoomScribeConfig,
+    resolve_zoom_languages,
+)
 from .enums import (
     ChatFirstTurn,
     DecisionProvider,
@@ -34,7 +39,6 @@ from .enums import (
 )
 from .helpers.expression_tags import NO_TAGS, capabilities_for
 from .constants import (
-    ZOOM_SCRIBE_SILENCE_MS,
     AZURE_TTS_SPEED_MAX,
     AZURE_TTS_SPEED_MIN,
     CARTESIA_VOLUME_MAX,
@@ -461,16 +465,23 @@ class Transcriber(BaseModel):
     vad_prefix_padding_ms: Optional[int] = 300
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
     bolna_config: Optional[BolnaTranscriberConfig] = None
+    zoom_scribe_config: Optional[ZoomScribeConfig] = None
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
 
     @model_validator(mode="before")
     @classmethod
-    def zoom_scribe_default_endpointing(cls, values):
+    def zoom_scribe_default_model(cls, values):
         if isinstance(values, dict) and values.get("provider") == TranscriberProvider.ZOOM_SCRIBE.value:
-            if values.get("endpointing") is None:
-                return {**values, "endpointing": ZOOM_SCRIBE_SILENCE_MS}
+            if values.get("model") is None:
+                return {**values, "model": ZOOM_MULTILINGUAL}
         return values
+
+    @model_validator(mode="after")
+    def validate_zoom_scribe(self):
+        if self.provider == TranscriberProvider.ZOOM_SCRIBE.value:
+            resolve_zoom_languages(self.model, self.language, self.language_hints)
+        return self
 
     @field_validator("provider")
     def validate_model(cls, value):
@@ -484,7 +495,7 @@ class Transcriber(BaseModel):
 
     @model_validator(mode="after")
     def multilingual_bolna_configs_are_valid(self):
-        """`multilingual` entries are free-form dicts, so their `bolna_config` (and their fallbacks') is checked here."""
+        """Check provider settings in free-form multilingual entries and their fallbacks."""
         problems = []
         for label, entry in (self.multilingual or {}).items():
             if not isinstance(entry, dict):
@@ -494,7 +505,18 @@ class Transcriber(BaseModel):
             if isinstance(fallbacks, list):
                 legs += [(f"multilingual.{label}.fallbacks[{i}]", leg) for i, leg in enumerate(fallbacks)]
             for path, leg in legs:
-                if isinstance(leg, dict) and leg.get("bolna_config") is not None:
+                if not isinstance(leg, dict):
+                    continue
+                if leg.get("provider") == TranscriberProvider.ZOOM_SCRIBE.value:
+                    try:
+                        # Keep arbitrary runtime fields and avoid validating fallbacks twice.
+                        config = Transcriber.model_validate(
+                            {k: v for k, v in leg.items() if k not in ("multilingual", "fallbacks")}
+                        )
+                        leg.update(config.model_dump(exclude_unset=True))
+                    except ValidationError as e:
+                        problems.extend(f"{path}: {err['msg']}" for err in e.errors())
+                if leg.get("bolna_config") is not None:
                     try:
                         # Kept as validated, so a numeric string reaches the server as a number.
                         leg["bolna_config"] = BolnaTranscriberConfig.model_validate(leg["bolna_config"]).model_dump(

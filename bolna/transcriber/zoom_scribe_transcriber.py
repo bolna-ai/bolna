@@ -6,10 +6,11 @@ import os
 import time
 from uuid import uuid4
 
+from pydantic import BaseModel, Field
 from websockets.exceptions import ConnectionClosed
 
 from bolna import __version__
-from bolna.constants import AUTO_LANGUAGE_VALUES, ZOOM_SCRIBE_MAX_PHRASES, ZOOM_SCRIBE_SILENCE_MS
+from bolna.constants import AUTO_LANGUAGE_VALUES, ZOOM_SCRIBE_MAX_PHRASES
 from bolna.enums import TranscriberProvider
 from bolna.helpers.asr_keywords import keyword_terms
 from bolna.helpers.logger_config import configure_logger
@@ -47,9 +48,32 @@ def _locale(language):
     return locale
 
 
+class ZoomScribeConfig(BaseModel):
+    silence_duration_ms: int | None = Field(default=None, ge=200, le=2000)
+
+
+def resolve_zoom_languages(model, language, language_hints):
+    """Shared by agent validation and direct provider construction."""
+    if model != MULTILINGUAL and model not in MODEL_LANGUAGES:
+        raise ValueError(f"Unsupported Zoom Scribe Live model: {model!r}")
+    if not language or language.strip().lower() in AUTO_LANGUAGE_VALUES:
+        language = MODEL_LANGUAGES.get(model)
+    locale = _locale(language) if language else None
+    hints = list(dict.fromkeys(_locale(hint) for hint in language_hints or [] if hint.strip()))
+    if model != MULTILINGUAL:
+        if locale.split("-")[0] != MODEL_LANGUAGES[model]:
+            raise ValueError(f"Unsupported language {language!r} for Zoom Scribe model {model!r}")
+        return language, locale, []
+    # The preferred initial language must also be a detection candidate.
+    if hints and locale and locale not in hints:
+        hints.append(locale)
+    return language, locale, hints
+
+
 class ZoomScribeTranscriber(RealtimeTranscriber):
     TRANSCRIBER_PROVIDER = TranscriberProvider.ZOOM_SCRIBE.value
-    SERVER_SILENCE_MS = ZOOM_SCRIBE_SILENCE_MS
+    SERVER_SILENCE_MS = 350
+    KEEPALIVE_S = 5.0
     SUBPROTOCOLS = ["live-asr"]
     SESSION_READY_EVENTS = ("session.updated",)
     eager_end_of_turn = False
@@ -64,27 +88,12 @@ class ZoomScribeTranscriber(RealtimeTranscriber):
         encoding="linear16",
         keywords=None,
         language_hints=None,
-        endpointing=None,
+        zoom_scribe_config=None,
         run_id=None,
         **kwargs,
     ):
-        if model != MULTILINGUAL and model not in MODEL_LANGUAGES:
-            raise ValueError(f"Unsupported Zoom Scribe Live model: {model!r}")
-
-        if not language or language.strip().lower() in AUTO_LANGUAGE_VALUES:
-            language = MODEL_LANGUAGES.get(model)
-        locale = _locale(language) if language else None
-        if model != MULTILINGUAL and locale.split("-")[0] != MODEL_LANGUAGES[model]:
-            raise ValueError(f"Unsupported language {language!r} for Zoom Scribe model {model!r}")
-
-        self.candidates = []
-        if model == MULTILINGUAL:
-            hints = [_locale(hint) for hint in language_hints or [] if hint.strip()]
-            self.candidates = list(dict.fromkeys(hints))
-            # Scribe requires the starting language to be in the candidate list.
-            if self.candidates and locale and locale not in self.candidates:
-                self.candidates.append(locale)
-
+        language, locale, self.candidates = resolve_zoom_languages(model, language, language_hints)
+        settings = ZoomScribeConfig.model_validate(zoom_scribe_config or {})
         super().__init__(
             telephony_provider,
             input_queue=input_queue,
@@ -94,8 +103,8 @@ class ZoomScribeTranscriber(RealtimeTranscriber):
             encoding=encoding or "linear16",
             **kwargs,
         )
-        silence = self.SERVER_SILENCE_MS if endpointing is None else int(endpointing)
-        self.silence_duration_ms = max(200, min(silence, 2000))
+        # Agent-wide endpointing controls reply timing separately from Scribe's VAD.
+        self.silence_duration_ms = settings.silence_duration_ms or self.SERVER_SILENCE_MS
         self.reference_id = str(run_id) if run_id else None
         self.tracking_id = None
         self.phrases = keyword_terms(keywords)
@@ -159,39 +168,58 @@ class ZoomScribeTranscriber(RealtimeTranscriber):
 
     async def sender_stream(self, ws):
         resampler = StreamingPcmResampler(self.sampling_rate, SAMPLE_RATE)
-        input_samples = 0
+        carry = b""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.KEEPALIVE_S
         try:
             while True:
-                packet = await self.input_queue.get()
+                try:
+                    packet = await asyncio.wait_for(self.input_queue.get(), deadline - loop.time())
+                except asyncio.TimeoutError:
+                    # Finish any buffered audio before sending silence during a paused mic or SIP gap.
+                    # Record wire audio for timestamps and usage, but never as caller speech.
+                    await self._send_pcm(ws, resampler.flush())
+                    await self._send_pcm(ws, bytes(PCM_FRAME_BYTES))
+                    deadline = loop.time() + self.KEEPALIVE_S
+                    continue
+
                 meta = packet.get("meta_info") or {}
                 if meta.get("eos"):
                     self.eos_sent = True
-                    # Let Scribe finalize all outstanding items before closing the socket.
                     self.watchdog_task.cancel()
-                    remaining = (
-                        input_samples * resampler.up + resampler.down - 1
-                    ) // resampler.down - resampler.next_output
-                    # Pad the resampling filter and send only the remaining real samples.
-                    if resampler.margin and remaining > 0:
-                        await self._send_pcm(ws, resampler.process(bytes(2 * resampler.margin))[: 2 * remaining])
+                    # Only complete samples are audio. Discard a single trailing byte at EOS.
+                    await self._send_pcm(ws, resampler.flush())
                     await ws.send(json.dumps({"type": "session.close"}))
-                    await asyncio.wait_for(self.session_closed.wait(), self.EOS_DRAIN_S)
+                    try:
+                        await asyncio.wait_for(self.session_closed.wait(), self.EOS_DRAIN_S)
+                    except asyncio.TimeoutError:
+                        logger.debug("Zoom Scribe close deadline reached (tracking_id=%s)", self.tracking_id)
                     await ws.close()
                     return
 
                 data = packet.get("data")
                 if not data:
                     continue
+                if self.encoding != "mulaw" and (carry or len(data) % 2):
+                    data = carry + data
+                    split = len(data) - len(data) % 2
+                    data, carry = data[:split], data[split:]
+                    if not data:
+                        continue
+                    packet = {**packet, "data": data}
                 if not self.audio_submitted:
                     self.meta_info = meta
                     self.audio_submitted = True
                 self.observe_caller_frame(packet, self.encoding == "mulaw", time.time())
                 if self.encoding == "mulaw":
                     data = ulaw_to_pcm(data)
-                input_samples += len(data) // 2
-                await self._send_pcm(ws, resampler.process(data))
-        except (ConnectionClosed, asyncio.TimeoutError, ValueError) as exc:
-            self.connection_error = f"Zoom Scribe audio stream failed: {exc!r}"
+                pcm = resampler.process(data)
+                if pcm:
+                    await self._send_pcm(ws, pcm)
+                    deadline = loop.time() + self.KEEPALIVE_S
+        except ConnectionClosed as exc:
+            if not self.eos_sent:
+                self.connection_error = f"Zoom Scribe audio stream failed: {exc!r}"
             await ws.close()
 
     async def _send_pcm(self, ws, pcm):
@@ -211,12 +239,7 @@ class ZoomScribeTranscriber(RealtimeTranscriber):
             if event.get("delta"):
                 event = {**event, "type": DELTA, "transcript": event["delta"]}
         elif kind == "transcription.completed":
-            packets = super().handle_event({**event, "type": COMPLETED})
-            # Attach the detected language only to this final, never the next turn's partials.
-            for packet in packets:
-                if event.get("language") and packet["data"]["type"] == "transcript":
-                    packet["meta_info"]["transcriber_detected_language"] = event["language"]
-            return packets
+            event = {**event, "type": COMPLETED}
         elif kind == "error" and (event.get("error") or {}).get("fatal"):
             error = event["error"]
             raise ConnectionError(f"Zoom Scribe error: {error.get('code')}: {error.get('message')}")
