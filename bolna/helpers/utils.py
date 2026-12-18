@@ -1,7 +1,7 @@
 from datetime import datetime
 from functools import lru_cache
 from typing import Union, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import json
 import asyncio
 import time
@@ -1487,6 +1487,21 @@ def static_start_node(task: dict) -> Optional[dict]:
     start_node_id = llm_config.get("current_node_id")
     start_node = next((n for n in llm_config.get("nodes") or [] if n.get("id") == start_node_id), None)
     return start_node if start_node and start_node.get("node_type") == NodeType.STATIC else None
+
+
+_HOSTNAME_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def model_endpoint(template: str, model) -> str:
+    """A server's endpoint for one model: `{model}` takes a hostname label in the host, one escaped segment in the path."""
+    if "{model}" not in template:
+        return template
+    model = model if isinstance(model, str) else ""
+    if "{model}" not in urlsplit(template).netloc:
+        return template.replace("{model}", url_part(model))
+    if not _HOSTNAME_LABEL.fullmatch(model):
+        raise ValueError(f"model {model!r} is not a valid model name")
+    return template.replace("{model}", model)
 
 
 # Bolna's language codes that differ from ISO 639-1.

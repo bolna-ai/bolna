@@ -643,6 +643,23 @@ class TestBolnaProvider:
         with pytest.raises(ValueError, match="model"):
             self._bolna(monkeypatch, model=model)
 
+    def test_a_model_in_the_host_picks_its_server(self, monkeypatch):
+        monkeypatch.setenv("SPEECH_SYNTHESIZER_URL", "https://{model}.tts.example.com/v1")
+        synth = SUPPORTED_SYNTHESIZER_MODELS["bolna"](
+            voice="Ritvik", voice_id="ritvik", model="speech-1", language="hi"
+        )
+        assert _base_url(synth) == "https://speech-1.tts.example.com/v1"
+
+    @pytest.mark.parametrize("model", ["other.example/", "other.example#", "a.b", "speech_1", "user@other", "-a"])
+    def test_a_model_in_the_host_must_be_a_hostname_label(self, monkeypatch, model):
+        monkeypatch.setenv("SPEECH_SYNTHESIZER_URL", "https://{model}.tts.example.com/v1")
+        with pytest.raises(ValueError, match="model"):
+            SUPPORTED_SYNTHESIZER_MODELS["bolna"](voice="Ritvik", voice_id="ritvik", model=model, language="hi")
+
+    def test_a_model_in_the_path_stays_one_segment(self, monkeypatch):
+        synth = self._bolna(monkeypatch, model="speech-1.5/../x?y#z")
+        assert _base_url(synth) == "https://tts.example.com/speech-1.5%2F..%2Fx%3Fy%23z/v1"
+
     def test_a_single_server_endpoint_needs_no_model_in_the_url(self, monkeypatch):
         monkeypatch.setenv("SPEECH_SYNTHESIZER_URL", "http://tts.internal:8000/v1")
         synth = SUPPORTED_SYNTHESIZER_MODELS["bolna"](voice="Ritvik", voice_id="ritvik", model="m", language="hi")
