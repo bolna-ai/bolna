@@ -37,7 +37,7 @@ from .first_chunk_deadline import chat_chunk_has_output
 from .openai_base import OpenAICompatibleLLM
 from .schema_forced_tool_call import SCHEMA_FORCED_TOOL_PROVIDERS, force_tools_by_schema
 from .message_models import strip_internal_keys
-from .tool_call_accumulator import ToolCallAccumulator
+from .tool_call_accumulator import ToolCallAccumulator, words_after_tool_call
 from .types import APIParams, LLMStreamChunk, LatencyData
 from bolna.helpers.logger_config import configure_logger
 
@@ -528,6 +528,10 @@ class OpenAiLLM(OpenAICompatibleLLM):
         if accumulator and accumulator.final_tool_calls:
             api_call_payload = accumulator.build_api_payload(model_args, meta_info, answer)
             if api_call_payload:
+                words = accumulator.words_after_call(buffer) if synthesize else None
+                if words:
+                    yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
+                    buffer = ""
                 fc_chunk = LLMStreamChunk(
                     data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True
                 )
@@ -652,6 +656,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
         func_call_ids = {}
         gave_pre_call_msg = False
         received_textual = False
+        spoke_before_call = False
+        filler_spoken = False
         reasoning_summary_parts = []
 
         start_time = now_ms()
@@ -772,6 +778,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
                             yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                             buffer = ""
                         item_id = item.get("id", "")
+                        if not func_call_args:
+                            spoke_before_call = bool(answer.strip())
                         func_call_args[item_id] = ""
                         func_call_names[item_id] = resolve_tool_name(item.get("name", ""), self.api_params)
                         func_call_ids[item_id] = item.get("call_id", "")
@@ -795,6 +803,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
                                 active_language, func_name, api_tool_pre_call_message
                             )
                             if pre_msg:
+                                filler_spoken = bool(pre_msg.strip())
                                 yield LLMStreamChunk(
                                     data=pre_msg,
                                     end_of_stream=True,
@@ -861,6 +870,10 @@ class OpenAiLLM(OpenAICompatibleLLM):
             latency_data,
         )
         if fc_chunk:
+            words = words_after_tool_call(buffer, spoke_before_call, filler_spoken) if synthesize else None
+            if words:
+                yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
+                buffer = ""
             if response_usage and isinstance(response_usage, dict):
                 fc_chunk.input_tokens = response_usage.get("input_tokens")
                 fc_chunk.output_tokens = response_usage.get("output_tokens")

@@ -18,6 +18,7 @@ from .llm import BaseLLM
 from .message_models import MessageFormatAdapter, strip_internal_keys
 from .routing_stream import read_routing_stream, responses_as_chat_chunks
 from .schema_forced_tool_call import force_tools_by_schema
+from .tool_call_accumulator import words_after_tool_call
 from .types import APIParams, LLMStreamChunk, LatencyData, FunctionCallPayload
 from bolna.helpers.function_calling_helpers import record_unresolved_tool_call, redacted_url, resolve_tool_name
 from bolna.helpers.logger_config import configure_logger
@@ -682,6 +683,8 @@ class OpenAICompatibleLLM(BaseLLM):
         func_call_ids = {}
         gave_pre_call_msg = False
         received_textual = False
+        spoke_before_call = False
+        filler_spoken = False
         reasoning_summary_parts = []
 
         start_time = started_at if started_at is not None else now_ms()
@@ -786,6 +789,8 @@ class OpenAICompatibleLLM(BaseLLM):
                     if buffer:
                         yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                         buffer = ""
+                    if not func_call_args:
+                        spoke_before_call = bool(answer.strip())
                     func_call_args[item.id] = ""
                     func_name = resolve_tool_name(item.name, self.api_params)
                     func_call_names[item.id] = func_name
@@ -809,6 +814,7 @@ class OpenAICompatibleLLM(BaseLLM):
                             active_language, func_name, api_tool_pre_call_message
                         )
                         if pre_msg:
+                            filler_spoken = bool(pre_msg.strip())
                             yield LLMStreamChunk(
                                 data=pre_msg,
                                 end_of_stream=True,
@@ -867,6 +873,10 @@ class OpenAICompatibleLLM(BaseLLM):
             latency_data,
         )
         if fc_chunk:
+            words = words_after_tool_call(buffer, spoke_before_call, filler_spoken) if synthesize else None
+            if words:
+                yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
+                buffer = ""
             if response_usage:
                 fc_chunk.input_tokens = getattr(response_usage, "input_tokens", None)
                 fc_chunk.output_tokens = getattr(response_usage, "output_tokens", None)
