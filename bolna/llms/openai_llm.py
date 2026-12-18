@@ -442,6 +442,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
 
             if hasattr(delta, "tool_calls") and delta.tool_calls and accumulator:
                 if buffer:
+                    accumulator.note_sent(buffer)
                     yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                     buffer = ""
 
@@ -503,6 +504,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
                     buffer += content
                     if synthesize and len(buffer) >= self.buffer_size:
                         split = buffer.rsplit(" ", 1)
+                        if accumulator:
+                            accumulator.note_sent(split[0])
                         yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
                         buffer = split[1] if len(split) > 1 else ""
 
@@ -657,7 +660,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
         gave_pre_call_msg = False
         received_textual = False
         spoke_before_call = False
-        filler_spoken = False
+        filler_given = False
+        sent_after_call = False
         reasoning_summary_parts = []
 
         start_time = now_ms()
@@ -765,6 +769,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
                     buffer += delta
                     if synthesize and len(buffer) >= self.buffer_size:
                         split = buffer.rsplit(" ", 1)
+                        sent_after_call = sent_after_call or bool(func_call_args and split[0].strip())
                         yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
                         buffer = split[1] if len(split) > 1 else ""
 
@@ -775,6 +780,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
                     item = evt.get("item", {})
                     if item.get("type") == ResponseItemType.FUNCTION_CALL:
                         if buffer:
+                            sent_after_call = sent_after_call or bool(func_call_args and buffer.strip())
                             yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                             buffer = ""
                         item_id = item.get("id", "")
@@ -802,8 +808,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
                             pre_msg = compute_function_pre_call_message(
                                 active_language, func_name, api_tool_pre_call_message
                             )
+                            filler_given = pre_msg is not None
                             if pre_msg:
-                                filler_spoken = bool(pre_msg.strip())
                                 yield LLMStreamChunk(
                                     data=pre_msg,
                                     end_of_stream=True,
@@ -870,7 +876,9 @@ class OpenAiLLM(OpenAICompatibleLLM):
             latency_data,
         )
         if fc_chunk:
-            words = words_after_tool_call(buffer, spoke_before_call, filler_spoken) if synthesize else None
+            words = (
+                words_after_tool_call(buffer, spoke_before_call, filler_given, sent_after_call) if synthesize else None
+            )
             if words:
                 yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
                 buffer = ""
