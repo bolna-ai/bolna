@@ -72,7 +72,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
-      contents: write
+      contents: read
       id-token: write
     steps:
       - name: Download distributions
@@ -81,9 +81,18 @@ jobs:
           name: dist
           path: dist/
 
+      # Release tags are limited to admins and the bolna-ci App; GITHUB_TOKEN can't be exempted from that rule.
+      - name: Mint a token that can create the release tag
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Create tag and GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
