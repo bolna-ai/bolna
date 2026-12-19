@@ -381,8 +381,18 @@ LANGUAGE_NAMES = {
 RESERVED_LLM_REQUEST_KEYS = frozenset(
     {"model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls", "response_format"}
 )
-# Key for an OpenAI-compatible endpoint that was given none, so the SDK never falls back to OPENAI_API_KEY.
+# Key for an endpoint whose key was not given and may not come from the environment, so no SDK fills one in itself.
 NO_API_KEY = "none"
+# Each provider's own API: with the endpoint the environment names, the only place its environment key goes.
+LLM_PROVIDER_API_URLS = {
+    LLMProvider.OPENAI.value: "https://api.openai.com/v1",
+    LLMProvider.ANTHROPIC.value: "https://api.anthropic.com",
+    LLMProvider.DEEPSEEK.value: "https://api.deepseek.com",
+    LLMProvider.OPENROUTER.value: "https://openrouter.ai/api/v1",
+    LLMProvider.GROQ.value: "https://api.groq.com/openai/v1",
+    LLMProvider.DEEPINFRA.value: "https://api.deepinfra.com/v1/openai",
+    LLMProvider.FIREWORKS.value: "https://api.fireworks.ai/inference/v1",
+}
 # OpenAI-compatible LLM vendors: (base URL, env var holding the platform key).
 LLM_VENDOR_ENDPOINTS = {
     LLMProvider.SARVAM.value: ("https://api.sarvam.ai/v1", "SARVAM_API_KEY"),

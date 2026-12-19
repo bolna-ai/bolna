@@ -24,6 +24,7 @@ from websockets.protocol import State as WSState
 
 from bolna.constants import (
     DEFAULT_LANGUAGE_CODE,
+    LLM_PROVIDER_API_URLS,
     LLM_VENDOR_ENDPOINTS,
     NO_API_KEY,
     default_reasoning_effort,
@@ -33,7 +34,7 @@ from bolna.constants import (
 from bolna.enums import LLMProvider, ResponseStreamEvent, ResponseItemType, Verbosity
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import compute_function_pre_call_message, now_ms
-from bolna.helpers.function_calling_helpers import guard_llm_base_url, resolve_tool_name, tool_names
+from bolna.helpers.function_calling_helpers import environment_key, guard_llm_base_url, resolve_tool_name, tool_names
 from .first_chunk_deadline import chat_chunk_has_output
 from .openai_base import OpenAICompatibleLLM
 from .schema_forced_tool_call import SCHEMA_FORCED_TOOL_PROVIDERS, force_tools_by_schema
@@ -274,8 +275,13 @@ class OpenAiLLM(OpenAICompatibleLLM):
                 base_url=base_url, api_key=api_key, http_client=http_client, default_headers=call_headers
             )
         else:
-            llm_key = kwargs.get("llm_key", os.getenv("OPENAI_API_KEY"))
             base_url = kwargs.get("base_url")
+            llm_key = kwargs.get("llm_key") or environment_key(
+                os.getenv("OPENAI_API_KEY"),
+                base_url,
+                LLM_PROVIDER_API_URLS[LLMProvider.OPENAI.value],
+                os.getenv("OPENAI_BASE_URL"),
+            )
             if base_url:
                 self.async_client = AsyncOpenAI(base_url=base_url, api_key=llm_key, http_client=http_client)
             else:
