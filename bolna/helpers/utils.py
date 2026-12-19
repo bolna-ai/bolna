@@ -36,6 +36,7 @@ from bolna.constants import (
     SONIOX_WEBSOCKET_HOST,
     TRANSFERING_CALL_FILLER,
     END_CALL_FUNCTION_PREFIX,
+    TRANSFER_CALL_FUNCTION_PREFIX,
     UPDATE_MEMORY_FUNCTION_NAME,
 )
 from bolna.enums import LogComponent, LogDirection, NodeType, SynthesizerProvider, UsageSource
@@ -1675,7 +1676,7 @@ def compute_function_pre_call_message(language, function_name, api_tool_pre_call
     if function_name and function_name.startswith(END_CALL_FUNCTION_PREFIX):
         return None
 
-    if function_name and function_name.startswith("transfer_call"):
+    if function_name and function_name.startswith(TRANSFER_CALL_FUNCTION_PREFIX):
         default_message = TRANSFERING_CALL_FILLER
     else:
         default_message = PRE_FUNCTION_CALL_MESSAGE

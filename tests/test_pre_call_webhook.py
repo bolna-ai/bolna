@@ -414,7 +414,7 @@ def _make_transfer_post_self():
     me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
     me._transfer_unsettled = TaskManager._transfer_unsettled
     me.kwargs = {"api_tools": {"tools_params": {"transfer_call": {}}}}
-    me._offers_transfer_number = types.MethodType(TaskManager._offers_transfer_number, me)
+    me._transfer_arguments = types.MethodType(TaskManager._transfer_arguments, me)
     return me
 
 
@@ -533,7 +533,7 @@ def _make_transfer_self(tool_conf, declared=("reason",)):
     me._execute_transfer_call_webhook = types.MethodType(TaskManager._execute_transfer_call_webhook, me)
     me._is_trunk_call = types.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
-    me._offers_transfer_number = types.MethodType(TaskManager._offers_transfer_number, me)
+    me._transfer_arguments = types.MethodType(TaskManager._transfer_arguments, me)
     me._transfer_webhook_arguments = types.MethodType(TaskManager._transfer_webhook_arguments, me)
     return me
 
@@ -604,7 +604,7 @@ def test_transfer_branch_fires_before_transfer_post():
     """Source guard: the transfer_call branch must call fire_pre_call_webhook before it
     hands off to the webhook POST, so the webhook genuinely precedes the transfer."""
     src = inspect.getsource(TaskManager._TaskManager__execute_function_call)
-    transfer_idx = src.index('if called_fun.startswith("transfer_call")')
+    transfer_idx = src.index("if called_fun.startswith(TRANSFER_CALL_FUNCTION_PREFIX)")
     fire_idx = src.index("fire_pre_call_webhook", transfer_idx)
     handoff_idx = src.index("_execute_transfer_call_webhook", transfer_idx)
     assert transfer_idx < fire_idx < handoff_idx, "pre-call webhook must fire before the transfer POST"

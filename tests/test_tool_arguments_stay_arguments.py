@@ -224,7 +224,7 @@ def _transfer_self():
     me._extract_api_call_runtime_args = TaskManager._extract_api_call_runtime_args
     me._is_trunk_call = pytypes.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = pytypes.MethodType(TaskManager._transfer_provider, me)
-    me._offers_transfer_number = pytypes.MethodType(TaskManager._offers_transfer_number, me)
+    me._transfer_arguments = pytypes.MethodType(TaskManager._transfer_arguments, me)
     return me
 
 
