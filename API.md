@@ -51,9 +51,9 @@ Creates a new agent with specified configuration.
             "provider": "elevenlabs",
             "stream": true,
             "provider_config": {
-              "voice": "George",
+              "voice": "Eldrin",
               "model": "eleven_turbo_v2_5",
-              "voice_id": "JBFqnCBsd6RMkjVDRZzb"
+              "voice_id": "6WwXjDDEMyNmFG95zycZ"
             },
             "buffer_size": 100.0
           }
