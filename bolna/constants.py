@@ -53,6 +53,9 @@ CALLER_VOICED_RUNS_KEPT = 64
 # ElevenLabs realtime (scribe_v2_realtime) accepts up to 50 keyterms for biasing.
 ELEVENLABS_REALTIME_MAX_KEYTERMS = 50
 
+# Zoom Scribe Live inline vocabulary limit.
+ZOOM_SCRIBE_MAX_PHRASES = 100
+
 # Past these the engine rejects the session rather than truncating.
 ASSEMBLYAI_MAX_KEYTERMS = 100
 ASSEMBLYAI_MAX_PROMPT_CHARACTERS = 1750

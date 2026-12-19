@@ -29,7 +29,10 @@ class RealtimeTranscriber(BaseTranscriber):
     STUCK_TURN_S = 4.0
     # The server's end-of-turn silence when a session sets none; STUCK_TURN_S was sized for it.
     SERVER_SILENCE_MS = 500
+    TRANSCRIBER_PROVIDER = TranscriberProvider.BOLNA.value
     EOS_DRAIN_S = 5.0
+    SUBPROTOCOLS = None
+    SESSION_READY_EVENTS = SESSION_READY
     # Read by task_manager: this transcriber starts speculative replies.
     eager_end_of_turn = True
 
@@ -95,16 +98,23 @@ class RealtimeTranscriber(BaseTranscriber):
         }
         return {"type": "session.update", "session": {"type": "transcription", "audio": {"input": audio_input}}}
 
+    def validate_session(self, event):
+        pass
+
+    def request_headers(self):
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+
     async def connect(self):
         """Open the session; a refusal surfaces here, before any audio is sent."""
         if not self.url:
             raise ConnectionError("REALTIME_TRANSCRIBER_URL is not set")
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        headers = self.request_headers()
         try:
             ws = await asyncio.wait_for(
                 websockets.connect(
                     self.url,
                     additional_headers=headers,
+                    subprotocols=self.SUBPROTOCOLS,
                     ssl=get_ssl_context(self.url),
                     max_size=None,
                     compression=None,
@@ -120,7 +130,8 @@ class RealtimeTranscriber(BaseTranscriber):
                 pass  # a refusing server closes at once; its error event is still read below
             while True:
                 event = json.loads(await asyncio.wait_for(ws.recv(), self.CONNECT_TIMEOUT_S))
-                if event.get("type") in SESSION_READY:
+                if event.get("type") in self.SESSION_READY_EVENTS:
+                    self.validate_session(event)
                     return ws
                 if event.get("type") == "error":
                     error = event.get("error") or {}
@@ -199,7 +210,7 @@ class RealtimeTranscriber(BaseTranscriber):
                     {
                         "start_epoch_ms": item["start_ms"],
                         "end_epoch_ms": stopped_at * 1000 if stopped_at is not None else timestamp_ms(),
-                        "provider": TranscriberProvider.BOLNA.value,
+                        "provider": self.TRANSCRIBER_PROVIDER,
                     }
                 )
             packets.append(create_ws_data_packet({"type": "speech_ended"}, self.meta_info))
