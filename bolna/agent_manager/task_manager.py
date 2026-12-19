@@ -72,6 +72,7 @@ from bolna.constants import (
 )
 from bolna.helpers.function_calling_helpers import (
     SSRFError,
+    declared_parameters,
     outbound_connector,
     redacted_url,
     resolve_tool_name,
@@ -4559,18 +4560,10 @@ class TaskManager(BaseManager):
             tool_conf = self.kwargs.get("api_tools", {}).get("tools_params", {}).get(called_fun, {})
             transfer_pre_call_webhook_url = tool_conf.get("pre_call_webhook_url")
             if transfer_pre_call_webhook_url:
-                # call_transfer_number is config, not an LLM arg — inject it for the template.
-                webhook_resp = dict(arguments)
-                try:
-                    transfer_param = json.loads(param) if isinstance(param, str) else (param or {})
-                    if transfer_param.get("call_transfer_number"):
-                        webhook_resp.setdefault("call_transfer_number", transfer_param["call_transfer_number"])
-                except Exception as exc:
-                    logger.warning(f"could not extract call_transfer_number for pre_call_webhook: {exc}")
                 self.fire_pre_call_webhook(
                     transfer_pre_call_webhook_url,
                     called_fun,
-                    webhook_resp,
+                    self._transfer_webhook_arguments(called_fun, arguments, param),
                     meta_info,
                     tool_conf.get("pre_call_webhook_param"),
                     tool_call_id=resp.get("tool_call_id", ""),
@@ -5938,6 +5931,26 @@ class TaskManager(BaseManager):
             return False
         return isinstance(parsed, dict) and parsed.get("unsettled") is True
 
+    def _offers_transfer_number(self, called_fun):
+        """Whether the transfer tool lets the model pick the number, rather than fixing it in config."""
+        return "call_transfer_number" in declared_parameters(
+            (self.kwargs.get("api_tools") or {}).get("tools"), called_fun
+        )
+
+    def _transfer_webhook_arguments(self, called_fun, arguments, param):
+        """A transfer's arguments for its pre-call webhook: the model's number on a tool that offers one, else the configured number."""
+        webhook_arguments = dict(arguments)
+        if not self._offers_transfer_number(called_fun):
+            webhook_arguments.pop("call_transfer_number", None)
+        try:
+            configured = (json.loads(param) if isinstance(param, str) else (param or {})).get("call_transfer_number")
+        except Exception as exc:
+            logger.warning(f"could not extract call_transfer_number for pre_call_webhook: {exc}")
+            configured = None
+        if configured and not webhook_arguments.get("call_transfer_number"):
+            webhook_arguments["call_transfer_number"] = configured
+        return webhook_arguments
+
     async def _execute_transfer_call_webhook(self, called_fun, url, param, resp, meta_info):
         """POST the transfer payload to the telephony webhook and record transfer_start/end.
 
@@ -5982,10 +5995,13 @@ class TaskManager(BaseManager):
 
         if param is not None:
             logger.info(f"Gotten response {resp}")
-            # The call's own fields stand over an argument of the same name. The number is the model's to pick.
-            payload = {**resp, **payload}
-            if resp.get("call_transfer_number"):
-                payload["call_transfer_number"] = resp["call_transfer_number"]
+            arguments = dict(resp)
+            if not self._offers_transfer_number(called_fun):
+                arguments.pop("call_transfer_number", None)
+            # The call's own fields stand over an argument of the same name.
+            payload = {**arguments, **payload}
+            if arguments.get("call_transfer_number"):
+                payload["call_transfer_number"] = arguments["call_transfer_number"]
 
         self.transfer_call_events.append(
             {
@@ -10872,6 +10888,8 @@ class TaskManager(BaseManager):
         """Pre-call webhook and filler, the same two things the llm path does before a tool."""
         webhook_url = params.get("pre_call_webhook_url")
         if webhook_url:
+            if tool_name.startswith("transfer_call"):
+                args = self._transfer_webhook_arguments(tool_name, args, params.get("param"))
             self.fire_pre_call_webhook(webhook_url, tool_name, args, meta_info, params.get("pre_call_webhook_param"))
         # Without this the caller hears dead air for as long as the tool takes, and the
         # are-you-still-there watchdog fires into the gap.
