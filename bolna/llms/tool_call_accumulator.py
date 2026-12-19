@@ -108,7 +108,7 @@ class ToolCallAccumulator:
         """Build the final API call payload from accumulated tool-call data.
 
         Validates required parameters against the tool spec and merges parsed
-        arguments into the payload. Returns ``None`` if no tool calls or the
+        arguments into a separate data mapping. Returns ``None`` if no tool calls or the
         function isn't in ``api_params``.
         """
         if not self.final_tool_calls:
@@ -156,7 +156,11 @@ class ToolCallAccumulator:
         try:
             parsed_args = json.loads(arguments_received)
             required_keys = tool_spec["function"].get("parameters", {}).get("required", [])
-            if tool_spec["function"].get("parameters") is not None and all(k in parsed_args for k in required_keys):
+            if (
+                isinstance(parsed_args, dict)
+                and tool_spec["function"].get("parameters") is not None
+                and all(k in parsed_args for k in required_keys)
+            ):
                 convert_to_request_log(
                     arguments_received,
                     meta_info,
@@ -166,8 +170,7 @@ class ToolCallAccumulator:
                     is_cached=False,
                     run_id=self.run_id,
                 )
-                for k, v in parsed_args.items():
-                    setattr(api_call_payload, k, v)
+                api_call_payload.arguments = parsed_args
             else:
                 api_call_payload.resp = None
         except (json.JSONDecodeError, KeyError) as e:

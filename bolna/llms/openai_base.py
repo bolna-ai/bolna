@@ -328,6 +328,8 @@ class OpenAICompatibleLLM(BaseLLM):
         # Mirror ToolCallAccumulator.build_api_payload: validate required keys against the tool spec
         try:
             parsed_args = json.loads(args_str)
+            if not isinstance(parsed_args, dict):
+                raise ValueError("arguments are not a JSON object")
             if tool_spec and tool_spec["function"].get("parameters") is not None:
                 required_keys = tool_spec["function"]["parameters"].get("required", [])
                 missing = [k for k in required_keys if k not in parsed_args]
@@ -339,8 +341,7 @@ class OpenAICompatibleLLM(BaseLLM):
                     return LLMStreamChunk(
                         data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True
                     )
-            for k, v in parsed_args.items():
-                setattr(api_call_payload, k, v)
+            api_call_payload.arguments = parsed_args
             logger.info(f"Text tool call rescue succeeded: {func_name}")
         except Exception as e:
             logger.error(f"Text tool call rescue: failed to apply args for {func_name}: {e}")
@@ -582,7 +583,11 @@ class OpenAICompatibleLLM(BaseLLM):
             try:
                 parsed_args = json.loads(arguments_str)
                 required_keys = tool_spec.get("parameters", {}).get("required", [])
-                if tool_spec.get("parameters") is not None and all(k in parsed_args for k in required_keys):
+                if (
+                    isinstance(parsed_args, dict)
+                    and tool_spec.get("parameters") is not None
+                    and all(k in parsed_args for k in required_keys)
+                ):
                     convert_to_request_log(
                         arguments_str,
                         meta_info,
@@ -592,8 +597,7 @@ class OpenAICompatibleLLM(BaseLLM):
                         is_cached=False,
                         run_id=self.run_id,
                     )
-                    for k, v in parsed_args.items():
-                        setattr(api_call_payload, k, v)
+                    api_call_payload.arguments = parsed_args
                 else:
                     api_call_payload.resp = None
             except (json.JSONDecodeError, KeyError) as e:

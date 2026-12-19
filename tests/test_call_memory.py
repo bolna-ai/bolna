@@ -260,7 +260,7 @@ async def _call_update_memory(tm, updates, textual_response=None):
             model_response=model_response,
             tool_call_id="call-1",
             textual_response=textual_response,
-            updates=updates,
+            arguments={"updates": updates},
         )
     return model_response
 
