@@ -2,7 +2,8 @@ import os
 import asyncio
 import uuid
 import traceback
-from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from typing import Annotated
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Path, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 import redis.asyncio as redis
 from dotenv import load_dotenv
@@ -21,6 +22,9 @@ redis_pool = redis.ConnectionPool.from_url(os.getenv("REDIS_URL"), decode_respon
 redis_client = redis.Redis.from_pool(redis_pool)
 active_websockets: List[WebSocket] = []
 
+# Agent ids are the UUIDs create_agent issues; they also name the agent's directory on disk.
+AgentId = Annotated[str, Path(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")]
+
 app = FastAPI()
 agent_routes = APIRouter(dependencies=[Depends(require_api_key)])
 
@@ -38,7 +42,7 @@ class CreateAgentPayload(BaseModel):
 
 
 @agent_routes.get("/agent/{agent_id}")
-async def get_agent(agent_id: str):
+async def get_agent(agent_id: AgentId):
     """Fetches an agent's information by ID."""
     try:
         agent_data = await redis_client.get(agent_id)
@@ -87,7 +91,7 @@ async def create_agent(agent_data: CreateAgentPayload):
 
 
 @agent_routes.put("/agent/{agent_id}")
-async def edit_agent(agent_id: str, agent_data: CreateAgentPayload = Body(...)):
+async def edit_agent(agent_id: AgentId, agent_data: CreateAgentPayload = Body(...)):
     """Edits an existing agent based on the provided agent_id."""
     try:
         existing_data = await redis_client.get(agent_id)
@@ -134,7 +138,7 @@ async def edit_agent(agent_id: str, agent_data: CreateAgentPayload = Body(...)):
 
 
 @agent_routes.delete("/agent/{agent_id}")
-async def delete_agent(agent_id: str):
+async def delete_agent(agent_id: AgentId):
     """Deletes an agent by ID."""
     try:
         agent_exists = await redis_client.exists(agent_id)
@@ -181,7 +185,7 @@ app.include_router(agent_routes)
 # Websocket
 #############################################################################################
 @app.websocket("/chat/v1/{agent_id}")
-async def websocket_endpoint(agent_id: str, websocket: WebSocket, api_key: str = Query(None)):
+async def websocket_endpoint(agent_id: AgentId, websocket: WebSocket, api_key: str = Query(None)):
     """A local client's conversation, which passes the API key as the api_key query parameter."""
     if not is_api_key(api_key):
         await websocket.close(code=1008)
@@ -190,7 +194,7 @@ async def websocket_endpoint(agent_id: str, websocket: WebSocket, api_key: str =
 
 
 @app.websocket("/chat/v1/{agent_id}/{stream_token}")
-async def telephony_stream_endpoint(agent_id: str, stream_token: str, websocket: WebSocket):
+async def telephony_stream_endpoint(agent_id: AgentId, stream_token: str, websocket: WebSocket):
     """A telephony provider's audio stream, which passes the token its signed connect request handed out."""
     if not is_stream_token(agent_id, stream_token):
         await websocket.close(code=1008)

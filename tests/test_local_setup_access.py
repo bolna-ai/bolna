@@ -168,6 +168,16 @@ async def test_the_agent_routes_need_the_api_key(local_setup):
     assert (missing.status_code, wrong.status_code, delete.status_code) == (401, 401, 401)
 
 
+async def test_an_agent_id_that_is_not_a_uuid_is_refused(local_setup):
+    module = local_setup["quickstart_server"]
+    async with _client(module.app) as client:
+        read = await client.get("/agent/not-an-agent", headers={"authorization": f"Bearer {API_KEY}"})
+        delete = await client.delete("/agent/not-an-agent", headers={"authorization": f"Bearer {API_KEY}"})
+
+    assert (read.status_code, delete.status_code) == (422, 422)
+    assert await _websocket_answer(module.app, f"/chat/v1/not-an-agent?api_key={API_KEY}") == "websocket.close"
+
+
 async def test_the_chat_websocket_opens_only_with_the_api_key_or_the_agents_stream_token(local_setup, monkeypatch):
     module, auth = local_setup["quickstart_server"], local_setup["local_auth"]
 
