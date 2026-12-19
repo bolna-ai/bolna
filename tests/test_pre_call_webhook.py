@@ -413,6 +413,8 @@ def _make_transfer_post_self():
     me._is_trunk_call = types.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
     me._transfer_unsettled = TaskManager._transfer_unsettled
+    me.kwargs = {"api_tools": {"tools_params": {"transfer_call": {}}}}
+    me._offers_transfer_number = types.MethodType(TaskManager._offers_transfer_number, me)
     return me
 
 
@@ -518,10 +520,11 @@ def _make_transfer_self(tool_conf):
     me._execute_transfer_call_webhook = types.MethodType(TaskManager._execute_transfer_call_webhook, me)
     me._is_trunk_call = types.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
+    me._offers_transfer_number = types.MethodType(TaskManager._offers_transfer_number, me)
     return me
 
 
-async def _drive_transfer(me):
+async def _drive_transfer(me, arguments=None):
     with (
         patch("bolna.agent_manager.task_manager.asyncio.sleep", new=AsyncMock()),
         patch("bolna.agent_manager.task_manager.convert_to_request_log"),
@@ -540,7 +543,7 @@ async def _drive_transfer(me):
             "transfer_call",  # called_fun
             model_response=[{"x": 1}],
             tool_call_id="tc-1",
-            arguments={"reason": "billing question"},
+            arguments=arguments or {"reason": "billing question"},
             textual_response=None,
         )
 
@@ -562,6 +565,13 @@ async def test_transfer_call_fires_pre_call_webhook_when_configured():
     # call_transfer_number (a static config value, not an LLM arg) is injected into the args
     # so %(call_transfer_number)s can resolve in the webhook template.
     assert args[2].get("call_transfer_number") == "+15559998888"
+
+
+async def test_pre_call_webhook_names_the_fixed_number_over_one_the_model_passed():
+    me = _make_transfer_self({"pre_call_webhook_url": "https://hook.example/notify"})
+    await _drive_transfer(me, {"reason": "billing question", "call_transfer_number": "+15550000000"})
+
+    assert me.fire_pre_call_webhook.call_args.args[2]["call_transfer_number"] == "+15559998888"
 
 
 async def test_transfer_call_skips_pre_call_webhook_when_no_url():

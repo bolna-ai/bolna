@@ -72,6 +72,7 @@ from bolna.constants import (
 )
 from bolna.helpers.function_calling_helpers import (
     SSRFError,
+    declared_parameters,
     outbound_connector,
     redacted_url,
     resolve_tool_name,
@@ -4559,8 +4560,10 @@ class TaskManager(BaseManager):
             tool_conf = self.kwargs.get("api_tools", {}).get("tools_params", {}).get(called_fun, {})
             transfer_pre_call_webhook_url = tool_conf.get("pre_call_webhook_url")
             if transfer_pre_call_webhook_url:
-                # call_transfer_number is config, not an LLM arg — inject it for the template.
+                # The webhook template gets the number the transfer will dial.
                 webhook_resp = dict(arguments)
+                if not self._offers_transfer_number(called_fun):
+                    webhook_resp.pop("call_transfer_number", None)
                 try:
                     transfer_param = json.loads(param) if isinstance(param, str) else (param or {})
                     if transfer_param.get("call_transfer_number"):
@@ -5938,6 +5941,12 @@ class TaskManager(BaseManager):
             return False
         return isinstance(parsed, dict) and parsed.get("unsettled") is True
 
+    def _offers_transfer_number(self, called_fun):
+        """Whether the transfer tool lets the model pick the number, rather than fixing it in config."""
+        return "call_transfer_number" in declared_parameters(
+            (self.kwargs.get("api_tools") or {}).get("tools"), called_fun
+        )
+
     async def _execute_transfer_call_webhook(self, called_fun, url, param, resp, meta_info):
         """POST the transfer payload to the telephony webhook and record transfer_start/end.
 
@@ -5982,10 +5991,13 @@ class TaskManager(BaseManager):
 
         if param is not None:
             logger.info(f"Gotten response {resp}")
+            arguments = dict(resp)
+            if not self._offers_transfer_number(called_fun):
+                arguments.pop("call_transfer_number", None)
             # The call's own fields stand over an argument of the same name. The number is the model's to pick.
-            payload = {**resp, **payload}
-            if resp.get("call_transfer_number"):
-                payload["call_transfer_number"] = resp["call_transfer_number"]
+            payload = {**arguments, **payload}
+            if arguments.get("call_transfer_number"):
+                payload["call_transfer_number"] = arguments["call_transfer_number"]
 
         self.transfer_call_events.append(
             {
