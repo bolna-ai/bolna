@@ -3,6 +3,7 @@ import base64
 import time
 import uuid
 from typing import Optional
+from starlette.status import WS_1009_MESSAGE_TOO_BIG
 from starlette.websockets import WebSocketDisconnect
 
 from dotenv import load_dotenv
@@ -22,6 +23,9 @@ WEB_CALL_AUDIO_BYTES_PER_SECOND = 32_000
 MAX_INPUT_AUDIO_FRAME_BYTES = 5 * WEB_CALL_AUDIO_BYTES_PER_SECOND
 MAX_INPUT_AUDIO_BYTES_PER_SECOND = 4 * WEB_CALL_AUDIO_BYTES_PER_SECOND
 INPUT_AUDIO_BURST_BYTES = 10 * WEB_CALL_AUDIO_BYTES_PER_SECOND
+# A client decides how long a typed message is. One past this is refused before it reaches the model.
+MAX_CHAT_MESSAGE_CHARS = 256_000
+LOGGED_TEXT_CHARS = 200
 
 
 def _base64_length(size):
@@ -81,6 +85,7 @@ class DefaultInputHandler:
         self._audio_allowance = limit("INPUT_AUDIO_BURST_BYTES", INPUT_AUDIO_BURST_BYTES)
         self._audio_allowance_ts = time.monotonic()
         self._audio_dropped = False
+        self._socket_closed = False
 
     def _end_input_stream(self, io, **meta_info):
         """Mark the caller's audio as over, tell the transcriber to close and wake mark waiters."""
@@ -181,7 +186,7 @@ class DefaultInputHandler:
     async def stop_handler(self):
         self.running = False
         try:
-            if not self.queue:
+            if not self.queue and not self._socket_closed:
                 await self.websocket.close()
         except Exception as e:
             logger.error(f"Error closing WebSocket: {e}")
@@ -312,6 +317,19 @@ class DefaultInputHandler:
 
         self.queues["transcriber"].put_nowait(ws_data_packet)
 
+    async def _refuse_text(self, text):
+        """Whether a typed message is past the length limit; one arriving on a socket also closes it."""
+        max_chars = limit("MAX_CHAT_MESSAGE_CHARS", MAX_CHAT_MESSAGE_CHARS)
+        if not isinstance(text, str) or len(text) <= max_chars:
+            return False
+        log_limit_exceeded("MAX_CHAT_MESSAGE_CHARS", max_chars, len(text))
+        if self.queue is None:
+            self._socket_closed = True
+            reason = f"message longer than {max_chars} characters"
+            await self.websocket.close(code=WS_1009_MESSAGE_TOO_BIG, reason=reason)
+            raise WebSocketDisconnect(code=WS_1009_MESSAGE_TOO_BIG, reason=reason)
+        return True
+
     def __process_text(self, text):
         logger.info(f"Sequences {self.input_types}")
         ws_data_packet = create_ws_data_packet(
@@ -363,8 +381,11 @@ class DefaultInputHandler:
             self.__process_audio(message["data"])
 
         elif message["type"] == "text":
-            logger.info(f"Received text: {message['data']}")
-            self.__process_text(message["data"])
+            text = message["data"]
+            if await self._refuse_text(text):
+                return
+            logger.info(f"Received text of {len(str(text))} characters: {str(text)[:LOGGED_TEXT_CHARS]}")
+            self.__process_text(text)
 
         elif message["type"] == "mark":
             logger.info(f"Received mark event")

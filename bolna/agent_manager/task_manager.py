@@ -6207,7 +6207,7 @@ class TaskManager(BaseManager):
         while True:
             try:
                 ws_data_packet = await self.queues["llm"].get()
-                logger.info(f"ws_data_packet {ws_data_packet}")
+                logger.info(f"ws_data_packet meta_info {ws_data_packet.get('meta_info')}")
                 if (ws_data_packet.get("meta_info") or {}).get("eos"):
                     # The client went away or the conversation was ended; this loop is the chat's lifetime.
                     if not self.conversation_ended and not self._end_of_conversation_in_progress:
