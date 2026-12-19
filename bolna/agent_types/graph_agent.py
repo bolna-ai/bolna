@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import time
+import uuid
 from dotenv import load_dotenv
 import json
 import math
@@ -1327,10 +1328,17 @@ class GraphAgent(BaseAgent):
             if user_message:
                 messages.append({"role": "user", "content": user_message})
 
+        client_request_id = str(uuid.uuid4())
         try:
             routing_llm, self._last_routing_model, self._last_routing_effort = self._routing_llm_for(node)
             self._last_routing_provider = self.routing_provider
-            result = await routing_llm.route(messages, tools)
+            request = (
+                f"provider={self._last_routing_provider} model={self._last_routing_model} "
+                f"node={node.get('id')} client_request_id={client_request_id}"
+            )
+            logger.info(f"Routing request sent {request}")
+            sent_at = time.perf_counter()
+            result = await routing_llm.route(messages, tools, meta_info={"client_request_id": client_request_id})
             latency_ms = (time.perf_counter() - start_time) * 1000
 
             if result is None:
@@ -1379,6 +1387,12 @@ class GraphAgent(BaseAgent):
             logger.warning(f"Function {function_name} not found in edges")
             return None, None, latency_ms, messages, tools, reasoning, confidence, usage_info
 
+        except asyncio.CancelledError:
+            # The turn or the call ended while this request was still waiting: it never answered.
+            logger.warning(
+                f"Routing got no response after {time.perf_counter() - sent_at:.1f}s, turn cancelled {request}"
+            )
+            raise
         except Exception as e:
             latency_ms = (time.perf_counter() - start_time) * 1000
             logger.error(f"Routing error: {e} (latency: {latency_ms:.1f}ms)")

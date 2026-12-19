@@ -6,6 +6,7 @@ The OpenAI-shaped providers stream it so the decision lands before the rationale
 """
 
 import json
+import uuid
 from types import SimpleNamespace
 
 import httpx
@@ -82,6 +83,31 @@ async def test_openai_route_normalizes_and_strips_internal_keys():
     assert sent["stream"] is True
     assert sent["stream_options"] == {"include_usage": True}
     assert sent["temperature"] == 0.0
+
+
+async def test_each_routing_call_sends_its_own_client_request_id():
+    llm = OpenAiLLM(model="gpt-4.1-mini", llm_key="k")
+    llm.async_client = MagicMock()
+    llm.async_client.chat.completions.create = AsyncMock(side_effect=lambda **_: _openai_stream())
+
+    await llm.route(MSGS, TOOLS)
+    first = llm.async_client.chat.completions.create.call_args.kwargs["extra_headers"]["X-Client-Request-Id"]
+    await llm.route(MSGS, TOOLS)
+    second = llm.async_client.chat.completions.create.call_args.kwargs["extra_headers"]["X-Client-Request-Id"]
+
+    assert first != second
+    assert str(uuid.UUID(second)) == second
+
+
+async def test_the_routing_request_carries_the_callers_request_id():
+    llm = OpenAiLLM(model="gpt-4.1-mini", llm_key="k")
+    llm.async_client = MagicMock()
+    llm.async_client.chat.completions.create = AsyncMock(return_value=_openai_stream())
+
+    await llm.route(MSGS, TOOLS, meta_info={"client_request_id": "req-1"})
+
+    sent = llm.async_client.chat.completions.create.call_args.kwargs
+    assert sent["extra_headers"] == {"X-Client-Request-Id": "req-1"}
 
 
 async def test_openai_route_gpt5_omits_temperature_keeps_reasoning_effort():
@@ -226,6 +252,7 @@ async def test_a_reasoning_router_with_an_effort_thinks_on_the_responses_api():
     assert sent["reasoning"] == {"effort": "low"} and sent["tool_choice"] == "required"
     assert [t["name"] for t in sent["tools"]] == ["go_to_x"]
     assert sent["max_output_tokens"] == 250 + ROUTING_REASONING_ALLOWANCE
+    assert uuid.UUID(sent["extra_headers"]["X-Client-Request-Id"])
     assert res["function_name"] == "go_to_x" and res["arguments"] == {"slot": "mon"}
     assert (await res["routing_tail"])["usage"]["reasoning_tokens"] == 25
 
