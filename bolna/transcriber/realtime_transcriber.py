@@ -12,7 +12,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
+from bolna.helpers.utils import create_ws_data_packet, model_endpoint, timestamp_ms
 
 from .base_transcriber import BaseTranscriber
 
@@ -53,7 +53,7 @@ class RealtimeTranscriber(BaseTranscriber):
         self.stream = stream
         self.encoding = encoding
         self.sampling_rate = int(sampling_rate)
-        self.url = os.getenv("REALTIME_TRANSCRIBER_URL", "").replace("{model}", model)
+        self.url = model_endpoint(os.getenv("REALTIME_TRANSCRIBER_URL", ""), model)
         self.api_key = kwargs.get("transcriber_key") or os.getenv("REALTIME_TRANSCRIBER_KEY", "")
         # Only the provider-specific setting: the generic `vad_threshold` defaults to 0.5 for every agent.
         bolna_config = kwargs.get("bolna_config") or {}
