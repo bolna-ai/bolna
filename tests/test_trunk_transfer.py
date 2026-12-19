@@ -163,13 +163,22 @@ def _transfer_call(*, transfer_call_params, context_data=None):
     return tm
 
 
+class _FakeContent:
+    def __init__(self, body):
+        self._body = body
+
+    async def iter_any(self):
+        yield self._body.encode()
+
+
 class _FakeResponse:
     def __init__(self, status, body):
-        self.status, self._body = status, body
+        self.status, self.content = status, _FakeContent(body)
         self.headers = {"Content-Type": "application/json"}
+        self.url = "http://transfer.example/process_transfer"
 
-    async def text(self):
-        return self._body
+    def get_encoding(self):
+        return "utf-8"
 
     async def __aenter__(self):
         return self

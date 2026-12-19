@@ -71,6 +71,7 @@ from bolna.constants import (
     WEBCALL_TTS_SAMPLE_RATE,
 )
 from bolna.helpers.function_calling_helpers import (
+    ResponseTooLarge,
     SSRFError,
     outbound_connector,
     redacted_url,
@@ -78,6 +79,7 @@ from bolna.helpers.function_calling_helpers import (
     trigger_api,
     computed_api_response,
     prepare_api_request,
+    read_response_text,
     validate_outbound_url,
 )
 from bolna.helpers.prompt_transcript import with_prompt_transcript
@@ -1481,7 +1483,7 @@ class TaskManager(BaseManager):
                     async with session.post(
                         target_url, json=payload, headers=headers, allow_redirects=False
                     ) as response:
-                        response_text = await response.text()
+                        response_text = await read_response_text(response)
                         logger.info(f"pre_call_webhook response ({response.status}): {response_text}")
                         convert_to_request_log(
                             str(response_text),
@@ -6095,7 +6097,11 @@ class TaskManager(BaseManager):
                 async with session.post(
                     url, json=payload, headers=headers, allow_redirects=not customer_url
                 ) as response:
-                    response_text = await response.text()
+                    try:
+                        response_text = await read_response_text(response)
+                    except ResponseTooLarge as exc:
+                        # The transfer's outcome is in the status; an oversized body only loses its text.
+                        response_text = str(exc)
                     logger.info(f"Response from the server after call transfer: {response_text}")
                     convert_to_request_log(
                         str(response_text),

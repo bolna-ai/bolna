@@ -69,6 +69,30 @@ def redact_urls(text):
     return _URL_IN_TEXT.sub(lambda match: redacted_url(match.group(0)), str(text))
 
 
+# A customer's server decides how much a tool or webhook response holds; past this the call refuses it.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+class ResponseTooLarge(Exception):
+    """Raised when a response body passes MAX_RESPONSE_BYTES."""
+
+
+async def read_response_text(response):
+    """The body as response.text() decodes it, refused once it passes MAX_RESPONSE_BYTES decompressed."""
+    body = bytearray()
+    async for chunk in response.content.iter_any():
+        body += chunk
+        if len(body) > MAX_RESPONSE_BYTES:
+            logger.warning(f"Refused the response from {redacted_url(response.url)}: over {MAX_RESPONSE_BYTES} bytes")
+            raise ResponseTooLarge(f"the response is larger than {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
+    try:
+        encoding = response.get_encoding()
+    except RuntimeError:
+        # No charset was declared and the body is not JSON: aiohttp's own fallback is UTF-8.
+        encoding = "utf-8"
+    return body.decode(encoding)
+
+
 def header_names(headers):
     """Header keys only: the values carry the tool's bearer token."""
     return sorted(headers or {})
@@ -528,20 +552,20 @@ async def trigger_api(
                 # allow_redirects=False: the URL is validated pre-flight, but a redirect
                 # hop is not re-validated and would reopen the SSRF path (e.g. 302 -> IMDS).
                 async with session.get(get_url, headers=headers, allow_redirects=False) as response:
-                    response_text = await response.text()
+                    response_text = await read_response_text(response)
             elif method.lower() == "post":
                 logger.info(
                     "Sending request %s, %s, header_keys=%s", api_params, redacted_url(url), header_names(headers)
                 )
                 if content_type == "json":
                     async with session.post(url, json=api_params, headers=headers, allow_redirects=False) as response:
-                        response_text = await response.text()
+                        response_text = await read_response_text(response)
                 elif content_type == "form":
                     normalized_api_params = normalize_for_form(api_params)
                     async with session.post(
                         url, data=normalized_api_params, headers=headers, allow_redirects=False
                     ) as response:
-                        response_text = await response.text()
+                        response_text = await read_response_text(response)
                 else:
                     raise ValueError(
                         f"Unsupported Content-Type for POST: {headers.get('Content-Type')!r}. "
