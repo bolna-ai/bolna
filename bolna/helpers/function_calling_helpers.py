@@ -45,13 +45,28 @@ class SSRFError(ValueError):
     """Raised when an outbound request targets a non-public address."""
 
 
+_URL_CREDENTIALS = re.compile(r"//[^/?#@]*@")
+
+
 def redacted_url(url):
-    """URL with query-parameter values dropped: a tool's key is often configured in the query string."""
-    parts = urlsplit(str(url or ""))
-    if not parts.query:
+    """URL with query-parameter values and any user:password dropped: a tool's key is often configured in either."""
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return _URL_CREDENTIALS.sub("//", str(url).partition("?")[0])
+    if not parts.query and "@" not in parts.netloc:
         return url
     names = ",".join(sorted({k for k, _ in parse_qsl(parts.query, keep_blank_values=True)}))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, f"redacted={names}", ""))
+    query = f"redacted={names}" if parts.query else ""
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, query, ""))
+
+
+_URL_IN_TEXT = re.compile(r"\b(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def redact_urls(text):
+    """Text with every URL in it passed through redacted_url: an HTTP client's error often quotes the request URL."""
+    return _URL_IN_TEXT.sub(lambda match: redacted_url(match.group(0)), str(text))
 
 
 def header_names(headers):
@@ -545,11 +560,11 @@ async def trigger_api(
         # Log the full reason server-side, but return a generic message: the resolved
         # IP/host in the SSRFError text would otherwise flow back to the LLM and hand a
         # non-blind SSRF probe the exact internal address it was trying to discover.
-        logger.warning(f"Blocked outbound request to {url}: {e}")
+        logger.warning(f"Blocked outbound request to {redacted_url(url)}: {e}")
         message = "ERROR CALLING API: request blocked by outbound URL policy"
         if run_id:
             convert_to_request_log(
-                format_error_message("function_call", url, "blocked by outbound URL policy"),
+                format_error_message("function_call", redacted_url(url), "blocked by outbound URL policy"),
                 meta_info,
                 model=None,
                 component=LogComponent.WARNING,
@@ -567,11 +582,11 @@ async def trigger_api(
             }
         return message
     except asyncio.TimeoutError:
-        message = f"ERROR CALLING API: Request to {url} timed out after {timeout_seconds} seconds"
-        logger.debug(message)
+        message = f"ERROR CALLING API: Request timed out after {timeout_seconds} seconds"
+        logger.debug(f"Request to {redacted_url(url)} timed out after {timeout_seconds} seconds")
         if run_id:
             convert_to_request_log(
-                format_error_message("function_call", url, f"Timed out after {timeout_seconds} seconds"),
+                format_error_message("function_call", redacted_url(url), f"Timed out after {timeout_seconds} seconds"),
                 meta_info,
                 model=None,
                 component=LogComponent.WARNING,
@@ -589,11 +604,12 @@ async def trigger_api(
             }
         return message
     except Exception as e:
-        message = f"ERROR CALLING API: Please check your API: {e}"
+        error = redact_urls(e)
+        message = f"ERROR CALLING API: Please check your API: {error}"
         logger.debug(message)
         if run_id:
             convert_to_request_log(
-                format_error_message("function_call", url, str(e)),
+                format_error_message("function_call", redacted_url(url), error),
                 meta_info,
                 model=None,
                 component=LogComponent.WARNING,
@@ -607,7 +623,7 @@ async def trigger_api(
                 "status_code": None,
                 "body": message,
                 "content_type": None,
-                "error": str(e),
+                "error": error,
             }
         return message
 
