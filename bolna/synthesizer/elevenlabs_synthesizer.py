@@ -17,7 +17,7 @@ from bolna.constants import ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES, ELEVENLABS
 from bolna.helpers import expression_tags
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import create_ws_data_packet, resample
+from bolna.helpers.utils import create_ws_data_packet, resample, url_part
 from bolna.memory.cache.inmemory_scalar_cache import InmemoryScalarCache
 
 logger = configure_logger(__name__)
@@ -268,13 +268,13 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ws_url = (
-            f"wss://{self.elevenlabs_host}/v1/text-to-speech/{self.voice}/multi-stream-input"
-            f"?model_id={self.model}&output_format={self.wire_format}"
+            f"wss://{self.elevenlabs_host}/v1/text-to-speech/{url_part(self.voice)}/multi-stream-input"
+            f"?model_id={url_part(self.model)}&output_format={self.wire_format}"
             f"&inactivity_timeout=170&sync_alignment=true&optimize_streaming_latency=4"
         )
         if self.expressive_tags:
             self.ws_url += "&enable_ssml_parsing=true"
-        self.api_url = f"https://{self.elevenlabs_host}/v1/text-to-speech/{self.voice}/stream?optimize_streaming_latency=2&output_format="
+        self.api_url = f"https://{self.elevenlabs_host}/v1/text-to-speech/{url_part(self.voice)}/stream?optimize_streaming_latency=2&output_format="
 
         # One context per turn: closed at end_of_llm_stream and on interruption, so each
         # turn gets a fresh context_id. Closing frees the slot, staying well under
@@ -660,7 +660,7 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
         super().__init__(*args, **kwargs)
         self.ws_url = self._socket_url(self.wire_format)
         # v3 rejects optimize_streaming_latency with a 400.
-        self.api_url = f"https://{self.elevenlabs_host}/v1/text-to-speech/{self.voice}/stream?output_format="
+        self.api_url = f"https://{self.elevenlabs_host}/v1/text-to-speech/{url_part(self.voice)}/stream?output_format="
         # Snapped once so the inherited HTTP path matches the streamed voice. temperature is
         # optional in the config and reaches the constructor unvalidated, so it may be None.
         stability = DEFAULT_STABILITY if self.temperature is None else self.temperature
@@ -686,7 +686,7 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
     def _socket_url(self, output_format):
         return (
             f"wss://{self.elevenlabs_host}/v1/text-to-dialogue/stream-input"
-            f"?model_id={self.model}&output_format={output_format}&sync_alignment=true"
+            f"?model_id={url_part(self.model)}&output_format={output_format}&sync_alignment=true"
         )
 
     def _session_message(self):

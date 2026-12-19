@@ -5,6 +5,7 @@ import os
 import time
 import traceback
 from collections import deque
+from urllib.parse import urlencode
 
 import aiohttp
 import websockets
@@ -71,17 +72,21 @@ class DeepgramSynthesizer(StreamSynthesizer):
 
         self.run_id = kwargs.get("run_id")
         self.mip_opt_out = resolve_deepgram_mip_opt_out(kwargs.get("mip_opt_out"))
-        self.ws_url = f"{DEEPGRAM_TTS_WS_URL}?encoding={self.format}&sample_rate={self.sample_rate}&model={self.model}"
-        if self.supports_voice_controls:
-            self.ws_url += f"&speed={self.speed}"
-        if self.run_id:
-            self.ws_url += f"&tag={self.run_id}"
-        if self.mip_opt_out:
-            self.ws_url += "&mip_opt_out=true"
+        self.ws_url = f"{DEEPGRAM_TTS_WS_URL}?{self._query()}"
 
         # Extra TTFB tracking for WS mode
         self.ws_send_time = None
         self.current_turn_ttfb = None
+
+    def _query(self, **leading):
+        params = {**leading, "encoding": self.format, "sample_rate": self.sample_rate, "model": self.model}
+        if self.supports_voice_controls:
+            params["speed"] = self.speed
+        if self.run_id:
+            params["tag"] = self.run_id
+        if self.mip_opt_out:
+            params["mip_opt_out"] = "true"
+        return urlencode(params)
 
     def get_sleep_time(self):
         return 0.01 if self.stream else super().get_sleep_time()
@@ -281,14 +286,7 @@ class DeepgramSynthesizer(StreamSynthesizer):
     # ------------------------------------------------------------------
 
     def _http_url(self):
-        url = f"{DEEPGRAM_TTS_URL}?container=none&encoding={self.format}&sample_rate={self.sample_rate}&model={self.model}"
-        if self.supports_voice_controls:
-            url += f"&speed={self.speed}"
-        if self.run_id:
-            url += f"&tag={self.run_id}"
-        if self.mip_opt_out:
-            url += "&mip_opt_out=true"
-        return url
+        return f"{DEEPGRAM_TTS_URL}?{self._query(container='none')}"
 
     async def _generate_http(self, text):
         headers = {"Authorization": f"Token {self.api_key}", "Content-Type": "application/json"}

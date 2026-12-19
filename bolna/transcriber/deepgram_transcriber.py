@@ -81,7 +81,9 @@ class DeepgramTranscriber(BaseTranscriber):
         self.run_id = kwargs.get("run_id")
         self.mip_opt_out = resolve_deepgram_mip_opt_out(kwargs.get("mip_opt_out"))
         if not self.stream:
-            self.api_url = f"https://{self.deepgram_host}/v1/listen?model={self.model}&language={self.language}"
+            self.api_url = f"https://{self.deepgram_host}/v1/listen?" + urlencode(
+                {"model": self.model, "language": self.language}
+            )
             if self.is_english:
                 self.api_url += "&filler_words=true"
             if self.run_id:
