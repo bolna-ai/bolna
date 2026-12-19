@@ -4,8 +4,11 @@ import json
 import logging
 import time
 import uuid
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, FrozenSet, Optional
 from dataclasses import dataclass, field
+
+FAILURE_THRESHOLD = 3
+COOLDOWN_SECONDS = 30.0
 
 
 @dataclass
@@ -22,6 +25,27 @@ class RAGResponse:
     processing_time: float
     total_query_time_ms: float = 0.0
     server_processing_time_ms: float = 0.0
+
+
+@dataclass
+class _Breaker:
+    """Consecutive failures, and when the last one or the last probe happened."""
+
+    failures: int = 0
+    last_failure_time: float = 0.0
+
+    def admits(self, now: float) -> bool:
+        """Closed, or open with the cooldown over so one probe may go through."""
+        return self.failures < FAILURE_THRESHOLD or now - self.last_failure_time >= COOLDOWN_SECONDS
+
+    def claim_probe(self, now: float):
+        """Start a new cooldown when an open breaker lets its probe through, so concurrent turns don't all retry."""
+        if self.failures >= FAILURE_THRESHOLD:
+            self.last_failure_time = now
+
+    def record_failure(self):
+        self.failures += 1
+        self.last_failure_time = time.time()
 
 
 class RAGServiceClient:
@@ -43,11 +67,11 @@ class RAGServiceClient:
         self.session: Optional[aiohttp.ClientSession] = None
         self.logger = logging.getLogger(__name__)
 
-        # Skip RAG queries after repeated failures instead of blocking the LLM pipeline
-        self._consecutive_failures = 0
-        self._failure_threshold = 3
-        self._last_failure_time = 0.0
-        self._cooldown_seconds = 30.0
+        # Skip RAG queries after repeated failures instead of blocking the LLM pipeline. The service
+        # breaker counts only failures to connect; anything else is counted against the call's
+        # knowledge bases, so one slow or broken knowledge base does not switch retrieval off for others.
+        self._service = _Breaker()
+        self._knowledge_bases: Dict[FrozenSet[str], _Breaker] = {}
 
     async def __aenter__(self):
         """Async context manager entry."""
@@ -64,15 +88,29 @@ class RAGServiceClient:
         if not self.session:
             self.session = aiohttp.ClientSession(timeout=self.timeout)
 
-    def _is_available(self) -> bool:
-        """Check if RAG service should be attempted. Skips if recently failing."""
-        if self._consecutive_failures < self._failure_threshold:
-            return True
-        # After cooldown, allow a single retry (stamp the time so concurrent calls don't all retry)
-        if time.time() - self._last_failure_time >= self._cooldown_seconds:
-            self._last_failure_time = time.time()
-            return True
-        return False
+    def _skip_reason(self, knowledge_base: FrozenSet[str]) -> Optional[str]:
+        """Why a query on these collections is skipped, or None to send it, claiming any probe it makes."""
+        now = time.time()
+        breaker = self._knowledge_bases.get(knowledge_base)
+        if not self._service.admits(now):
+            return f"service down, {self._service.failures} failed connections"
+        if breaker and not breaker.admits(now):
+            return f"knowledge base failing, {breaker.failures} failed queries"
+        self._service.claim_probe(now)
+        if breaker:
+            breaker.claim_probe(now)
+        return None
+
+    def _record_outcome(self, knowledge_base: FrozenSet[str], failed: bool):
+        """Anything but a failure to connect shows the service is up; the outcome counts for or against these collections."""
+        if self._service.failures:
+            self.logger.info(f"RAG service recovered after {self._service.failures} failed connections")
+        self._service = _Breaker()
+        if failed:
+            self._knowledge_bases.setdefault(knowledge_base, _Breaker()).record_failure()
+        elif knowledge_base in self._knowledge_bases:
+            failures = self._knowledge_bases.pop(knowledge_base).failures
+            self.logger.info(f"RAG knowledge base recovered after {failures} failed queries")
 
     async def health_check(self) -> Dict[str, Any]:
         """
@@ -135,10 +173,12 @@ class RAGServiceClient:
         await self._ensure_session()
         query_id = str(uuid.uuid4())
         query_preview = query[:100] + "..." if len(query) > 100 else query
+        knowledge_base = frozenset(collections)
 
-        if not self._is_available():
+        skip_reason = self._skip_reason(knowledge_base)
+        if skip_reason:
             self.logger.warning(
-                f"RAG query SKIPPED (service down) | query_id: {query_id} | consecutive_failures: {self._consecutive_failures}"
+                f"RAG query SKIPPED ({skip_reason}) | query_id: {query_id} | collections: {collections}"
             )
             return RAGResponse(contexts=[], total_results=0, processing_time=0.0)
 
@@ -169,12 +209,16 @@ class RAGServiceClient:
                     self.logger.error(
                         f"RAG query failed | query_id: {query_id} | status: {response.status} | error: {error_text}"
                     )
-                    self._consecutive_failures += 1
-                    self._last_failure_time = time.time()
+                    self._record_outcome(knowledge_base, failed=True)
                     return RAGResponse(contexts=[], total_results=0, processing_time=0.0)
 
                 data = await response.json()
                 total_query_time_ms = (time.time() - start_time) * 1000
+
+                if data.get("error"):
+                    self.logger.error(f"RAG query failed | query_id: {query_id} | error: {data['error']}")
+                    self._record_outcome(knowledge_base, failed=True)
+                    return RAGResponse(contexts=[], total_results=0, processing_time=0.0)
 
                 # rag-proxy-server returns { documents, total_retrieved, query_time_ms, ... }
                 documents = data.get("documents", [])
@@ -190,9 +234,7 @@ class RAGServiceClient:
                     f"RAG query completed | query_id: {query_id} | results: {total_results} | server_time: {processing_time:.3f}s | total_time: {total_query_time_ms:.1f}ms"
                 )
 
-                if self._consecutive_failures > 0:
-                    self.logger.info(f"RAG service recovered after {self._consecutive_failures} failures")
-                self._consecutive_failures = 0
+                self._record_outcome(knowledge_base, failed=False)
 
                 return RAGResponse(
                     contexts=contexts,
@@ -202,15 +244,17 @@ class RAGServiceClient:
                     server_processing_time_ms=server_processing_time_ms,
                 )
 
+        except aiohttp.ClientConnectorError as e:
+            self.logger.error(f"RAG query error | query_id: {query_id} | could not connect: {e}")
+            self._service.record_failure()
+            return RAGResponse(contexts=[], total_results=0, processing_time=0.0)
         except asyncio.TimeoutError:
             self.logger.error(f"RAG query timeout | query_id: {query_id} | collections: {collections}")
-            self._consecutive_failures += 1
-            self._last_failure_time = time.time()
+            self._record_outcome(knowledge_base, failed=True)
             return RAGResponse(contexts=[], total_results=0, processing_time=0.0)
         except Exception as e:
             self.logger.error(f"RAG query error | query_id: {query_id} | error: {e}")
-            self._consecutive_failures += 1
-            self._last_failure_time = time.time()
+            self._record_outcome(knowledge_base, failed=True)
             return RAGResponse(contexts=[], total_results=0, processing_time=0.0)
 
     async def format_context_for_prompt(self, contexts: List[RAGContext]) -> str:
