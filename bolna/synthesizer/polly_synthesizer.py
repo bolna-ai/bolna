@@ -1,3 +1,4 @@
+import asyncio
 import os
 import unicodedata
 
@@ -8,7 +9,7 @@ from dotenv import load_dotenv
 
 from .base_synthesizer import BaseSynthesizer
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.utils import convert_audio_to_wav
+from bolna.helpers.utils import convert_audio_to_wav, resample
 from bolna.memory.cache.inmemory_scalar_cache import InmemoryScalarCache
 
 logger = configure_logger(__name__)
@@ -36,6 +37,10 @@ class PollySynthesizer(BaseSynthesizer):
         self.voice = self._resolve_voice(voice)
         self.language = language
         self.sample_rate = str(sampling_rate)
+        # Polly only accepts 8 or 16 kHz for PCM, while web calls play at 24 kHz.
+        self.request_sample_rate = (
+            "16000" if self.format == "pcm" and self.sample_rate not in ("8000", "16000") else self.sample_rate
+        )
         self.model = engine
         self.speaking_rate = speaking_rate
         self.volume = volume
@@ -84,13 +89,19 @@ class PollySynthesizer(BaseSynthesizer):
                     OutputFormat=self.format,
                     VoiceId=self.voice,
                     LanguageCode=self.language,
-                    SampleRate=self.sample_rate,
+                    SampleRate=self.request_sample_rate,
                 )
             except (BotoCoreError, ClientError) as error:
                 logger.error(error)
                 return None
             else:
-                return await response["AudioStream"].read()
+                audio = await response["AudioStream"].read()
+
+        if audio and self.request_sample_rate != self.sample_rate:
+            return await asyncio.to_thread(
+                resample, audio, int(self.sample_rate), format="pcm", original_sample_rate=int(self.request_sample_rate)
+            )
+        return audio
 
     async def synthesize(self, text):
         try:
