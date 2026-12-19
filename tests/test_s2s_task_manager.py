@@ -1237,7 +1237,7 @@ class TestToolDispatch:
             await tm._s2s_execute_tool(s2s_events.FunctionCall(name="book", call_id="c1", arguments='{"day":"mon"}'))
 
         assert api.await_args.kwargs["url"] == "https://api.example/book"
-        assert api.await_args.kwargs["day"] == "mon"
+        assert api.await_args.kwargs["arguments"] == {"day": "mon"}
         assert tm.tools["s2s"].send_function_result.await_args.args[2] == '{"ok":1}'
 
     async def test_a_bare_name_runs_the_prefixed_custom_tool(self):

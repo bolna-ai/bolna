@@ -60,7 +60,7 @@ async def forced_turn(events, tool=FETCH_TOOL):
             tools=[tool],
         )
     ]
-    calls = [(c.data.called_fun, getattr(c.data, "order_id", None)) for c in chunks if c.is_function_call]
+    calls = [(c.data.called_fun, c.data.arguments.get("order_id")) for c in chunks if c.is_function_call]
     spoken = "".join(c.data for c in chunks if isinstance(c.data, str) and not c.function_name)
     return calls, spoken
 
@@ -167,8 +167,7 @@ async def test_the_tool_request_carries_the_calls_own_execution_id(model_args):
             model_response=[],
             tool_call_id="rescued_x",
             textual_response=None,
-            order_id=ORDER,
-            **model_args,
+            arguments={"order_id": ORDER, **model_args},
         )
 
     assert sent == {"order_id": ORDER, "execution_id": "run-1", "function_name": "fetch_order"}

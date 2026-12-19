@@ -166,8 +166,7 @@ class ToolCallAccumulator:
                     is_cached=False,
                     run_id=self.run_id,
                 )
-                for k, v in parsed_args.items():
-                    setattr(api_call_payload, k, v)
+                api_call_payload.arguments = dict(parsed_args)
             else:
                 api_call_payload.resp = None
         except (json.JSONDecodeError, KeyError) as e:

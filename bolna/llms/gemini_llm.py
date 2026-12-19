@@ -522,9 +522,8 @@ class GeminiLLM(BaseLLM):
                 model_response=model_resp,
                 tool_call_id=call_id,
                 textual_response=answer.strip() if answer else None,
+                arguments=dict(fn_args),
             )
-            for k, v in fn_args.items():
-                setattr(payload, k, v)
 
             convert_to_request_log(
                 json.dumps(fn_args),
