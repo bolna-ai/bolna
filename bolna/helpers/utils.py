@@ -1353,9 +1353,9 @@ def convert_to_request_log(
             if direction == LogDirection.RESPONSE:
                 log["input_tokens"] = input_tokens or 0
                 log["output_tokens"] = output_tokens or 0
-                llm_metadata = log.get("llm_metadata") or {}
-                if not isinstance(llm_metadata, dict):
-                    llm_metadata = {}
+                llm_metadata = log.get("llm_metadata")
+                # Copied: a tool follow-up shares this dict, and these counts belong to this response only.
+                llm_metadata = dict(llm_metadata) if isinstance(llm_metadata, dict) else {}
                 if reasoning_tokens:
                     llm_metadata["reasoning_tokens"] = reasoning_tokens
                 if cached_tokens:
