@@ -12,6 +12,7 @@ import numpy as np
 from dotenv import load_dotenv
 import os
 import queue
+from urllib.parse import quote
 
 load_dotenv()
 # Argument parsing
@@ -38,7 +39,7 @@ interruption_message = 0
 server_url = "ws://localhost:5001"  # os.getenv("BOLNA_WS_SERVER_URL")
 assistant_id = os.getenv("ASSISTANT_ID")
 logging.info(f"Assistant ID {os.getenv('ASSISTANT_ID')}")
-uri = f"{server_url}/chat/v1/{assistant_id}"
+uri = f"{server_url}/chat/v1/{assistant_id}?api_key={quote(os.getenv('LOCAL_SETUP_API_KEY', ''), safe='')}"
 
 # Audio queue to store audio frames
 input_queue = asyncio.Queue()
