@@ -67,3 +67,17 @@ services:
       - bolna-app
     env_file:
       - .env
+
+  vonage-app:
+    build:
+      context: .
+      dockerfile: dockerfiles/vonage_server.Dockerfile
+    image: vonage-app:latest  # This will tag the built image
+    ports:
+      - "8003:8003"
+    depends_on:
+      - redis
+      - ngrok
+      - bolna-app
+    env_file:
+      - .env
