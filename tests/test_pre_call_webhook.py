@@ -490,7 +490,7 @@ def test_build_call_context_has_common_fields_only():
     assert "call_sid" not in ctx  # excluded from customer call-event webhooks
 
 
-def _make_transfer_self(tool_conf):
+def _make_transfer_self(tool_conf, declared=("reason",)):
     """Minimal stand-in for driving __execute_function_call down the transfer_call
     branch (default io_provider = self-contained mock path that returns without aiohttp)."""
     inp = MagicMock()
@@ -501,7 +501,20 @@ def _make_transfer_self(tool_conf):
         turn_based_conversation=False,
         run_id="exec-123",
         has_transfer=False,
-        kwargs={"api_tools": {"tools_params": {"transfer_call": tool_conf}}},
+        kwargs={
+            "api_tools": {
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "transfer_call",
+                            "parameters": {"properties": dict.fromkeys(declared, {})},
+                        },
+                    }
+                ],
+                "tools_params": {"transfer_call": tool_conf},
+            }
+        },
         fire_pre_call_webhook=MagicMock(),
         context_data={"recipient_data": {"from_number": "+15551112222"}},
         tools={"input": inp, "output": out},
@@ -521,6 +534,7 @@ def _make_transfer_self(tool_conf):
     me._is_trunk_call = types.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
     me._offers_transfer_number = types.MethodType(TaskManager._offers_transfer_number, me)
+    me._transfer_webhook_arguments = types.MethodType(TaskManager._transfer_webhook_arguments, me)
     return me
 
 
@@ -567,11 +581,16 @@ async def test_transfer_call_fires_pre_call_webhook_when_configured():
     assert args[2].get("call_transfer_number") == "+15559998888"
 
 
-async def test_pre_call_webhook_names_the_fixed_number_over_one_the_model_passed():
-    me = _make_transfer_self({"pre_call_webhook_url": "https://hook.example/notify"})
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [(("reason",), "+15559998888"), (("reason", "call_transfer_number"), "+15550000000")],
+    ids=["fixed_number", "model_picks"],
+)
+async def test_pre_call_webhook_names_the_number_the_transfer_dials(declared, expected):
+    me = _make_transfer_self({"pre_call_webhook_url": "https://hook.example/notify"}, declared)
     await _drive_transfer(me, {"reason": "billing question", "call_transfer_number": "+15550000000"})
 
-    assert me.fire_pre_call_webhook.call_args.args[2]["call_transfer_number"] == "+15559998888"
+    assert me.fire_pre_call_webhook.call_args.args[2]["call_transfer_number"] == expected
 
 
 async def test_transfer_call_skips_pre_call_webhook_when_no_url():
