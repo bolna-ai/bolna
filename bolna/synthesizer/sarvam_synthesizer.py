@@ -42,6 +42,8 @@ def is_recoverable_sarvam_error(error: dict) -> bool:
 
 
 class SarvamSynthesizer(StreamSynthesizer):
+    settles_lost_turns = True  # receiver() ends a turn lost with its socket
+
     def __init__(
         self,
         voice_id,
