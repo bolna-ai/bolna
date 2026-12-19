@@ -8,6 +8,7 @@ from starlette.websockets import WebSocketDisconnect
 from dotenv import load_dotenv
 from bolna.constants import IS_USER_ONLINE_MESSAGE
 from bolna.enums import AudioPlaybackReason
+from bolna.helpers.limits import limit, log_limit_exceeded
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
@@ -21,6 +22,11 @@ WEB_CALL_AUDIO_BYTES_PER_SECOND = 32_000
 MAX_INPUT_AUDIO_FRAME_BYTES = 5 * WEB_CALL_AUDIO_BYTES_PER_SECOND
 MAX_INPUT_AUDIO_BYTES_PER_SECOND = 4 * WEB_CALL_AUDIO_BYTES_PER_SECOND
 INPUT_AUDIO_BURST_BYTES = 10 * WEB_CALL_AUDIO_BYTES_PER_SECOND
+
+
+def _base64_length(size):
+    """How many characters base64 spends on this many bytes."""
+    return (size + 2) // 3 * 4
 
 
 class DefaultInputHandler:
@@ -72,7 +78,7 @@ class DefaultInputHandler:
         # agent_end_ms in user_bot_latencies.
         self.last_final_chunk_sequence_id: Optional[int] = None
         self.last_final_chunk_played_ts: Optional[float] = None
-        self._audio_allowance = INPUT_AUDIO_BURST_BYTES
+        self._audio_allowance = limit("INPUT_AUDIO_BURST_BYTES", INPUT_AUDIO_BURST_BYTES)
         self._audio_allowance_ts = time.monotonic()
         self._audio_dropped = False
 
@@ -86,16 +92,26 @@ class DefaultInputHandler:
         if self.mark_event_meta_data is not None:
             self.mark_event_meta_data.mark_changed.set()
 
+    def _drop_audio(self, name, allowed, size):
+        """Record a dropped frame of caller audio, logging the first of a call."""
+        if not self._audio_dropped:
+            log_limit_exceeded(name, allowed, size)
+            self._audio_dropped = True
+
     def _admit_audio(self, data):
         """Whether a frame of caller audio may go on: within the frame cap and the per-second budget."""
+        max_frame_bytes = limit("MAX_INPUT_AUDIO_FRAME_BYTES", MAX_INPUT_AUDIO_FRAME_BYTES)
+        bytes_per_second = limit("MAX_INPUT_AUDIO_BYTES_PER_SECOND", MAX_INPUT_AUDIO_BYTES_PER_SECOND)
+        burst_bytes = limit("INPUT_AUDIO_BURST_BYTES", INPUT_AUDIO_BURST_BYTES)
         now = time.monotonic()
-        refill = (now - self._audio_allowance_ts) * MAX_INPUT_AUDIO_BYTES_PER_SECOND
-        self._audio_allowance = min(INPUT_AUDIO_BURST_BYTES, self._audio_allowance + refill)
+        refill = (now - self._audio_allowance_ts) * bytes_per_second
+        self._audio_allowance = min(burst_bytes, self._audio_allowance + refill)
         self._audio_allowance_ts = now
-        if len(data) > MAX_INPUT_AUDIO_FRAME_BYTES or len(data) > self._audio_allowance:
-            if not self._audio_dropped:
-                logger.warning(f"Dropping caller audio past the input budget: a {len(data)}-byte frame")
-                self._audio_dropped = True
+        if len(data) > max_frame_bytes:
+            self._drop_audio("MAX_INPUT_AUDIO_FRAME_BYTES", max_frame_bytes, len(data))
+            return False
+        if len(data) > self._audio_allowance:
+            self._drop_audio("MAX_INPUT_AUDIO_BYTES_PER_SECOND", bytes_per_second, f"a {len(data)}-byte frame")
             return False
         self._audio_allowance -= len(data)
         return True
@@ -277,6 +293,11 @@ class DefaultInputHandler:
     def __process_audio(self, audio):
         if self.turn_based_conversation:
             # A text chat has no transcriber consuming this queue; an audio frame here would only accumulate.
+            return
+        max_frame_bytes = limit("MAX_INPUT_AUDIO_FRAME_BYTES", MAX_INPUT_AUDIO_FRAME_BYTES)
+        if len(audio) > _base64_length(max_frame_bytes):
+            # Too long to decode to a frame within the cap.
+            self._drop_audio("MAX_INPUT_AUDIO_FRAME_BYTES", max_frame_bytes, len(audio) * 3 // 4)
             return
         data = base64.b64decode(audio)
         if not self._admit_audio(data):

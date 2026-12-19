@@ -14,6 +14,7 @@ from .base_synthesizer import BaseSynthesizer
 from .pcm_shaping import FINAL_TAIL_MS, PcmEdgeTrimmer, split_speakable
 from bolna.constants import NO_API_KEY, OPENAI_TTS_SPEED_MAX, OPENAI_TTS_SPEED_MIN
 from bolna.helpers.function_calling_helpers import SSRFError, guarded_transport, validate_outbound_url
+from bolna.helpers.limits import limit, log_limit_exceeded
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import (
     StreamingPcmResampler,
@@ -58,17 +59,20 @@ class _RequestBound:
     """Fails a customer's speech request once its audio passes the byte cap or the request passes its deadline."""
 
     def __init__(self):
-        self.deadline = time.monotonic() + _CUSTOM_ENDPOINT_DEADLINE_SECONDS
+        self.max_audio_bytes = limit("CUSTOM_TTS_MAX_AUDIO_BYTES", _CUSTOM_ENDPOINT_MAX_AUDIO_BYTES)
+        self.deadline_seconds = limit("CUSTOM_TTS_DEADLINE_SECONDS", _CUSTOM_ENDPOINT_DEADLINE_SECONDS)
+        self.started = time.monotonic()
         self.received = 0
 
     def check(self, chunk):
         self.received += len(chunk)
-        if self.received > _CUSTOM_ENDPOINT_MAX_AUDIO_BYTES:
+        if self.received > self.max_audio_bytes:
+            log_limit_exceeded("CUSTOM_TTS_MAX_AUDIO_BYTES", self.max_audio_bytes, self.received)
             raise SpeechRequestRefused("the speech server sent more audio than one request may hold")
-        if time.monotonic() > self.deadline:
-            raise SpeechRequestRefused(
-                f"the speech server was still sending after {_CUSTOM_ENDPOINT_DEADLINE_SECONDS} seconds"
-            )
+        elapsed = time.monotonic() - self.started
+        if elapsed > self.deadline_seconds:
+            log_limit_exceeded("CUSTOM_TTS_DEADLINE_SECONDS", self.deadline_seconds, round(elapsed, 1))
+            raise SpeechRequestRefused(f"the speech server was still sending after {self.deadline_seconds} seconds")
 
 
 class _StreamStop(Enum):

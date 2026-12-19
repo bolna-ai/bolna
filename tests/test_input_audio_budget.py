@@ -69,6 +69,21 @@ def test_real_time_audio_is_never_dropped(clock):
     assert handler.queues["transcriber"].qsize() == 3000
 
 
+def test_a_frame_too_long_to_fit_the_cap_is_dropped_undecoded(clock, monkeypatch):
+    handler = _web_handler()
+    encoded = base64.b64encode(bytes(MAX_INPUT_AUDIO_FRAME_BYTES + 3)).decode()
+    monkeypatch.setattr(default_handler.base64, "b64decode", MagicMock(side_effect=AssertionError("decoded")))
+    handler._DefaultInputHandler__process_audio(encoded)
+    assert handler.queues["transcriber"].empty()
+
+
+def test_the_environment_raises_the_frame_cap(clock, monkeypatch):
+    monkeypatch.setenv("BOLNA_MAX_INPUT_AUDIO_FRAME_BYTES", str(2 * MAX_INPUT_AUDIO_FRAME_BYTES))
+    handler = _web_handler()
+    _send(handler, MAX_INPUT_AUDIO_FRAME_BYTES + 3)
+    assert handler.queues["transcriber"].qsize() == 1
+
+
 def test_a_freeswitch_frame_past_the_cap_is_dropped(clock):
     queues = {"transcriber": asyncio.Queue(), "dtmf": asyncio.Queue()}
     handler = FreeSwitchInputHandler(
