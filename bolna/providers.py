@@ -32,6 +32,7 @@ from .transcriber import (
     SonioxTranscriber,
     GeminiTranscriber,
     RealtimeTranscriber,
+    ZoomScribeTranscriber,
 )
 from .input_handlers import (
     DefaultInputHandler,
@@ -124,6 +125,7 @@ SUPPORTED_TRANSCRIBER_PROVIDERS = {
     TranscriberProvider.SONIOX.value: SonioxTranscriber,
     TranscriberProvider.GEMINI.value: GeminiTranscriber,
     TranscriberProvider.BOLNA.value: RealtimeTranscriber,
+    TranscriberProvider.ZOOM_SCRIBE.value: ZoomScribeTranscriber,
 }
 
 # Backwards compatibility
