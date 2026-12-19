@@ -186,7 +186,7 @@ from bolna.helpers.utils import (
 from bolna.helpers.logger_config import configure_logger
 from ..helpers.mark_event_meta_data import MarkEventMetaData, PlaybackChunk
 from ..helpers.tts_audio_monitor import TtsAudioMonitor
-from ..helpers.tts_clips import clip_pieces, load_fixed_line_clip, recall_clip, render_clip, wire_seconds
+from ..helpers.tts_clips import clip_memory, clip_pieces, load_fixed_line_clip, render_clip, wire_seconds
 from ..helpers.tts_response_cache import Capture, TtsResponseCache
 from ..helpers import expression_tags
 from ..helpers.observable_variable import ObservableVariable
@@ -536,6 +536,7 @@ class TaskManager(BaseManager):
         # scope, min_plays, max_age_days and the record_play counter for replaying repeated replies.
         self.tts_response_cache_config = self.kwargs.pop("tts_response_cache", None)
         self.tts_response_cache = None
+        self.clip_memory = clip_memory
         self._response_captures = {}
         # Whether the synthesizer's last item ended a turn, so its next audio opens the next turn.
         self._synthesizer_turn_ended = True
@@ -2948,7 +2949,9 @@ class TaskManager(BaseManager):
         agent_type = (self.task_config["tools_config"].get("llm_agent") or {}).get("agent_type", "simple_llm_agent")
         self.is_local = local
         if self.tts_response_cache_config and self._is_conversation_task():
-            self.tts_response_cache = TtsResponseCache(**self.tts_response_cache_config, local=local)
+            self.tts_response_cache = TtsResponseCache(
+                **self.tts_response_cache_config, memory=self.clip_memory, local=local
+            )
             wire_format = self.__fixed_line_wire_format()
             for voice_identity in self.fixed_line_voices.values() if wire_format else ():
                 self.tts_response_cache.warm(self.tts_response_cache.prefix(voice_identity, wire_format))
@@ -8631,9 +8634,9 @@ class TaskManager(BaseManager):
             "assistant_id": self.assistant_id,
             "local": self.is_local,
         }
-        clip = recall_clip(clip_key)
+        clip = self.clip_memory.recall(clip_key)
         if clip is None:
-            load_fixed_line_clip(synth, text, clip_key, mulaw_wire, storage)
+            load_fixed_line_clip(self.clip_memory, synth, text, clip_key, mulaw_wire, storage)
             return False
 
         meta_info = {
