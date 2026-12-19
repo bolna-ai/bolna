@@ -406,6 +406,28 @@ def substitute_var_markers(obj, values):
         return obj  # Primitives returned as-is
 
 
+_PARAM_SUB_RE = re.compile(r"%\((\w+)\)s")
+
+
+def _render_param_template(template: str, values: dict) -> str:
+    """Substitute ``%(name)s`` placeholders in a legacy param template.
+
+    Any other ``%`` is literal text (JSON strings may legitimately contain ``%``,
+    e.g. "10% off" or "https://example.com/a%20b"), and a placeholder whose key
+    is missing in ``values`` renders as ``""`` (matching the pre-call webhook
+    template policy).
+    """
+
+    def _replace(match):
+        name = match.group(1)
+        if name not in values:
+            return ""
+        value = values[name]
+        return value if isinstance(value, str) else str(value)
+
+    return _PARAM_SUB_RE.sub(_replace, template)
+
+
 def prepare_api_request(param, api_token, headers_data, **kwargs):
     request_body, api_params = None, None
     if param:
@@ -424,7 +446,9 @@ def prepare_api_request(param, api_token, headers_data, **kwargs):
             # but JSON requires double quotes for valid JSON output
             json_kwargs = {k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in kwargs.items()}
 
-            request_body = param % json_kwargs
+            # Only %(name)s placeholders are substituted; a literal % in the
+            # template (inside a JSON string value) is left untouched.
+            request_body = _render_param_template(param, json_kwargs)
             api_params = json.loads(request_body)
 
     headers = {"Content-Type": "application/json"}

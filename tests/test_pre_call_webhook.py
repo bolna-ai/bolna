@@ -159,6 +159,27 @@ async def test_pre_call_webhook_param_template_controls_body():
     assert "customer_name" not in body
 
 
+async def test_pre_call_webhook_param_with_literal_percent():
+    """A literal % in a static webhook param value must survive (the legacy
+    %(name)s substitution must not treat it as a format spec)."""
+    me = _make_self()
+    resp = {"reason": "billing"}
+    webhook_param = {"note": "10% off", "url": "https://example.com/a%20b", "reason": "%(reason)s"}
+
+    with (
+        patch("bolna.agent_manager.task_manager.aiohttp.ClientSession", _FakeSession),
+        patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+    ):
+        TaskManager.fire_pre_call_webhook(me, "https://hook.example/notify", "custom_task_x", resp, {}, webhook_param)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    body = _FakeSession.last_post["json"]
+    assert body["note"] == "10% off"
+    assert body["url"] == "https://example.com/a%20b"
+    assert body["reason"] == "billing"
+
+
 async def test_pre_call_webhook_missing_placeholder_defaults_empty():
     """A %(field)s referencing a key absent from the LLM args must NOT crash the whole
     substitution (which would send an empty body). The missing field becomes "" and the
