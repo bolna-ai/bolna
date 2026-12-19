@@ -118,8 +118,6 @@ class SarvamTranscriber(BaseTranscriber):
 
         self._configure_audio_params()
         self.session: Optional[aiohttp.ClientSession] = None
-        if not self.stream:
-            self.session = aiohttp.ClientSession()
 
     def _configure_audio_params(self):
         if self.telephony_provider in TelephonyProvider.telephony_values():

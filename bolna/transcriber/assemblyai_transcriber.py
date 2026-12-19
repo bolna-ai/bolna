@@ -89,10 +89,10 @@ class AssemblyAITranscriber(BaseTranscriber):
         self.transcription_cursor = 0.0
         self.interruption_signalled = False
 
+        self.session = None
         if not self.stream:
             # For non-streaming HTTP API
             self.api_url = f"https://api.assemblyai.com/v2/transcript"
-            self.session = aiohttp.ClientSession()
 
         self.audio_submitted = False
         self.audio_submission_time = None
