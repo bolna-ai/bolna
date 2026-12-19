@@ -60,6 +60,7 @@ from bolna.constants import (
     WEB_SEARCH_TOOL_DEFINITION,
     UPDATE_MEMORY_FUNCTION_NAME,
     RESPONSES_API_MODEL_PREFIXES,
+    CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S,
     LLM_GENERATION_TIMEOUT_S,
     S2S_GOODBYE_TIMEOUT_S,
     S2S_HOLD_LINE_TIMEOUT_S,
@@ -84,6 +85,7 @@ from bolna.helpers.function_calling_helpers import (
     read_response_text,
     validate_outbound_url,
 )
+from bolna.helpers.limits import limit, log_limit_exceeded
 from bolna.helpers.prompt_transcript import with_prompt_transcript
 from bolna.helpers.language_lock import (
     language_lock_note,
@@ -6080,7 +6082,11 @@ class TaskManager(BaseManager):
             await self.tools["output"].handle(eos_packet)
             return
 
-        async with aiohttp.ClientSession(connector=outbound_connector(url) if customer_url else None) as session:
+        session_options = {}
+        if customer_url:
+            timeout_s = limit("CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S", CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S)
+            session_options = {"connector": outbound_connector(url), "timeout": aiohttp.ClientTimeout(total=timeout_s)}
+        async with aiohttp.ClientSession(**session_options) as session:
             logger.info(f"Sending the payload to stop the conversation {payload} url {url}")
             while self.tools["input"].is_audio_being_played_to_user():
                 await asyncio.sleep(1)
@@ -6160,10 +6166,15 @@ class TaskManager(BaseManager):
                     _transfer_end_recorded = True
             except Exception as transfer_exc:
                 logger.warning(f"Transfer webhook did not respond (call likely redirected): {transfer_exc}")
-                blocked = isinstance(transfer_exc, SSRFError)
-                self._finalize_api_call_detail(
-                    function_call_log, error="blocked by outbound URL policy" if blocked else transfer_exc
-                )
+                timed_out = isinstance(transfer_exc, asyncio.TimeoutError)
+                if isinstance(transfer_exc, SSRFError):
+                    transfer_error = "blocked by outbound URL policy"
+                else:
+                    transfer_error = "timed out" if timed_out else transfer_exc
+                self._finalize_api_call_detail(function_call_log, error=transfer_error)
+                if timed_out and customer_url:
+                    waited_s = round((function_call_log.get("latency_ms") or 0) / 1000, 1)
+                    log_limit_exceeded("CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S", timeout_s, waited_s, redacted_url(url))
                 self.transfer_call_events.append(
                     {
                         "type": "transfer_end",
