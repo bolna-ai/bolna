@@ -33,10 +33,13 @@ class VonageOutputHandler(TelephonyOutputHandler):
 
         super().__init__(io_provider, websocket, mark_event_meta_data, log_dir_name)
         self.is_chunking_supported = True
+        # A chunk longer than the room in Vonage's queue goes out as it plays.
+        self.register_mark_before_media = True
         # A chunk is many messages: a clear sent between them would leave the rest of the chunk playing.
         self._send_lock = asyncio.Lock()
         self._interruptions = 0
-        # Interruptions waiting for that lock. The chunk holding it stops at its next frame, so clear isn't held up.
+        # Interruptions not yet sent. The chunk holding the lock stops at its next frame, so clear isn't held up, and a
+        # chunk arriving before clear has gone out belongs to the reply it cuts.
         self._pending_interruptions = 0
         # Audio short of a full frame, sent with the next chunk of the reply.
         self._partial_frame = b""
@@ -102,6 +105,8 @@ class VonageOutputHandler(TelephonyOutputHandler):
             await asyncio.sleep(0.1)
 
     async def handle(self, ws_data_packet):
+        if self._pending_interruptions:
+            return  # the caller is cutting off the reply this chunk is part of
         interruptions = self._interruptions
         await self._wait_for_queue_space(MAX_QUEUED_AUDIO_S)
         async with self._send_lock:

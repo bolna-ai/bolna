@@ -289,6 +289,17 @@ async def test_an_interruption_does_not_wait_for_the_rest_of_the_reply():
     assert socket.sent[-1] == {"action": "clear"}
 
 
+async def test_a_chunk_that_arrives_while_clear_goes_out_is_not_played():
+    socket = VonageSocket()
+    handler = _output(socket)
+    clearing = asyncio.create_task(handler.handle_interruption())
+    await asyncio.sleep(0)  # clear is on its way out
+    assert not await handler.handle(_packet(FRAME))
+    await clearing
+
+    assert socket.sent == [{"action": "clear"}]
+
+
 async def test_a_long_reply_waits_for_room_in_vonages_queue(monkeypatch):
     monkeypatch.setattr(vonage_output, "MAX_QUEUED_AUDIO_S", 0.2)
     marks = MarkEventMetaData()
@@ -324,6 +335,19 @@ async def test_a_chunk_longer_than_vonages_queue_is_sent_as_it_plays(monkeypatch
     assert time.time() - started == pytest.approx(0.3, abs=0.15)
     assert socket.audio == [FRAME] * 25
     assert socket.sent[-1] == {"action": "notify", "payload": {"name": "m1"}}
+
+
+async def test_a_chunk_sent_as_it_plays_is_timed_from_its_first_frame(monkeypatch):
+    monkeypatch.setattr(vonage_output, "QUEUE_LIMIT_S", 0.2)
+    marks = MarkEventMetaData()
+    socket = VonageSocket()
+    started = time.time()
+    sending = asyncio.create_task(_output(socket, marks).handle(_packet(FRAME * 25, mark_id="m1")))  # 0.5 s
+    await asyncio.sleep(0.1)
+    assert "m1" in marks.mark_event_meta_data  # a hangup waits for the chunk while it is still going out
+    await sending
+
+    assert marks.get_audio_playing_until() - started == pytest.approx(0.5, abs=0.1)
 
 
 async def test_an_interruption_does_not_wait_for_a_long_chunk_to_fit(monkeypatch):
