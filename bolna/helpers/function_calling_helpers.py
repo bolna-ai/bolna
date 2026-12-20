@@ -11,6 +11,7 @@ import aiohttp
 import httpcore
 import httpx
 from yarl import URL
+from bolna.constants import NO_API_KEY
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.enums import LogComponent, LogDirection
@@ -352,6 +353,27 @@ async def validate_outbound_url(url):
             raise SSRFError(f"Could not validate resolved address {addr!r} for host {host!r}")
         if _is_disallowed_ip(ip):
             raise SSRFError(f"Blocked request to non-public address {addr} (resolved from {host})")
+
+
+def _origin(url):
+    """(scheme, host, port) an HTTP client dials for a URL, or None when it names no host."""
+    try:
+        parsed = httpx.URL(url.strip())
+    except (httpx.InvalidURL, AttributeError, TypeError):
+        return None
+    if not parsed.host:
+        return None
+    return parsed.scheme, parsed.host, parsed.port or {"https": 443, "http": 80}.get(parsed.scheme)
+
+
+def environment_key(key, url, *own_urls):
+    """``key`` from the environment when ``url`` is unset or on the origin of one of ``own_urls``, else the placeholder."""
+    if not url:
+        return key
+    origin = _origin(url)
+    if origin is not None and origin in {_origin(own) for own in own_urls if own}:
+        return key
+    return NO_API_KEY
 
 
 async def guard_llm_base_url(base_url):

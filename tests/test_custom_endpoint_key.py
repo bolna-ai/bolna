@@ -1,9 +1,12 @@
-"""A customer's endpoint gets the key it was given or a placeholder, never OPENAI_API_KEY."""
+"""A customer's endpoint gets the key it was given or a placeholder, never an environment key."""
 
 import pytest
 
 from bolna.agent_types.graph_agent import GraphAgent
 from bolna.constants import NO_API_KEY
+from bolna.helpers.function_calling_helpers import environment_key
+from bolna.llms import BedrockLLM
+from bolna.llms.litellm import LiteLLM
 from bolna.llms.openai_llm import OpenAiLLM
 from bolna.synthesizer.openai_synthesizer import OPENAISynthesizer
 
@@ -57,3 +60,56 @@ def test_no_graph_agent_client_sends_the_env_key_to_a_custom_endpoint(llm_key):
 def test_an_openai_synthesizer_on_an_endpoint_never_gets_the_env_key():
     synth = OPENAISynthesizer(voice="voice-1", model="tts-model", endpoint="https://tts.customer.example.com/v1")
     assert synth.async_client.api_key == NO_API_KEY
+
+
+@pytest.mark.parametrize(
+    "url, gets_key",
+    [
+        (None, True),
+        ("https://api.openai.com/v1", True),
+        ("https://api.openai.com/v1/../v2?x=1", True),
+        ("https://proxy.internal.example:4000/v1", True),
+        ("https://api.openai.com@llm.customer.example.com/v1", False),
+        ("http://api.openai.com/v1", False),
+        ("https://api.openai.com:8443/v1", False),
+        (BASE_URL, False),
+        ("not a url", False),
+    ],
+)
+def test_an_environment_key_goes_only_to_its_own_origins(url, gets_key):
+    key = environment_key("env-key", url, "https://api.openai.com/v1", "https://proxy.internal.example:4000")
+    assert key == ("env-key" if gets_key else NO_API_KEY)
+
+
+@pytest.mark.parametrize("base_url, key", [(BASE_URL, NO_API_KEY), ("https://api.openai.com/v1", PLATFORM_KEY)])
+def test_openai_sends_the_env_key_only_to_its_own_api(base_url, key):
+    assert OpenAiLLM(model="gpt-4o-mini", provider="openai", base_url=base_url).async_client.api_key == key
+
+
+@pytest.mark.parametrize(
+    "base_url, env_base, key",
+    [
+        (BASE_URL, None, NO_API_KEY),
+        ("https://openrouter.ai/api/v1/chat/completions", None, "litellm-env-key"),
+        (BASE_URL, BASE_URL, "litellm-env-key"),
+    ],
+)
+def test_litellm_sends_an_env_key_only_to_the_provider_or_the_env_endpoint(monkeypatch, base_url, env_base, key):
+    monkeypatch.setenv("LITELLM_MODEL_API_KEY", "litellm-env-key")
+    if env_base:
+        monkeypatch.setenv("LITELLM_MODEL_API_BASE", env_base)
+    llm = LiteLLM(model="openrouter/openai/gpt-4o", provider="openrouter", base_url=base_url)
+    assert llm.model_args["api_key"] == key
+
+
+def test_litellm_without_an_endpoint_leaves_the_key_to_the_provider_default(monkeypatch):
+    monkeypatch.delenv("LITELLM_MODEL_API_KEY", raising=False)
+    monkeypatch.delenv("LITELLM_MODEL_API_BASE", raising=False)
+    assert "api_key" not in LiteLLM(model="anthropic/claude-haiku-4.5", provider="anthropic").model_args
+
+
+@pytest.mark.parametrize("base_url, key", [(BASE_URL, NO_API_KEY), (None, "platform-bedrock-key")])
+def test_bedrock_sends_the_env_key_only_to_bedrock(monkeypatch, base_url, key):
+    monkeypatch.setenv("BEDROCK_API_KEY", "platform-bedrock-key")
+    llm = BedrockLLM(model="bedrock/gpt-5.6-luna", provider="bedrock", base_url=base_url)
+    assert llm.async_client.api_key == key
