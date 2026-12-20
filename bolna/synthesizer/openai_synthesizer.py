@@ -1,5 +1,4 @@
 import asyncio
-import io
 import os
 import re
 import time
@@ -30,6 +29,10 @@ logger = configure_logger(__name__)
 load_dotenv()
 
 _CUSTOM_ENDPOINT_TIMEOUT_SECONDS = 20
+# A customer's server decides how much audio a request gets back and how slowly it arrives. Five minutes of
+# 48 kHz 16-bit mono, more bytes than any format the pipeline asks for spends on that long a clip.
+_CUSTOM_ENDPOINT_MAX_AUDIO_BYTES = 300 * 48_000 * 2
+_CUSTOM_ENDPOINT_DEADLINE_SECONDS = 300
 # Our own servers answer fast or not at all: a stalled request fails within seconds, and one retry rides out a blip
 # before the error reaches the call (and its fallback, if the agent has one).
 _PLATFORM_TIMEOUT = httpx.Timeout(20.0, connect=2.0, read=5.0)
@@ -45,6 +48,27 @@ class _PcmChunk(NamedTuple):
     audio: bytes
     # Set on a request's closing chunk only: how much of its closing pause already went out with the speech.
     closing_pause_ms: Optional[int] = None
+
+
+class SpeechRequestRefused(Exception):
+    """Raised when a customer's speech server sends a request more audio than it may hold, or for too long."""
+
+
+class _RequestBound:
+    """Fails a customer's speech request once its audio passes the byte cap or the request passes its deadline."""
+
+    def __init__(self):
+        self.deadline = time.monotonic() + _CUSTOM_ENDPOINT_DEADLINE_SECONDS
+        self.received = 0
+
+    def check(self, chunk):
+        self.received += len(chunk)
+        if self.received > _CUSTOM_ENDPOINT_MAX_AUDIO_BYTES:
+            raise SpeechRequestRefused("the speech server sent more audio than one request may hold")
+        if time.monotonic() > self.deadline:
+            raise SpeechRequestRefused(
+                f"the speech server was still sending after {_CUSTOM_ENDPOINT_DEADLINE_SECONDS} seconds"
+            )
 
 
 class _StreamStop(Enum):
@@ -103,6 +127,7 @@ class OPENAISynthesizer(BaseSynthesizer):
         self.pcm_sample_rate = int(pcm_sample_rate)
         self.language = _primary_language(language) if platform_endpoint else None
         self._endpoint_checked = endpoint is None or platform_endpoint
+        self._customer_endpoint = bool(endpoint) and not platform_endpoint
         # Our own endpoint comes from the server's environment and may be private; only a customer's is guarded.
         if platform_endpoint:
             http_client = DefaultAsyncHttpxClient(follow_redirects=False, limits=_PLATFORM_CONNECTION_LIMITS)
@@ -178,12 +203,17 @@ class OPENAISynthesizer(BaseSynthesizer):
 
     async def _generate_http(self, text, response_format="mp3"):
         await self._check_endpoint()
-        spoken_response = await self.async_client.audio.speech.create(**self._speech_request(text, response_format))
-        buffer = io.BytesIO()
-        for chunk in spoken_response.iter_bytes(chunk_size=4096):
-            buffer.write(chunk)
-        buffer.seek(0)
-        return buffer.getvalue()
+        request = self._speech_request(text, response_format)
+        if not self._customer_endpoint:
+            spoken_response = await self.async_client.audio.speech.create(**request)
+            return b"".join(spoken_response.iter_bytes(chunk_size=4096))
+        bound = _RequestBound()
+        audio = bytearray()
+        async with self.async_client.audio.speech.with_streaming_response.create(**request) as response:
+            async for chunk in response.iter_bytes():
+                bound.check(chunk)
+                audio += chunk
+        return bytes(audio)
 
     async def synthesize(self, text):
         if not self.streams_pcm:
@@ -246,10 +276,13 @@ class OPENAISynthesizer(BaseSynthesizer):
         await self._check_endpoint()
         # Silence inside the speech passes on as it arrives, up to the tail's length; only the excess waits.
         trimmer = PcmEdgeTrimmer(self.pcm_sample_rate, pass_ms=tail_ms)
+        bound = _RequestBound() if self._customer_endpoint else None
         async with self.async_client.audio.speech.with_streaming_response.create(
             **self._speech_request(text, "pcm")
         ) as response:
             async for chunk in response.iter_bytes():
+                if bound:
+                    bound.check(chunk)
                 audio = self._convert_pcm_chunk(trimmer.feed(chunk))
                 if audio:
                     yield _PcmChunk(audio)

@@ -76,6 +76,8 @@ class FreeSwitchInputHandler(DefaultInputHandler):
         await super().stop_handler()
 
     def ingest_audio(self, data):
+        if not self._admit_audio(data):
+            return
         if self.conversation_recording:
             if self.conversation_recording["metadata"]["started"] == 0:
                 self.conversation_recording["metadata"]["started"] = time.time()

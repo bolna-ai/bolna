@@ -55,12 +55,19 @@ def _make_self():
     return me
 
 
+class _FakeContent:
+    async def iter_any(self):
+        yield b"ok"
+
+
 class _FakeResponse:
     status = 200
     headers = {"Content-Type": "application/json"}
+    url = "https://hook.example/notify"
+    content = _FakeContent()
 
-    async def text(self):
-        return "ok"
+    def get_encoding(self):
+        return "utf-8"
 
     async def __aenter__(self):
         return self
@@ -473,6 +480,18 @@ async def test_transfer_to_operator_url_may_be_internal(monkeypatch, local_http_
     await _post_transfer(me, None)
 
     assert paths == ["/transfer"]
+
+
+async def test_an_oversized_transfer_response_keeps_the_transfer_outcome(monkeypatch, local_http_server):
+    port, paths = local_http_server
+    monkeypatch.setattr("bolna.helpers.function_calling_helpers._is_disallowed_ip", lambda ip: False)
+    monkeypatch.setattr("bolna.helpers.function_calling_helpers.MAX_RESPONSE_BYTES", 1)
+    me = _make_transfer_post_self()
+
+    await _post_transfer(me, f"http://127.0.0.1:{port}/transfer")
+
+    assert me._finalize_api_call_detail.call_args.kwargs["status_code"] == 200
+    assert me.transfer_call_events[-1]["success"] is True
 
 
 def test_build_call_context_has_common_fields_only():
