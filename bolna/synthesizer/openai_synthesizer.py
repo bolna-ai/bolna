@@ -14,7 +14,7 @@ from .base_synthesizer import BaseSynthesizer
 from .pcm_shaping import FINAL_TAIL_MS, PcmEdgeTrimmer, split_speakable
 from bolna.constants import NO_API_KEY, OPENAI_TTS_SPEED_MAX, OPENAI_TTS_SPEED_MIN
 from bolna.helpers.function_calling_helpers import SSRFError, guarded_transport, validate_outbound_url
-from bolna.helpers.limits import limit, log_limit_exceeded
+from bolna.helpers.limits import CUSTOM_TTS_DEADLINE_SECONDS, CUSTOM_TTS_MAX_AUDIO_BYTES
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import (
     StreamingPcmResampler,
@@ -30,10 +30,6 @@ logger = configure_logger(__name__)
 load_dotenv()
 
 _CUSTOM_ENDPOINT_TIMEOUT_SECONDS = 20
-# A customer's server decides how much audio a request gets back and how slowly it arrives. Five minutes of
-# 48 kHz 16-bit mono, more bytes than any format the pipeline asks for spends on that long a clip.
-_CUSTOM_ENDPOINT_MAX_AUDIO_BYTES = 300 * 48_000 * 2
-_CUSTOM_ENDPOINT_DEADLINE_SECONDS = 300.0
 # Our own servers answer fast or not at all: a stalled request fails within seconds, and one retry rides out a blip
 # before the error reaches the call (and its fallback, if the agent has one).
 _PLATFORM_TIMEOUT = httpx.Timeout(20.0, connect=2.0, read=5.0)
@@ -59,19 +55,19 @@ class _RequestBound:
     """Fails a customer's speech request once its audio passes the byte cap or the request passes its deadline."""
 
     def __init__(self):
-        self.max_audio_bytes = limit("CUSTOM_TTS_MAX_AUDIO_BYTES", _CUSTOM_ENDPOINT_MAX_AUDIO_BYTES)
-        self.deadline_seconds = limit("CUSTOM_TTS_DEADLINE_SECONDS", _CUSTOM_ENDPOINT_DEADLINE_SECONDS)
+        self.max_audio_bytes = CUSTOM_TTS_MAX_AUDIO_BYTES.current()
+        self.deadline_seconds = CUSTOM_TTS_DEADLINE_SECONDS.current()
         self.started = time.monotonic()
         self.received = 0
 
     def check(self, chunk):
         self.received += len(chunk)
         if self.received > self.max_audio_bytes:
-            log_limit_exceeded("CUSTOM_TTS_MAX_AUDIO_BYTES", self.max_audio_bytes, self.received)
+            CUSTOM_TTS_MAX_AUDIO_BYTES.exceeded(self.received)
             raise SpeechRequestRefused("the speech server sent more audio than one request may hold")
         elapsed = time.monotonic() - self.started
         if elapsed > self.deadline_seconds:
-            log_limit_exceeded("CUSTOM_TTS_DEADLINE_SECONDS", self.deadline_seconds, round(elapsed, 1))
+            CUSTOM_TTS_DEADLINE_SECONDS.exceeded(round(elapsed, 1))
             raise SpeechRequestRefused(f"the speech server was still sending after {self.deadline_seconds:g} seconds")
 
 

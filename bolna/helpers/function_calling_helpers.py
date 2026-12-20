@@ -12,7 +12,7 @@ import httpcore
 import httpx
 from yarl import URL
 from bolna.constants import NO_API_KEY
-from bolna.helpers.limits import describe_bytes, limit, log_limit_exceeded
+from bolna.helpers.limits import MAX_RESPONSE_BYTES, describe_bytes
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.enums import LogComponent, LogDirection
@@ -71,22 +71,18 @@ def redact_urls(text):
     return _URL_IN_TEXT.sub(lambda match: redacted_url(match.group(0)), str(text))
 
 
-# A customer's server decides how much a tool or webhook response holds; past this the call refuses it.
-MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-
-
 class ResponseTooLarge(Exception):
     """Raised when a response body passes its size limit."""
 
 
 async def read_response_text(response):
     """The body as response.text() decodes it, refused once it passes MAX_RESPONSE_BYTES decompressed."""
-    max_bytes = limit("MAX_RESPONSE_BYTES", MAX_RESPONSE_BYTES)
+    max_bytes = MAX_RESPONSE_BYTES.current()
     body = bytearray()
     async for chunk in response.content.iter_any():
         body += chunk
         if len(body) > max_bytes:
-            log_limit_exceeded("MAX_RESPONSE_BYTES", max_bytes, len(body), redacted_url(response.url))
+            MAX_RESPONSE_BYTES.exceeded(len(body), redacted_url(response.url))
             raise ResponseTooLarge(f"the response is larger than {describe_bytes(max_bytes)}")
     try:
         encoding = response.get_encoding()

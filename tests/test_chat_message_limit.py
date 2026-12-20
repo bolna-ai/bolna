@@ -27,14 +27,14 @@ def _text(size):
 
 
 async def test_a_message_at_the_limit_reaches_the_model(monkeypatch):
-    monkeypatch.setattr(default_handler, "MAX_CHAT_MESSAGE_CHARS", 10)
+    monkeypatch.setenv("BOLNA_MAX_CHAT_MESSAGE_CHARS", "10")
     handler = _chat_handler(websocket=_socket())
     await handler.process_message(_text(10))
     assert handler.queues["llm"].get_nowait()["data"] == "a" * 10
 
 
 async def test_a_message_past_the_limit_closes_the_socket_and_ends_the_chat(monkeypatch):
-    monkeypatch.setattr(default_handler, "MAX_CHAT_MESSAGE_CHARS", 10)
+    monkeypatch.setenv("BOLNA_MAX_CHAT_MESSAGE_CHARS", "10")
     websocket = _socket(_text(11), _text(1))
     handler = _chat_handler(websocket=websocket)
 
@@ -53,7 +53,7 @@ async def test_a_message_past_the_limit_closes_the_socket_and_ends_the_chat(monk
 
 
 async def test_a_message_past_the_limit_from_a_queue_is_dropped_and_the_next_one_served(monkeypatch):
-    monkeypatch.setattr(default_handler, "MAX_CHAT_MESSAGE_CHARS", 10)
+    monkeypatch.setenv("BOLNA_MAX_CHAT_MESSAGE_CHARS", "10")
     handler = _chat_handler(queue=asyncio.Queue())
     await handler.process_message(_text(11))
     await handler.process_message(_text(3))
@@ -62,7 +62,6 @@ async def test_a_message_past_the_limit_from_a_queue_is_dropped_and_the_next_one
 
 
 async def test_the_environment_raises_the_limit(monkeypatch):
-    monkeypatch.setattr(default_handler, "MAX_CHAT_MESSAGE_CHARS", 10)
     monkeypatch.setenv("BOLNA_MAX_CHAT_MESSAGE_CHARS", "20")
     handler = _chat_handler(websocket=_socket())
     await handler.process_message(_text(11))
@@ -70,11 +69,11 @@ async def test_the_environment_raises_the_limit(monkeypatch):
 
 
 async def test_a_refusal_is_logged_under_the_shared_prefix(monkeypatch, caplog):
-    monkeypatch.setattr(default_handler, "MAX_CHAT_MESSAGE_CHARS", 10)
+    monkeypatch.setenv("BOLNA_MAX_CHAT_MESSAGE_CHARS", "10")
     handler = _chat_handler(queue=asyncio.Queue())
     with caplog.at_level(logging.WARNING, logger="bolna.helpers.limits"):
         await handler.process_message(_text(11))
-    assert caplog.messages == [f"{LIMIT_EXCEEDED} MAX_CHAT_MESSAGE_CHARS: 11 over 10"]
+    assert caplog.messages == [f"{LIMIT_EXCEEDED} MAX_CHAT_MESSAGE_CHARS=10: 11"]
 
 
 async def test_a_long_message_is_logged_by_its_length_and_start_only(caplog):

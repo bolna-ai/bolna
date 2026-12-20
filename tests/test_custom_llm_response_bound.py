@@ -61,14 +61,14 @@ async def test_a_streamed_reply_within_the_limit_arrives_whole():
 
 
 async def test_a_streamed_reply_is_refused_once_it_passes_the_limit(monkeypatch):
-    monkeypatch.setattr(pool, "MAX_CUSTOM_LLM_RESPONSE_BYTES", 2 * len(_event("word")))
+    monkeypatch.setenv("BOLNA_MAX_CUSTOM_LLM_RESPONSE_BYTES", str(2 * len(_event("word"))))
     sdk = _sdk([_event("word")] * 5, "text/event-stream")
     with pytest.raises(ResponseTooLarge):
         await _streamed_text(sdk)
 
 
 async def test_an_unbroken_line_is_refused_before_the_sdk_sees_an_event(monkeypatch):
-    monkeypatch.setattr(pool, "MAX_CUSTOM_LLM_RESPONSE_BYTES", 1024)
+    monkeypatch.setenv("BOLNA_MAX_CUSTOM_LLM_RESPONSE_BYTES", str(1024))
     sdk = _sdk([b"data: " + b"a" * 512] * 4, "text/event-stream")
     with pytest.raises(ResponseTooLarge):
         await _streamed_text(sdk)
@@ -81,7 +81,7 @@ async def test_a_whole_reply_within_the_limit_arrives():
 
 
 async def test_a_whole_reply_past_the_limit_fails_the_request(monkeypatch):
-    monkeypatch.setattr(pool, "MAX_CUSTOM_LLM_RESPONSE_BYTES", 64)
+    monkeypatch.setenv("BOLNA_MAX_CUSTOM_LLM_RESPONSE_BYTES", str(64))
     sdk = _sdk([_completion("hello " * 100)], "application/json")
     with pytest.raises(APIConnectionError) as failure:
         await sdk.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
@@ -107,7 +107,7 @@ async def _bytes(response):
 @pytest.mark.parametrize("read", [_aread, _lines, _text, _bytes])
 async def test_a_compressed_body_is_counted_expanded_however_it_is_read(monkeypatch, read):
     compressed = gzip.compress(b"a" * 8192)
-    monkeypatch.setattr(pool, "MAX_CUSTOM_LLM_RESPONSE_BYTES", 4096)
+    monkeypatch.setenv("BOLNA_MAX_CUSTOM_LLM_RESPONSE_BYTES", str(4096))
     assert len(compressed) < 4096
     client = _client([compressed], {"content-encoding": "gzip"})
     response = await client.send(client.build_request("GET", "http://llm.test/"), stream=True)
@@ -117,7 +117,7 @@ async def test_a_compressed_body_is_counted_expanded_however_it_is_read(monkeypa
 
 
 async def test_a_compressed_body_read_whole_is_counted_expanded(monkeypatch):
-    monkeypatch.setattr(pool, "MAX_CUSTOM_LLM_RESPONSE_BYTES", 4096)
+    monkeypatch.setenv("BOLNA_MAX_CUSTOM_LLM_RESPONSE_BYTES", str(4096))
     client = _client([gzip.compress(b"a" * 8192)], {"content-encoding": "gzip"})
     with pytest.raises(ResponseTooLarge):
         await client.get("http://llm.test/")

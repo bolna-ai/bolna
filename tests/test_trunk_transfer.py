@@ -18,7 +18,7 @@ from bolna.agent_manager import task_manager as task_manager_module
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.constants import DEFAULT_MAX_SILENCE_REPEATS, STALL_HANGUP_HARD_CAP_S
 from bolna.helpers.conversation_history import ConversationHistory
-from bolna.helpers.limits import LIMIT_EXCEEDED
+from bolna.helpers.limits import CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S, LIMIT_EXCEEDED
 from bolna.input_handlers.telephony_providers.freeswitch import FreeSwitchInputHandler
 
 # Each mode silences every watchdog branch but one, so a pass either fires that branch or nothing.
@@ -256,7 +256,7 @@ async def test_a_transfer_request_to_a_customer_url_gets_a_total_timeout(transfe
 
     await _call_transfer_tool(tm, url=customer_transfer_url)
 
-    assert session.options["timeout"].total == task_manager_module.CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S
+    assert session.options["timeout"].total == CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S.default
 
 
 async def test_the_operator_transfer_request_keeps_the_default_timeout(transfer_webhook):
@@ -281,7 +281,7 @@ async def test_a_customer_transfer_url_that_times_out_is_recorded_as_a_failed_tr
     ended = tm.transfer_call_events[-1]
     assert (ended["type"], ended["success"]) == ("transfer_end", None)
     refusals = [message for message in caplog.messages if message.startswith(LIMIT_EXCEEDED)]
-    assert [refusal.split(":")[0] for refusal in refusals] == [f"{LIMIT_EXCEEDED} CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S"]
+    assert [refusal.split("=")[0] for refusal in refusals] == [f"{LIMIT_EXCEEDED} CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S"]
 
 
 @pytest.mark.parametrize(

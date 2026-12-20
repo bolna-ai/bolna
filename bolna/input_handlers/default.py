@@ -9,22 +9,18 @@ from starlette.websockets import WebSocketDisconnect
 from dotenv import load_dotenv
 from bolna.constants import IS_USER_ONLINE_MESSAGE
 from bolna.enums import AudioPlaybackReason
-from bolna.helpers.limits import limit, log_limit_exceeded
+from bolna.helpers.limits import (
+    INPUT_AUDIO_BURST_BYTES,
+    MAX_CHAT_MESSAGE_CHARS,
+    MAX_INPUT_AUDIO_BYTES_PER_SECOND,
+    MAX_INPUT_AUDIO_FRAME_BYTES,
+)
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
 logger = configure_logger(__name__)
 load_dotenv()
 
-# A web caller's audio is 16 kHz 16-bit mono: this many bytes a second when it arrives in real time.
-WEB_CALL_AUDIO_BYTES_PER_SECOND = 32_000
-# A client decides how much audio it sends and how fast. A frame past this, or audio arriving faster than the rate
-# once the burst allowance is spent, is dropped before the recording and the transcriber.
-MAX_INPUT_AUDIO_FRAME_BYTES = 5 * WEB_CALL_AUDIO_BYTES_PER_SECOND
-MAX_INPUT_AUDIO_BYTES_PER_SECOND = 4 * WEB_CALL_AUDIO_BYTES_PER_SECOND
-INPUT_AUDIO_BURST_BYTES = 10 * WEB_CALL_AUDIO_BYTES_PER_SECOND
-# A client decides how long a typed message is. One past this is refused before it reaches the model.
-MAX_CHAT_MESSAGE_CHARS = 256_000
 LOGGED_TEXT_CHARS = 200
 
 
@@ -82,7 +78,7 @@ class DefaultInputHandler:
         # agent_end_ms in user_bot_latencies.
         self.last_final_chunk_sequence_id: Optional[int] = None
         self.last_final_chunk_played_ts: Optional[float] = None
-        self._audio_allowance = limit("INPUT_AUDIO_BURST_BYTES", INPUT_AUDIO_BURST_BYTES)
+        self._audio_allowance = INPUT_AUDIO_BURST_BYTES.current()
         self._audio_allowance_ts = time.monotonic()
         self._audio_dropped = False
         self._socket_closed = False
@@ -97,26 +93,26 @@ class DefaultInputHandler:
         if self.mark_event_meta_data is not None:
             self.mark_event_meta_data.mark_changed.set()
 
-    def _drop_audio(self, name, allowed, size):
+    def _drop_audio(self, limit, measured):
         """Record a dropped frame of caller audio, logging the first of a call."""
         if not self._audio_dropped:
-            log_limit_exceeded(name, allowed, size)
+            limit.exceeded(measured)
             self._audio_dropped = True
 
     def _admit_audio(self, data):
         """Whether a frame of caller audio may go on: within the frame cap and the per-second budget."""
-        max_frame_bytes = limit("MAX_INPUT_AUDIO_FRAME_BYTES", MAX_INPUT_AUDIO_FRAME_BYTES)
-        bytes_per_second = limit("MAX_INPUT_AUDIO_BYTES_PER_SECOND", MAX_INPUT_AUDIO_BYTES_PER_SECOND)
-        burst_bytes = limit("INPUT_AUDIO_BURST_BYTES", INPUT_AUDIO_BURST_BYTES)
         now = time.monotonic()
-        refill = (now - self._audio_allowance_ts) * bytes_per_second
-        self._audio_allowance = min(burst_bytes, self._audio_allowance + refill)
+        refill = (now - self._audio_allowance_ts) * MAX_INPUT_AUDIO_BYTES_PER_SECOND.current()
+        self._audio_allowance = min(INPUT_AUDIO_BURST_BYTES.current(), self._audio_allowance + refill)
         self._audio_allowance_ts = now
-        if len(data) > max_frame_bytes:
-            self._drop_audio("MAX_INPUT_AUDIO_FRAME_BYTES", max_frame_bytes, len(data))
+        if len(data) > MAX_INPUT_AUDIO_FRAME_BYTES.current():
+            self._drop_audio(MAX_INPUT_AUDIO_FRAME_BYTES, len(data))
             return False
         if len(data) > self._audio_allowance:
-            self._drop_audio("MAX_INPUT_AUDIO_BYTES_PER_SECOND", bytes_per_second, f"a {len(data)}-byte frame")
+            budget_left = int(self._audio_allowance)
+            self._drop_audio(
+                MAX_INPUT_AUDIO_BYTES_PER_SECOND, f"a {len(data)}-byte frame, {budget_left} bytes of budget left"
+            )
             return False
         self._audio_allowance -= len(data)
         return True
@@ -299,10 +295,9 @@ class DefaultInputHandler:
         if self.turn_based_conversation:
             # A text chat has no transcriber consuming this queue; an audio frame here would only accumulate.
             return
-        max_frame_bytes = limit("MAX_INPUT_AUDIO_FRAME_BYTES", MAX_INPUT_AUDIO_FRAME_BYTES)
-        if len(audio) > 2 * _base64_length(max_frame_bytes):
+        if len(audio) > 2 * _base64_length(MAX_INPUT_AUDIO_FRAME_BYTES.current()):
             # Past any frame within the cap, line breaks included; _admit_audio checks the decoded size exactly.
-            self._drop_audio("MAX_INPUT_AUDIO_FRAME_BYTES", max_frame_bytes, len(audio) * 3 // 4)
+            self._drop_audio(MAX_INPUT_AUDIO_FRAME_BYTES, len(audio) * 3 // 4)
             return
         data = base64.b64decode(audio)
         if not self._admit_audio(data):
@@ -319,10 +314,10 @@ class DefaultInputHandler:
 
     async def _refuse_text(self, text):
         """Whether a typed message is past the length limit; one arriving on a socket also closes it."""
-        max_chars = limit("MAX_CHAT_MESSAGE_CHARS", MAX_CHAT_MESSAGE_CHARS)
+        max_chars = MAX_CHAT_MESSAGE_CHARS.current()
         if not isinstance(text, str) or len(text) <= max_chars:
             return False
-        log_limit_exceeded("MAX_CHAT_MESSAGE_CHARS", max_chars, len(text))
+        MAX_CHAT_MESSAGE_CHARS.exceeded(len(text))
         if self.queue is None:
             self._socket_closed = True
             reason = f"message longer than {max_chars} characters"

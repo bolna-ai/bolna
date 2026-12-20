@@ -487,7 +487,7 @@ async def test_transfer_to_operator_url_may_be_internal(monkeypatch, local_http_
 async def test_an_oversized_transfer_response_keeps_the_transfer_outcome(monkeypatch, local_http_server):
     port, paths = local_http_server
     monkeypatch.setattr("bolna.helpers.function_calling_helpers._is_disallowed_ip", lambda ip: False)
-    monkeypatch.setattr("bolna.helpers.function_calling_helpers.MAX_RESPONSE_BYTES", 1)
+    monkeypatch.setenv("BOLNA_MAX_RESPONSE_BYTES", "1")
     me = _make_transfer_post_self()
 
     await _post_transfer(me, f"http://127.0.0.1:{port}/transfer")

@@ -582,7 +582,7 @@ class TestRequestBounds:
     """A customer's server cannot make one request hold more audio than the cap, or run past the deadline."""
 
     async def test_audio_past_the_cap_fails_the_request_and_keeps_what_played(self, monkeypatch):
-        monkeypatch.setattr("bolna.synthesizer.openai_synthesizer._CUSTOM_ENDPOINT_MAX_AUDIO_BYTES", len(_A))
+        monkeypatch.setenv("BOLNA_CUSTOM_TTS_MAX_AUDIO_BYTES", str(len(_A)))
         recorder = _RecordingSequences()
         synth = _scripted_tts(monkeypatch, {"One.": [_A, _B]}, task_manager=recorder)
         await synth.push({"data": "One.", "meta_info": {"sequence_id": 1, "end_of_llm_stream": True}})
@@ -593,10 +593,10 @@ class TestRequestBounds:
         assert [e["error_type"] for e in recorder.non_fatal] == ["tts_request_failed"]
 
     @pytest.mark.parametrize(
-        "bound, value", [("_CUSTOM_ENDPOINT_MAX_AUDIO_BYTES", 2), ("_CUSTOM_ENDPOINT_DEADLINE_SECONDS", -1)]
+        "bound, value", [("CUSTOM_TTS_MAX_AUDIO_BYTES", "2"), ("CUSTOM_TTS_DEADLINE_SECONDS", "1e-9")]
     )
     async def test_a_whole_clip_past_a_bound_is_refused(self, monkeypatch, bound, value):
-        monkeypatch.setattr(f"bolna.synthesizer.openai_synthesizer.{bound}", value)
+        monkeypatch.setenv(f"BOLNA_{bound}", value)
         monkeypatch.setattr("bolna.synthesizer.openai_synthesizer.validate_outbound_url", AsyncMock())
         synth = _custom_tts()
         _answer(synth)
@@ -604,8 +604,8 @@ class TestRequestBounds:
             await synth.synthesize("hello")
 
     async def test_our_own_servers_are_not_bounded(self, monkeypatch):
-        monkeypatch.setattr("bolna.synthesizer.openai_synthesizer._CUSTOM_ENDPOINT_MAX_AUDIO_BYTES", 1)
-        monkeypatch.setattr("bolna.synthesizer.openai_synthesizer._CUSTOM_ENDPOINT_DEADLINE_SECONDS", -1)
+        monkeypatch.setenv("BOLNA_CUSTOM_TTS_MAX_AUDIO_BYTES", "1")
+        monkeypatch.setenv("BOLNA_CUSTOM_TTS_DEADLINE_SECONDS", "1e-9")
         monkeypatch.setattr(
             "bolna.synthesizer.openai_synthesizer.DefaultAsyncHttpxClient",
             lambda **k: DefaultAsyncHttpxClient(
