@@ -11,7 +11,7 @@ LIMIT_EXCEEDED = "INPUT_LIMIT_EXCEEDED"
 
 
 @lru_cache(maxsize=None)
-def _override(name, raw):
+def _override(name, raw, whole):
     try:
         value = float(raw)
     except ValueError:
@@ -19,16 +19,25 @@ def _override(name, raw):
     if not 0 < value < math.inf:
         logger.error(f"Ignoring BOLNA_{name}={raw!r}: not a positive number")
         return None
+    if whole:
+        if not value.is_integer():
+            logger.error(f"Ignoring BOLNA_{name}={raw!r}: not a whole number")
+            return None
+        return int(value)
     return value
 
 
 def limit(name, default):
-    """The limit in force: BOLNA_<name> from the environment when it holds a positive number, else the default."""
+    """The limit in force: BOLNA_<name> when it holds a positive number of the default's kind, else the default."""
     raw = os.getenv(f"BOLNA_{name}")
-    value = _override(name, raw) if raw else None
-    if value is None:
-        return default
-    return int(value) if isinstance(default, int) else value
+    value = _override(name, raw, isinstance(default, int)) if raw else None
+    return default if value is None else value
+
+
+def describe_bytes(size):
+    """A byte limit as people write it: whole mebibytes as MiB, anything else in bytes."""
+    mib = 1024 * 1024
+    return f"{size // mib} MiB" if size % mib == 0 else f"{size:,} bytes"
 
 
 def log_limit_exceeded(name, allowed, measured, source=None):

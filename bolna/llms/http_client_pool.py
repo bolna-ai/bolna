@@ -2,7 +2,7 @@ import threading
 import httpx
 
 from bolna.helpers.function_calling_helpers import ResponseTooLarge, guarded_transport, redacted_url
-from bolna.helpers.limits import limit, log_limit_exceeded
+from bolna.helpers.limits import describe_bytes, limit, log_limit_exceeded
 
 # A customer's LLM server decides how much it answers one request with; past this the response is refused.
 MAX_CUSTOM_LLM_RESPONSE_BYTES = 32 * 1024 * 1024
@@ -22,7 +22,7 @@ def _bound_body(response):
             received += len(chunk)
             if received > max_bytes:
                 log_limit_exceeded("MAX_CUSTOM_LLM_RESPONSE_BYTES", max_bytes, received, redacted_url(response.url))
-                raise ResponseTooLarge(f"the LLM server's response is larger than {max_bytes // (1024 * 1024)} MiB")
+                raise ResponseTooLarge(f"the LLM server's response is larger than {describe_bytes(max_bytes)}")
             yield chunk
 
     response.aiter_bytes = aiter_bytes

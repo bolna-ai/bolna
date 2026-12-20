@@ -12,7 +12,7 @@ import httpcore
 import httpx
 from yarl import URL
 from bolna.constants import NO_API_KEY
-from bolna.helpers.limits import limit, log_limit_exceeded
+from bolna.helpers.limits import describe_bytes, limit, log_limit_exceeded
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.enums import LogComponent, LogDirection
@@ -87,7 +87,7 @@ async def read_response_text(response):
         body += chunk
         if len(body) > max_bytes:
             log_limit_exceeded("MAX_RESPONSE_BYTES", max_bytes, len(body), redacted_url(response.url))
-            raise ResponseTooLarge(f"the response is larger than {max_bytes // (1024 * 1024)} MiB")
+            raise ResponseTooLarge(f"the response is larger than {describe_bytes(max_bytes)}")
     try:
         encoding = response.get_encoding()
     except RuntimeError:

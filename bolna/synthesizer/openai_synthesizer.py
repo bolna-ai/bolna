@@ -33,7 +33,7 @@ _CUSTOM_ENDPOINT_TIMEOUT_SECONDS = 20
 # A customer's server decides how much audio a request gets back and how slowly it arrives. Five minutes of
 # 48 kHz 16-bit mono, more bytes than any format the pipeline asks for spends on that long a clip.
 _CUSTOM_ENDPOINT_MAX_AUDIO_BYTES = 300 * 48_000 * 2
-_CUSTOM_ENDPOINT_DEADLINE_SECONDS = 300
+_CUSTOM_ENDPOINT_DEADLINE_SECONDS = 300.0
 # Our own servers answer fast or not at all: a stalled request fails within seconds, and one retry rides out a blip
 # before the error reaches the call (and its fallback, if the agent has one).
 _PLATFORM_TIMEOUT = httpx.Timeout(20.0, connect=2.0, read=5.0)
@@ -72,7 +72,7 @@ class _RequestBound:
         elapsed = time.monotonic() - self.started
         if elapsed > self.deadline_seconds:
             log_limit_exceeded("CUSTOM_TTS_DEADLINE_SECONDS", self.deadline_seconds, round(elapsed, 1))
-            raise SpeechRequestRefused(f"the speech server was still sending after {self.deadline_seconds} seconds")
+            raise SpeechRequestRefused(f"the speech server was still sending after {self.deadline_seconds:g} seconds")
 
 
 class _StreamStop(Enum):

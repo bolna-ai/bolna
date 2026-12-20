@@ -300,8 +300,8 @@ class DefaultInputHandler:
             # A text chat has no transcriber consuming this queue; an audio frame here would only accumulate.
             return
         max_frame_bytes = limit("MAX_INPUT_AUDIO_FRAME_BYTES", MAX_INPUT_AUDIO_FRAME_BYTES)
-        if len(audio) > _base64_length(max_frame_bytes):
-            # Too long to decode to a frame within the cap.
+        if len(audio) > 2 * _base64_length(max_frame_bytes):
+            # Past any frame within the cap, line breaks included; _admit_audio checks the decoded size exactly.
             self._drop_audio("MAX_INPUT_AUDIO_FRAME_BYTES", max_frame_bytes, len(audio) * 3 // 4)
             return
         data = base64.b64decode(audio)

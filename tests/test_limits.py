@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from bolna.helpers.limits import LIMIT_EXCEEDED, limit, log_limit_exceeded
+from bolna.helpers.limits import LIMIT_EXCEEDED, describe_bytes, limit, log_limit_exceeded
 
 
 def test_the_default_holds_without_an_override():
@@ -29,6 +29,17 @@ def test_an_override_keeps_the_type_of_the_default(monkeypatch):
 def test_an_override_that_is_not_a_positive_number_is_ignored(monkeypatch, value):
     monkeypatch.setenv("BOLNA_EXAMPLE_BYTES", value)
     assert limit("EXAMPLE_BYTES", 10) == 10
+
+
+@pytest.mark.parametrize("value", ["0.5", "1.9", "1e-5"])
+def test_a_fraction_is_ignored_for_a_whole_number_limit(monkeypatch, value):
+    monkeypatch.setenv("BOLNA_EXAMPLE_BYTES", value)
+    assert limit("EXAMPLE_BYTES", 10) == 10
+
+
+def test_a_byte_limit_reads_in_mebibytes_only_when_whole():
+    assert describe_bytes(2 * 1024 * 1024) == "2 MiB"
+    assert describe_bytes(500_000) == "500,000 bytes"
 
 
 def test_every_refusal_logs_the_shared_prefix_with_the_limit_and_the_size(caplog):
