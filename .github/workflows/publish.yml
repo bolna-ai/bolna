@@ -38,17 +38,25 @@ jobs:
             exit 0
           fi
           VERSION=$(grep -oP '(?<=__version__ = ")[^"]+' bolna/__init__.py)
-          LATEST_TAG=$(git tag --merged HEAD | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
-          LATEST_TAG=${LATEST_TAG:-0.0.0}
-          HIGHEST=$(printf '%s\n%s\n' "$VERSION" "$LATEST_TAG" | sort -V | tail -1)
+          # The latest release comes from PyPI, not from tags: anyone who can push can push a tag.
+          LATEST=$(curl -fsS --retry 3 https://pypi.org/pypi/bolna/json | python -c '
+          import json, re, sys
+          releases = [v for v in json.load(sys.stdin)["releases"] if re.fullmatch(r"\d+\.\d+\.\d+", v)]
+          print(max(releases, key=lambda v: tuple(map(int, v.split(".")))))')
+          HIGHEST=$(printf '%s\n%s\n' "$VERSION" "$LATEST" | sort -V | tail -1)
           # The version in the repo is bumped by hand for a minor or major release. Every other
-          # untagged commit is released as the next patch after the latest tag.
-          if [ "$VERSION" != "$HIGHEST" ] || [ "$VERSION" = "$LATEST_TAG" ]; then
-            IFS='.' read -r MAJOR MINOR PATCH <<<"$LATEST_TAG"
+          # untagged commit is released as the next patch after the latest release.
+          if [ "$VERSION" != "$HIGHEST" ] || [ "$VERSION" = "$LATEST" ]; then
+            IFS='.' read -r MAJOR MINOR PATCH <<<"$LATEST"
             VERSION="$MAJOR.$MINOR.$((PATCH + 1))"
-            sed -i "s/^__version__ = \".*\"/__version__ = \"$VERSION\"/" bolna/__init__.py
-            sed -i "s/^version = \".*\"/version = \"$VERSION\"/" pyproject.toml
           fi
+          # A tag can already hold the number, left by a failed upload or ahead of PyPI's index.
+          while git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; do
+            IFS='.' read -r MAJOR MINOR PATCH <<<"$VERSION"
+            VERSION="$MAJOR.$MINOR.$((PATCH + 1))"
+          done
+          sed -i "s/^__version__ = \".*\"/__version__ = \"$VERSION\"/" bolna/__init__.py
+          sed -i "s/^version = \".*\"/version = \"$VERSION\"/" pyproject.toml
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "publish=true" >> "$GITHUB_OUTPUT"
 
