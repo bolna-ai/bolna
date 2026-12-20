@@ -78,6 +78,8 @@ The setup consists of four containers:
 3. `ngrok`: for tunneling. One will need to add the `authtoken` to `ngrok-config.yml`
 4. `redis`: for persisting agents & prompt data
 
+The example is for local use. Every request needs the `LOCAL_SETUP_API_KEY` from `.env`; see [local_setup/README.md](local_setup/README.md#for-local-use-only) for what the ngrok tunnel exposes.
+
 ### Quick Start
 
 The easiest way to get started is to use the provided script:
