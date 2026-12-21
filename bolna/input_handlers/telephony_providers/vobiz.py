@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from urllib.parse import quote
 import requests
 from requests.auth import HTTPBasicAuth
 from dotenv import load_dotenv
@@ -58,7 +59,7 @@ class VobizInputHandler(TelephonyInputHandler):
             api_secret = self.auth_credentials.get("auth_token") or os.getenv("VOBIZ_API_SECRET")
 
             if api_key and call_uuid:
-                url = f"https://api.vobiz.ai/api/v1/Account/{api_key}/Call/{call_uuid}/"
+                url = f"https://api.vobiz.ai/api/v1/Account/{api_key}/Call/{quote(call_uuid, safe='')}/"
                 auth = None
                 if api_key and api_secret:
                     auth = HTTPBasicAuth(api_key, api_secret)

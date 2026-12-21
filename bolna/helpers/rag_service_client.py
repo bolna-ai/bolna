@@ -183,7 +183,7 @@ class RAGServiceClient:
             return RAGResponse(contexts=[], total_results=0, processing_time=0.0)
 
         self.logger.info(
-            f"RAG query started | query_id: {query_id} | collections: {collections} | query: '{query_preview}' | max_results: {max_results}"
+            f"RAG query started | query_id: {query_id} | collections: {collections} | query: {query_preview!r} | max_results: {max_results}"
         )
 
         # Track client-side timing (includes network latency)

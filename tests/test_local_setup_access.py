@@ -4,7 +4,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
+from xml.etree import ElementTree
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ TUNNEL_HEADERS = {"host": PUBLIC_HOST, "x-forwarded-proto": "https"}
 BOLNA_HOST = "wss://bolna.ngrok-free.app"
 AGENT_ID = "00000000-0000-0000-0000-000000000001"
 OTHER_AGENT_ID = "00000000-0000-0000-0000-000000000002"
+RESERVED_CHARACTERS_AGENT_ID = "agent/1?a=<b>&c"
 CALLBACK_PARAMS = {"CallSid": "CA00000000000000000000000000000001", "From": "+15550000001", "CallerZip": ""}
 LOCAL_MODULES = ("local_auth", "twilio_api_server", "plivo_api_server", "quickstart_server")
 
@@ -157,6 +159,40 @@ async def test_plivo_connect_answers_only_a_request_plivo_signed_for_the_tunnel_
     assert signed.status_code == 200
     assert f"{BOLNA_HOST}/chat/v1/{AGENT_ID}/" in signed.text
     assert (altered.status_code, unsigned.status_code) == (403, 403)
+
+
+async def test_twilio_connect_keeps_the_agent_id_one_segment_of_the_stream_url(local_setup):
+    module, auth = local_setup["twilio_api_server"], local_setup["local_auth"]
+    path = f"/twilio_connect?{urlencode({'bolna_host': BOLNA_HOST, 'agent_id': RESERVED_CHARACTERS_AGENT_ID})}"
+    signature = RequestValidator(AUTH_TOKEN).compute_signature(f"https://{PUBLIC_HOST}{path}", CALLBACK_PARAMS)
+
+    async with _client(module.app) as client:
+        response = await client.post(
+            path, data=CALLBACK_PARAMS, headers={**TUNNEL_HEADERS, "X-Twilio-Signature": signature}
+        )
+
+    stream_url = ElementTree.fromstring(response.content).find("Connect/Stream").get("url")
+    agent_path, _, token = stream_url.rpartition("/")
+    assert agent_path == f"{BOLNA_HOST}/chat/v1/{quote(RESERVED_CHARACTERS_AGENT_ID, safe='')}"
+    assert auth.is_stream_token(RESERVED_CHARACTERS_AGENT_ID, token)
+
+
+async def test_plivo_connect_keeps_the_agent_id_one_segment_of_the_stream_url(local_setup):
+    module, auth = local_setup["plivo_api_server"], local_setup["local_auth"]
+    path = f"/plivo_connect?{urlencode({'bolna_host': BOLNA_HOST, 'agent_id': RESERVED_CHARACTERS_AGENT_ID})}"
+    nonce = "12345678901234567890"
+    signed_url = construct_post_url(f"https://{PUBLIC_HOST}{path}", dict(CALLBACK_PARAMS)).decode()
+    signature = get_signature_v3(AUTH_TOKEN.encode(), signed_url, nonce.encode()).decode()
+    headers = {**TUNNEL_HEADERS, "X-Plivo-Signature-V3": signature, "X-Plivo-Signature-V3-Nonce": nonce}
+
+    async with _client(module.app) as client:
+        response = await client.post(path, data=CALLBACK_PARAMS, headers=headers)
+
+    [stream] = ElementTree.fromstring(response.text)
+    agent_path, _, token = stream.text.rpartition("/")
+    assert stream.tag == "Stream"
+    assert agent_path == f"{BOLNA_HOST}/chat/v1/{quote(RESERVED_CHARACTERS_AGENT_ID, safe='')}"
+    assert auth.is_stream_token(RESERVED_CHARACTERS_AGENT_ID, token)
 
 
 async def test_the_agent_routes_need_the_api_key(local_setup):
