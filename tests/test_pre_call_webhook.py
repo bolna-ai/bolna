@@ -420,6 +420,8 @@ def _make_transfer_post_self():
     me._is_trunk_call = types.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
     me._transfer_unsettled = TaskManager._transfer_unsettled
+    me.kwargs = {"api_tools": {"tools_params": {"transfer_call": {}}}}
+    me._transfer_arguments = types.MethodType(TaskManager._transfer_arguments, me)
     return me
 
 
@@ -507,7 +509,7 @@ def test_build_call_context_has_common_fields_only():
     assert "call_sid" not in ctx  # excluded from customer call-event webhooks
 
 
-def _make_transfer_self(tool_conf):
+def _make_transfer_self(tool_conf, declared=("reason",)):
     """Minimal stand-in for driving __execute_function_call down the transfer_call
     branch (default io_provider = self-contained mock path that returns without aiohttp)."""
     inp = MagicMock()
@@ -518,7 +520,20 @@ def _make_transfer_self(tool_conf):
         turn_based_conversation=False,
         run_id="exec-123",
         has_transfer=False,
-        kwargs={"api_tools": {"tools_params": {"transfer_call": tool_conf}}},
+        kwargs={
+            "api_tools": {
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "transfer_call",
+                            "parameters": {"properties": dict.fromkeys(declared, {})},
+                        },
+                    }
+                ],
+                "tools_params": {"transfer_call": tool_conf},
+            }
+        },
         fire_pre_call_webhook=MagicMock(),
         context_data={"recipient_data": {"from_number": "+15551112222"}},
         tools={"input": inp, "output": out},
@@ -537,10 +552,12 @@ def _make_transfer_self(tool_conf):
     me._execute_transfer_call_webhook = types.MethodType(TaskManager._execute_transfer_call_webhook, me)
     me._is_trunk_call = types.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
+    me._transfer_arguments = types.MethodType(TaskManager._transfer_arguments, me)
+    me._transfer_webhook_arguments = types.MethodType(TaskManager._transfer_webhook_arguments, me)
     return me
 
 
-async def _drive_transfer(me):
+async def _drive_transfer(me, arguments=None):
     with (
         patch("bolna.agent_manager.task_manager.asyncio.sleep", new=AsyncMock()),
         patch("bolna.agent_manager.task_manager.convert_to_request_log"),
@@ -559,7 +576,7 @@ async def _drive_transfer(me):
             "transfer_call",  # called_fun
             model_response=[{"x": 1}],
             tool_call_id="tc-1",
-            arguments={"reason": "billing question"},
+            arguments=arguments or {"reason": "billing question"},
             textual_response=None,
         )
 
@@ -583,6 +600,18 @@ async def test_transfer_call_fires_pre_call_webhook_when_configured():
     assert args[2].get("call_transfer_number") == "+15559998888"
 
 
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [(("reason",), "+15559998888"), (("reason", "call_transfer_number"), "+15550000000")],
+    ids=["fixed_number", "model_picks"],
+)
+async def test_pre_call_webhook_names_the_number_the_transfer_dials(declared, expected):
+    me = _make_transfer_self({"pre_call_webhook_url": "https://hook.example/notify"}, declared)
+    await _drive_transfer(me, {"reason": "billing question", "call_transfer_number": "+15550000000"})
+
+    assert me.fire_pre_call_webhook.call_args.args[2]["call_transfer_number"] == expected
+
+
 async def test_transfer_call_skips_pre_call_webhook_when_no_url():
     """No pre_call_webhook_url on the transfer tool -> no webhook fired."""
     me = _make_transfer_self({"pre_call_webhook_param": {"note": "x"}})  # param but no URL
@@ -594,7 +623,7 @@ def test_transfer_branch_fires_before_transfer_post():
     """Source guard: the transfer_call branch must call fire_pre_call_webhook before it
     hands off to the webhook POST, so the webhook genuinely precedes the transfer."""
     src = inspect.getsource(TaskManager._TaskManager__execute_function_call)
-    transfer_idx = src.index('if called_fun.startswith("transfer_call")')
+    transfer_idx = src.index("if called_fun.startswith(TRANSFER_CALL_FUNCTION_PREFIX)")
     fire_idx = src.index("fire_pre_call_webhook", transfer_idx)
     handoff_idx = src.index("_execute_transfer_call_webhook", transfer_idx)
     assert transfer_idx < fire_idx < handoff_idx, "pre-call webhook must fire before the transfer POST"

@@ -5,6 +5,7 @@ import types as pytypes
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from google.genai import types
 
 from bolna.agent_manager.task_manager import TaskManager
@@ -223,11 +224,22 @@ def _transfer_self():
     me._extract_api_call_runtime_args = TaskManager._extract_api_call_runtime_args
     me._is_trunk_call = pytypes.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = pytypes.MethodType(TaskManager._transfer_provider, me)
+    me._transfer_arguments = pytypes.MethodType(TaskManager._transfer_arguments, me)
     return me
 
 
-async def _transfer_payload(arguments):
+def _transfer_tool(*declared):
+    """A transfer tool's definition as the engine receives it, offering the model these parameters."""
+    properties = {name: {"type": "string"} for name in declared}
+    return {
+        "type": "function",
+        "function": {"name": "transfer_call", "parameters": {"type": "object", "properties": properties}},
+    }
+
+
+async def _transfer_payload(arguments, tools=(_transfer_tool("reason"),)):
     me = _transfer_self()
+    me.kwargs = {"api_tools": {"tools": list(tools), "tools_params": {"transfer_call": {}}}}
     with (
         patch("bolna.agent_manager.task_manager.asyncio.sleep", new=AsyncMock()),
         patch("bolna.agent_manager.task_manager.convert_to_request_log"),
@@ -261,6 +273,27 @@ async def test_a_transfer_keeps_the_calls_own_identity():
     assert payload["call_transfer_number"] == "+15559998888"
 
 
-async def test_a_transfer_goes_to_the_number_the_model_picks():
-    payload = await _transfer_payload({"call_transfer_number": "+15557776666"})
+async def test_a_transfer_goes_to_the_number_the_model_picks_when_the_tool_offers_it():
+    payload = await _transfer_payload(
+        {"call_transfer_number": "+15557776666"}, [_transfer_tool("reason", "call_transfer_number")]
+    )
     assert payload["call_transfer_number"] == "+15557776666"
+
+
+async def test_a_transfer_with_a_fixed_number_ignores_a_number_the_model_passes():
+    payload = await _transfer_payload({"reason": "billing", "call_transfer_number": "+15557776666"})
+    assert (payload["reason"], payload["call_transfer_number"]) == ("billing", "+15559998888")
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [_transfer_tool("call_transfer_number")],
+        json.dumps([_transfer_tool("call_transfer_number")]),
+        [{"name": "transfer_call", "parameters": {"properties": {"call_transfer_number": {"type": "string"}}}}],
+    ],
+    ids=["function_shape", "json_string", "flat_shape"],
+)
+def test_declared_parameters_reads_every_shape_a_tool_list_comes_in(tools):
+    assert fch.declared_parameters(tools, "transfer_call") == {"call_transfer_number"}
+    assert fch.declared_parameters(tools, "another_tool") == set()

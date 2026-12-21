@@ -1111,6 +1111,33 @@ class TestToolDispatch:
         assert message["data"] == b"\x00"
         assert message["meta_info"]["end_of_synthesizer_stream"] is True
 
+    @pytest.mark.parametrize(
+        ("declared", "expected"),
+        [(("reason",), "+15550000002"), (("reason", "call_transfer_number"), "+15550000001")],
+        ids=["fixed_number", "model_picks"],
+    )
+    async def test_transfer_pre_call_webhook_names_the_number_the_transfer_dials(self, declared, expected):
+        tm = make_tm()
+        tm.kwargs["api_tools"]["tools"] = [
+            {
+                "type": "function",
+                "function": {"name": "transfer_call", "parameters": {"properties": dict.fromkeys(declared, {})}},
+            }
+        ]
+        tm.fire_pre_call_webhook = MagicMock()
+        tm.language = "en"
+        tm.tools["s2s"].can_prompt_during_tool_call = False
+        params = {
+            "pre_call_webhook_url": "https://hook.example/notify",
+            "param": {"call_transfer_number": "+15550000002"},
+        }
+
+        await tm._s2s_before_tool_request(
+            "transfer_call", {"reason": "x", "call_transfer_number": "+15550000001"}, params, {}
+        )
+
+        assert tm.fire_pre_call_webhook.call_args.args[2]["call_transfer_number"] == expected
+
     async def test_transfer_call_reuses_the_shared_webhook_path(self):
         tm = make_tm(tools_params={"transfer_call": {"url": "https://hook.example/transfer"}})
         tm._execute_transfer_call_webhook = AsyncMock()

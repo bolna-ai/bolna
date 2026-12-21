@@ -130,6 +130,15 @@ def resolve_tool_name(name, tools_params):
     return resolved
 
 
+def declared_parameters(tools, name):
+    """The argument names the named tool's schema offers the model."""
+    for tool in json.loads(tools) if isinstance(tools, str) else tools or []:
+        spec = tool.get("function", tool) if isinstance(tool, dict) else {}
+        if spec.get("name") == name:
+            return set((spec.get("parameters") or {}).get("properties") or {})
+    return set()
+
+
 def record_unresolved_tool_call(name, meta_info, model):
     """Log a dropped tool call that names no configured tool and record it as a non-fatal LLM error."""
     logger.warning(f"Model called tool {name!r}, which matches no configured tool; dropping the call")

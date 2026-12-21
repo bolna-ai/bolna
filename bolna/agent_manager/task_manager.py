@@ -52,6 +52,7 @@ from bolna.constants import (
     NON_EVIDENCE_MARK_TYPES,
     SWITCH_LANGUAGE_TOOL_DEFINITION,
     END_CALL_FUNCTION_PREFIX,
+    TRANSFER_CALL_FUNCTION_PREFIX,
     END_CALL_TOOL_DEFINITION,
     HANGUP_AFTER_REPLY,
     NODE_LLM_MODEL,
@@ -73,6 +74,7 @@ from bolna.constants import (
 from bolna.helpers.function_calling_helpers import (
     ResponseTooLarge,
     SSRFError,
+    declared_parameters,
     outbound_connector,
     redacted_url,
     resolve_tool_name,
@@ -4491,7 +4493,7 @@ class TaskManager(BaseManager):
             self.__arm_end_call_teardown()
             return
 
-        if called_fun.startswith("transfer_call"):
+        if called_fun.startswith(TRANSFER_CALL_FUNCTION_PREFIX):
             # A transfer hands the call off at the telephony layer, but the bot's media
             # leg can stay connected (e.g. VoBiz redirect). The caller often keeps talking
             # ("hello?") while the transfer connects, producing fresh LLM turns that re-emit
@@ -4564,18 +4566,10 @@ class TaskManager(BaseManager):
             tool_conf = self.kwargs.get("api_tools", {}).get("tools_params", {}).get(called_fun, {})
             transfer_pre_call_webhook_url = tool_conf.get("pre_call_webhook_url")
             if transfer_pre_call_webhook_url:
-                # call_transfer_number is config, not an LLM arg — inject it for the template.
-                webhook_resp = dict(arguments)
-                try:
-                    transfer_param = json.loads(param) if isinstance(param, str) else (param or {})
-                    if transfer_param.get("call_transfer_number"):
-                        webhook_resp.setdefault("call_transfer_number", transfer_param["call_transfer_number"])
-                except Exception as exc:
-                    logger.warning(f"could not extract call_transfer_number for pre_call_webhook: {exc}")
                 self.fire_pre_call_webhook(
                     transfer_pre_call_webhook_url,
                     called_fun,
-                    webhook_resp,
+                    self._transfer_webhook_arguments(called_fun, arguments, param),
                     meta_info,
                     tool_conf.get("pre_call_webhook_param"),
                     tool_call_id=resp.get("tool_call_id", ""),
@@ -4934,7 +4928,7 @@ class TaskManager(BaseManager):
         )
         self.check_if_user_online = self.conversation_config.get("check_if_user_online", True)
 
-        if not called_fun.startswith("transfer_call"):
+        if not called_fun.startswith(TRANSFER_CALL_FUNCTION_PREFIX):
             should_bypass_synth = meta_info.get("bypass_synth", False)
         followup_meta_info = self._spawn_followup_meta_info(meta_info)
         await self.generate_followup(
@@ -5943,6 +5937,27 @@ class TaskManager(BaseManager):
             return False
         return isinstance(parsed, dict) and parsed.get("unsettled") is True
 
+    def _transfer_arguments(self, called_fun, arguments):
+        """The model's transfer arguments, keeping a number only when the tool's schema offers the model one."""
+        arguments = dict(arguments)
+        if "call_transfer_number" not in declared_parameters(
+            (self.kwargs.get("api_tools") or {}).get("tools"), called_fun
+        ):
+            arguments.pop("call_transfer_number", None)
+        return arguments
+
+    def _transfer_webhook_arguments(self, called_fun, arguments, param):
+        """A transfer's arguments for its pre-call webhook, naming the number the transfer dials."""
+        webhook_arguments = self._transfer_arguments(called_fun, arguments)
+        try:
+            configured = (json.loads(param) if isinstance(param, str) else (param or {})).get("call_transfer_number")
+        except Exception as exc:
+            logger.warning(f"could not extract call_transfer_number for pre_call_webhook: {exc}")
+            configured = None
+        if configured and not webhook_arguments.get("call_transfer_number"):
+            webhook_arguments["call_transfer_number"] = configured
+        return webhook_arguments
+
     async def _execute_transfer_call_webhook(self, called_fun, url, param, resp, meta_info):
         """POST the transfer payload to the telephony webhook and record transfer_start/end.
 
@@ -5987,10 +6002,11 @@ class TaskManager(BaseManager):
 
         if param is not None:
             logger.info(f"Gotten response {resp}")
-            # The call's own fields stand over an argument of the same name. The number is the model's to pick.
-            payload = {**resp, **payload}
-            if resp.get("call_transfer_number"):
-                payload["call_transfer_number"] = resp["call_transfer_number"]
+            arguments = self._transfer_arguments(called_fun, resp)
+            # The call's own fields stand over an argument of the same name.
+            payload = {**arguments, **payload}
+            if arguments.get("call_transfer_number"):
+                payload["call_transfer_number"] = arguments["call_transfer_number"]
 
         self.transfer_call_events.append(
             {
@@ -10797,7 +10813,7 @@ class TaskManager(BaseManager):
                     ),
                 }
             )
-        elif tool_name.startswith("transfer_call"):
+        elif tool_name.startswith(TRANSFER_CALL_FUNCTION_PREFIX):
             if self.has_transfer:
                 result = json.dumps({"status": "success", "message": "Transfer already in progress; wait silently."})
             else:
@@ -10881,6 +10897,8 @@ class TaskManager(BaseManager):
         """Pre-call webhook and filler, the same two things the llm path does before a tool."""
         webhook_url = params.get("pre_call_webhook_url")
         if webhook_url:
+            if tool_name.startswith(TRANSFER_CALL_FUNCTION_PREFIX):
+                args = self._transfer_webhook_arguments(tool_name, args, params.get("param"))
             self.fire_pre_call_webhook(webhook_url, tool_name, args, meta_info, params.get("pre_call_webhook_param"))
         # Without this the caller hears dead air for as long as the tool takes, and the
         # are-you-still-there watchdog fires into the gap.
