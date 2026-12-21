@@ -1145,3 +1145,120 @@ class TestGeminiToolSchema:
         params = self._params(make_gemini(tools=[tool])._build_setup()["tools"][0]["functionDeclarations"])
         assert params["required"] == ["order_id"]
         assert params["properties"]["order_id"] == {"type": "string", "description": "the order"}
+
+
+class TestConnectSocketLifecycle:
+    """A WebSocket opened during connect/reconnect must be closed if handshake/setup fails, is cancelled,
+    or races with disconnect()."""
+
+    async def test_openai_connect_closes_socket_when_handshake_rejected(self, monkeypatch):
+        ws = FakeWS([{"type": "error", "error": {"message": "bad key"}}])
+        monkeypatch.setattr("bolna.s2s.openai_realtime_s2s.websockets.connect", AsyncMock(return_value=ws))
+        provider = make_openai()
+
+        with pytest.raises(ConnectionError, match="handshake failed"):
+            await provider.connect()
+
+        assert ws.closed
+        assert provider._ws is None
+
+    async def test_openai_connect_closes_socket_when_session_update_rejected(self, monkeypatch):
+        ws = FakeWS(
+            [
+                {"type": "session.created"},
+                {"type": "error", "error": {"message": "bad param", "code": "invalid_request_error"}},
+            ]
+        )
+        monkeypatch.setattr("bolna.s2s.openai_realtime_s2s.websockets.connect", AsyncMock(return_value=ws))
+        provider = make_openai()
+
+        with pytest.raises(ConnectionError, match="rejected session.update"):
+            await provider.connect()
+
+        assert ws.closed
+        assert provider._ws is None
+
+    async def test_openai_connect_closes_socket_when_cancelled(self, monkeypatch):
+        entered = asyncio.Event()
+
+        class HangingWS(FakeWS):
+            async def recv(self):
+                entered.set()
+                await asyncio.Event().wait()
+
+        ws = HangingWS()
+        monkeypatch.setattr("bolna.s2s.openai_realtime_s2s.websockets.connect", AsyncMock(return_value=ws))
+        provider = make_openai()
+
+        task = asyncio.create_task(provider.connect())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert ws.closed
+        assert provider._ws is None
+
+    async def test_openai_reconnect_closes_socket_if_disconnected_mid_connect(self, monkeypatch):
+        provider = make_openai()
+
+        class DisconnectingWS(FakeWS):
+            async def recv(self):
+                provider._closed = True
+                return await super().recv()
+
+        ws = DisconnectingWS([{"type": "session.created"}, {"type": "session.updated"}])
+        monkeypatch.setattr("bolna.s2s.openai_realtime_s2s.websockets.connect", AsyncMock(return_value=ws))
+
+        await provider._reconnect()
+
+        assert ws.closed
+        assert provider._ws is None
+
+    async def test_gemini_open_session_closes_socket_when_setup_rejected(self, monkeypatch):
+        ws = FakeWS([{"error": {"message": "bad setup"}}])
+        monkeypatch.setattr("bolna.s2s.gemini_live_s2s.websockets.connect", AsyncMock(return_value=ws))
+        provider = make_gemini()
+
+        with pytest.raises(ConnectionError, match="setup failed"):
+            await provider.connect()
+
+        assert ws.closed
+        assert provider._ws is None
+
+    async def test_gemini_open_session_closes_socket_when_cancelled(self, monkeypatch):
+        entered = asyncio.Event()
+
+        class HangingWS(FakeWS):
+            async def recv(self):
+                entered.set()
+                await asyncio.Event().wait()
+
+        ws = HangingWS()
+        monkeypatch.setattr("bolna.s2s.gemini_live_s2s.websockets.connect", AsyncMock(return_value=ws))
+        provider = make_gemini()
+
+        task = asyncio.create_task(provider.connect())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert ws.closed
+        assert provider._ws is None
+
+    async def test_gemini_resume_closes_socket_if_disconnected_mid_connect(self, monkeypatch):
+        provider = make_gemini()
+
+        class DisconnectingWS(FakeWS):
+            async def recv(self):
+                provider._closed = True
+                return await super().recv()
+
+        ws = DisconnectingWS([{"setupComplete": {}}])
+        monkeypatch.setattr("bolna.s2s.gemini_live_s2s.websockets.connect", AsyncMock(return_value=ws))
+
+        await provider._resume_session()
+
+        assert ws.closed
+        assert provider._ws is None
