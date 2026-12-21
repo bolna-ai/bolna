@@ -352,7 +352,9 @@ class DefaultInputHandler:
         elif message["type"] == "init":
             logger.info(f"Received init event")
             if self.observable_variables.get("init_event_observable") is not None:
-                self.observable_variables.get("init_event_observable").value = message.get("meta_data", None)
+                # The observable starts at None and only notifies on a change, so an init without
+                # meta_data would never reach the task manager and the welcome would never play.
+                self.observable_variables.get("init_event_observable").value = message.get("meta_data") or {}
 
         else:
             return {"message": "Other modalities not implemented yet"}
