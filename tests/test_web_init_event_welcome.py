@@ -104,3 +104,10 @@ async def test_a_second_init_never_reaches_task_manager():
     await handler.process_message({"type": "init", "meta_data": {"context_data": {"name": "Ravi"}}})
     await asyncio.sleep(0)
     assert seen == [{"context_data": {"name": "Asha"}}]
+
+
+@pytest.mark.asyncio
+async def test_init_adds_new_variables_but_keeps_the_calls_own():
+    tm = make_task_manager({"recipient_data": {"name": "Asha", "plan": "gold"}}, {"system_prompt": "x"})
+    await run_init(tm, {"context_data": {"name": "Ravi", "call_sid": "CA-made-up", "city": "Pune"}})
+    assert tm.context_data["recipient_data"] == {"name": "Asha", "plan": "gold", "city": "Pune"}

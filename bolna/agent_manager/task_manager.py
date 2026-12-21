@@ -147,6 +147,7 @@ from bolna.helpers.chat_language import (
 from bolna.transcriber.transcriber_pool import TranscriberPool
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 from bolna.helpers.utils import (
+    SERVER_OWNED_CALL_IDENTIFIERS,
     spoken_word_count,
     word_tokens,
     structure_system_prompt,
@@ -10164,6 +10165,14 @@ class TaskManager(BaseManager):
         except Exception as e:
             logger.error(f"Exception in __first_message {str(e)}")
 
+    def _init_variables(self, init_context):
+        """The init's variables the call does not already have; it never sets a call id."""
+        kept = self.context_data["recipient_data"].keys() | SERVER_OWNED_CALL_IDENTIFIERS | {"execution_id"}
+        ignored = sorted(name for name in init_context if name in kept)
+        if ignored:
+            logger.warning(f"Ignoring init variables the call already has: {ignored}")
+        return {name: value for name, value in init_context.items() if name not in kept}
+
     async def handle_init_event(self, init_meta_data):
         """
         This function is used to handle the init event which we get from the client side in the case of web calling.
@@ -10183,7 +10192,10 @@ class TaskManager(BaseManager):
             if not isinstance(self.context_data.get("recipient_data"), dict):
                 self.context_data["recipient_data"] = {}
             if isinstance(init_context, dict):
-                self.context_data["recipient_data"].update(init_context)
+                self.context_data["recipient_data"] = {
+                    **self._init_variables(init_context),
+                    **self.context_data["recipient_data"],
+                }
             logger.info(f"Context data updated - {self.context_data}")
 
             # A graph agent has no system_prompt in its prompts.
