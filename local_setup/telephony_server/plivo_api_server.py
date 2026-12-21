@@ -1,5 +1,6 @@
 import os
 from urllib.parse import parse_qsl, urlencode
+from xml.sax.saxutils import escape
 
 import plivo
 import requests
@@ -8,7 +9,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from plivo.utils import validate_v3_signature
 
-from local_auth import public_base_url, require_api_key, stream_token
+from local_auth import public_base_url, require_api_key, stream_url
 
 app = FastAPI()
 load_dotenv()
@@ -94,13 +95,13 @@ async def plivo_connect(request: Request, bolna_host: str = Query(...), agent_id
         raise HTTPException(status_code=403, detail="Request is not signed by Plivo")
 
     try:
-        bolna_websocket_url = f"{bolna_host}/chat/v1/{agent_id}/{stream_token(agent_id)}"
+        bolna_websocket_url = stream_url(bolna_host, agent_id)
 
         response = """
         <Response>
             <Stream bidirectional="true" keepCallAlive="true">{}</Stream>
         </Response>
-        """.format(bolna_websocket_url)
+        """.format(escape(bolna_websocket_url))
 
         return PlainTextResponse(str(response), status_code=200, media_type="text/xml")
 

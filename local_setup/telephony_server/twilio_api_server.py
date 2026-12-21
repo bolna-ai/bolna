@@ -9,7 +9,7 @@ from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 from twilio.twiml.voice_response import Connect, VoiceResponse
 
-from local_auth import public_base_url, require_api_key, stream_token
+from local_auth import public_base_url, require_api_key, stream_url
 
 app = FastAPI()
 load_dotenv()
@@ -93,7 +93,7 @@ async def twilio_connect(request: Request, bolna_host: str = Query(...), agent_i
         response = VoiceResponse()
 
         connect = Connect()
-        bolna_websocket_url = f"{bolna_host}/chat/v1/{agent_id}/{stream_token(agent_id)}"
+        bolna_websocket_url = stream_url(bolna_host, agent_id)
         connect.stream(url=bolna_websocket_url)
         print(f"websocket connection done to {bolna_host}/chat/v1/{agent_id}")
         response.append(connect)
