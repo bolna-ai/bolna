@@ -34,7 +34,7 @@ async def _call_tool(monkeypatch, port):
 
 
 async def test_a_tool_response_past_the_cap_reaches_the_model_as_an_error(monkeypatch, local_http_server):
-    monkeypatch.setattr(fch, "MAX_RESPONSE_BYTES", 1)
+    monkeypatch.setenv("BOLNA_MAX_RESPONSE_BYTES", "1")
 
     result = await _call_tool(monkeypatch, local_http_server[0])
 
@@ -43,7 +43,7 @@ async def test_a_tool_response_past_the_cap_reaches_the_model_as_an_error(monkey
 
 
 async def test_a_tool_response_at_the_cap_comes_back_whole(monkeypatch, local_http_server):
-    monkeypatch.setattr(fch, "MAX_RESPONSE_BYTES", 2)
+    monkeypatch.setenv("BOLNA_MAX_RESPONSE_BYTES", "2")
 
     result = await _call_tool(monkeypatch, local_http_server[0])
 
@@ -52,7 +52,7 @@ async def test_a_tool_response_at_the_cap_comes_back_whole(monkeypatch, local_ht
 
 
 async def test_a_compressed_tool_response_is_counted_expanded(monkeypatch, compressed_body_server):
-    monkeypatch.setattr(fch, "MAX_RESPONSE_BYTES", 1024)
+    monkeypatch.setenv("BOLNA_MAX_RESPONSE_BYTES", "1024")
 
     result = await _call_tool(monkeypatch, compressed_body_server)
 
