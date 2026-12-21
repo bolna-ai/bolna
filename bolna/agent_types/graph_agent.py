@@ -697,6 +697,15 @@ class GraphAgent(BaseAgent):
             schema["enum"] = list(spec["allowed_values"])
         return schema
 
+    @staticmethod
+    def _declared_edge_params(edge: dict, arguments: dict) -> dict:
+        """The routing call's arguments that the edge declares; the call's variables take no others."""
+        declared = edge.get("parameters") or {}
+        undeclared = sorted(name for name in arguments if name not in declared)
+        if undeclared:
+            logger.warning(f"Dropping routing arguments the edge does not declare: {undeclared}")
+        return {name: value for name, value in arguments.items() if name in declared}
+
     def _build_transition_tools_for_edges(self, edges: list, allow_stay: bool = True) -> list:
         """allow_stay=False omits stay_on_current_node so the model must pick a real edge."""
         tools = []
@@ -1368,7 +1377,7 @@ class GraphAgent(BaseAgent):
             if edge:
                 return (
                     edge["to_node_id"],
-                    function_args,
+                    self._declared_edge_params(edge, function_args),
                     latency_ms,
                     messages,
                     tools,
