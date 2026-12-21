@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import errno
 import ipaddress
 import json
@@ -16,9 +17,12 @@ from bolna.helpers.limits import MAX_RESPONSE_BYTES, describe_bytes
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.enums import LogComponent, LogDirection
-from bolna.helpers.utils import convert_to_request_log, format_error_message
+from bolna.helpers.utils import SERVER_OWNED_CALL_IDENTIFIERS, convert_to_request_log, format_error_message
 
 logger = configure_logger(__name__)
+
+# Ids the server holds for every call; a tool request gets the call's own, never the model's.
+CALL_ID_ARGUMENTS = ("execution_id", *sorted(SERVER_OWNED_CALL_IDENTIFIERS))
 
 ALLOWED_URL_SCHEMES = ("http", "https")
 
@@ -142,6 +146,39 @@ def dispatchable_tool_names(tools, tools_params):
     specs = (tool.get("function", tool) for tool in tools or [] if isinstance(tool, dict))
     offered = {resolve_tool_name(spec.get("name"), tools_params) for spec in specs if isinstance(spec, dict)}
     return offered & (tools_params or {}).keys()
+
+
+def with_own_call_ids(arguments, param, own_id):
+    """The model's arguments with each call id they or the tool's request name set to `own_id(name)`, or ""."""
+    request = str(param)
+    named = [name for name in CALL_ID_ARGUMENTS if name in arguments or name in request]
+    if not named:
+        return arguments
+    own = {name: own_id(name) or "" for name in named}
+    replaced = sorted(name for name in named if name in arguments and arguments[name] != own[name])
+    if replaced:
+        logger.warning(f"Replacing call ids the model wrote with the call's own: {replaced}")
+    return {**arguments, **own}
+
+
+def strip_server_owned_ids(tools):
+    """Drop server-owned ids (call_sid/stream_sid) from each tool schema so the model can't echo them."""
+    cleaned = []
+    for tool in tools:
+        spec = tool.get("function", tool) if isinstance(tool, dict) else None
+        params = spec.get("parameters") if isinstance(spec, dict) else None
+        props = params.get("properties") if isinstance(params, dict) else None
+        if not isinstance(props, dict) or not SERVER_OWNED_CALL_IDENTIFIERS & props.keys():
+            cleaned.append(tool)
+            continue
+        tool = copy.deepcopy(tool)
+        params = tool.get("function", tool)["parameters"]
+        for key in SERVER_OWNED_CALL_IDENTIFIERS:
+            params["properties"].pop(key, None)
+            if isinstance(params.get("required"), list) and key in params["required"]:
+                params["required"].remove(key)
+        cleaned.append(tool)
+    return cleaned
 
 
 def record_unresolved_tool_call(name, meta_info, model):

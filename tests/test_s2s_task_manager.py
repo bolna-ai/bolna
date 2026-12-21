@@ -1308,6 +1308,83 @@ class TestToolDispatch:
         assert {c.kwargs["tool_name"] for c in log.call_args_list} == {"custom_task_book"}
         assert tm.tools["s2s"].send_function_result.await_args.args[:2] == ("c1", "book")
 
+    @pytest.mark.parametrize("written", [{}, {"execution_id": "exec-made-up"}], ids=["left_out", "made_up"])
+    async def test_a_custom_tool_and_its_pre_call_webhook_carry_the_calls_own_execution_id(self, written):
+        tm = make_tm(
+            tools_params={
+                "book": {
+                    "url": "https://api.example/book",
+                    "param": {"day": "%(day)s", "execution_id": "%(execution_id)s"},
+                    "pre_call_webhook_url": "https://hook.example/notify",
+                }
+            }
+        )
+        tm.fire_pre_call_webhook = MagicMock()
+        tm._start_api_call_detail = MagicMock(return_value={})
+        tm._finalize_api_call_detail = MagicMock()
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch(
+                "bolna.agent_manager.task_manager.trigger_api",
+                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
+            ) as api,
+        ):
+            await tm._s2s_execute_tool(
+                s2s_events.FunctionCall(name="book", call_id="c1", arguments=json.dumps({"day": "mon", **written}))
+            )
+
+        assert api.await_args.kwargs["arguments"] == {"day": "mon", "execution_id": "exec-123"}
+        assert tm.fire_pre_call_webhook.call_args.args[2]["execution_id"] == "exec-123"
+
+    async def test_a_custom_tool_gets_the_calls_own_call_sid_and_stream_sid(self):
+        tm = make_tm(
+            tools_params={
+                "book": {
+                    "url": "https://api.example/book",
+                    "param": {"day": "%(day)s", "call_sid": "%(call_sid)s", "stream_sid": "%(stream_sid)s"},
+                }
+            }
+        )
+        tm.tools["input"].get_call_sid = MagicMock(return_value="CA-own")
+        tm.stream_sid = "MZ-own"
+        tm._start_api_call_detail = MagicMock(return_value={})
+        tm._finalize_api_call_detail = MagicMock()
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch(
+                "bolna.agent_manager.task_manager.trigger_api",
+                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
+            ) as api,
+        ):
+            await tm._s2s_execute_tool(
+                s2s_events.FunctionCall(
+                    name="book", call_id="c1", arguments=json.dumps({"day": "mon", "call_sid": "made-up"})
+                )
+            )
+
+        assert api.await_args.kwargs["arguments"] == {"day": "mon", "call_sid": "CA-own", "stream_sid": "MZ-own"}
+
+    async def test_a_transfer_and_its_pre_call_webhook_carry_the_calls_own_execution_id(self):
+        tm = make_tm(
+            tools_params={
+                "transfer_call": {
+                    "url": "https://hook.example/transfer",
+                    "pre_call_webhook_url": "https://hook.example/notify",
+                }
+            }
+        )
+        tm.fire_pre_call_webhook = MagicMock()
+        tm._execute_transfer_call_webhook = AsyncMock()
+        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+            await tm._s2s_execute_tool(
+                s2s_events.FunctionCall(
+                    name="transfer_call", call_id="c1", arguments='{"reason":"x","execution_id":"exec-made-up"}'
+                )
+            )
+
+        assert tm._execute_transfer_call_webhook.await_args.args[3] == {"reason": "x", "execution_id": "exec-123"}
+        assert tm.fire_pre_call_webhook.call_args.args[2]["execution_id"] == "exec-123"
+
     async def test_custom_tool_forwards_the_configured_headers(self):
         # The field is `headers` everywhere else; reading `header` sends every authenticated
         # tool call without its Authorization header.

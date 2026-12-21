@@ -6,7 +6,7 @@ from typing import AsyncIterable
 from google import genai
 from google.genai import types
 from bolna.constants import default_thinking_level
-from bolna.helpers.function_calling_helpers import resolve_tool_name
+from bolna.helpers.function_calling_helpers import resolve_tool_name, strip_server_owned_ids
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import (
     now_ms,
@@ -63,6 +63,7 @@ class GeminiLLM(BaseLLM):
                     logger.error("Failed to parse tool definitions as JSON")
                     bolna_tools = []
 
+            bolna_tools = strip_server_owned_ids(bolna_tools)
             for tool in bolna_tools:
                 if tool.get("type") == "function":
                     func = tool["function"]

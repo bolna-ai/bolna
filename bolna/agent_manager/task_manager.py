@@ -84,6 +84,7 @@ from bolna.helpers.function_calling_helpers import (
     prepare_api_request,
     read_response_text,
     validate_outbound_url,
+    with_own_call_ids,
 )
 from bolna.helpers.limits import CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S
 from bolna.helpers.prompt_transcript import with_prompt_transcript
@@ -244,6 +245,16 @@ def welcome_pcm_upsampled(welcome_b64: str, target_sample_rate: int, source_samp
         format="pcm",
         original_sample_rate=source_sample_rate,
     )
+
+
+def _own_call_id(task_manager, name):
+    """The call's own value for a call id a tool names, or None when the call has none."""
+    if name == "execution_id":
+        return task_manager.run_id
+    if name == "stream_sid":
+        return task_manager.stream_sid
+    input_handler = task_manager.tools["input"]
+    return input_handler.get_call_sid() if input_handler.io_provider != "default" else None
 
 
 def _inject_end_call_tool(api_tools, *, scope, nodes, description=None):
@@ -4408,14 +4419,7 @@ class TaskManager(BaseManager):
         turn_id = meta_info.get("turn_id")
         response_uid = meta_info.get("response_uid")
 
-        # The call id is ours, not the model's: a reply cut off before it still needs it to fill the request.
-        if arguments.get("execution_id") != self.run_id and (
-            "execution_id" in arguments or "execution_id" in str(param)
-        ):
-            logger.warning(
-                f"Correcting LLM-generated execution_id: '{arguments.get('execution_id')}' -> '{self.run_id}'"
-            )
-            arguments["execution_id"] = self.run_id
+        arguments = with_own_call_ids(arguments, param, partial(_own_call_id, self))
 
         if called_fun.startswith(END_CALL_FUNCTION_PREFIX):
             # Lock out barge-in before the goodbye is generated, otherwise an interruption
@@ -10824,6 +10828,7 @@ class TaskManager(BaseManager):
             args = json.loads(event.arguments or "{}")
         except ValueError:
             args = {}
+        args = with_own_call_ids(args, params.get("param"), partial(_own_call_id, self))
 
         logger.info(f"S2S tool call: {tool_name} args={args}")
         convert_to_request_log(

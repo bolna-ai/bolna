@@ -1,4 +1,3 @@
-import copy
 import json
 import re
 from typing import Optional
@@ -11,7 +10,6 @@ from bolna.helpers.utils import (
     convert_to_request_log,
     compute_function_pre_call_message,
     now_ms,
-    SERVER_OWNED_CALL_IDENTIFIERS,
 )
 from .first_chunk_deadline import responses_event_has_output
 from .llm import BaseLLM
@@ -25,6 +23,7 @@ from bolna.helpers.function_calling_helpers import (
     record_unresolved_tool_call,
     redacted_url,
     resolve_tool_name,
+    strip_server_owned_ids,
 )
 from bolna.helpers.logger_config import configure_logger
 
@@ -35,25 +34,6 @@ def _clean_rescue_answer(answer: str) -> str | None:
     """Strip leftover 'functions' / 'functions.xxx' tokens from a rescue textual_response."""
     cleaned = re.sub(r"\bfunctions(\.\w+)?\b", "", answer).strip()
     return cleaned if cleaned else None
-
-
-def _strip_server_injected_params(tools):
-    """Drop server-owned ids (call_sid/stream_sid) from each tool schema so the model can't echo them."""
-    cleaned = []
-    for tool in tools:
-        params = tool.get("function", {}).get("parameters")
-        props = params.get("properties") if isinstance(params, dict) else None
-        if not props or not any(k in props for k in SERVER_OWNED_CALL_IDENTIFIERS):
-            cleaned.append(tool)
-            continue
-        tool = copy.deepcopy(tool)
-        params = tool["function"]["parameters"]
-        for key in SERVER_OWNED_CALL_IDENTIFIERS:
-            params["properties"].pop(key, None)
-            if isinstance(params.get("required"), list) and key in params["required"]:
-                params["required"].remove(key)
-        cleaned.append(tool)
-    return cleaned
 
 
 def _new_items_start(messages):
@@ -457,7 +437,7 @@ class OpenAICompatibleLLM(BaseLLM):
             return []
         src = tools if tools is not None else self.tools
         parsed = json.loads(src) if isinstance(src, str) else src
-        return _strip_server_injected_params(parsed)
+        return strip_server_owned_ids(parsed)
 
     async def _route_completion(self, model_args):
         """Issue the routing completion. Returns (completion, overflowed). Azure overrides for PTU overflow."""
