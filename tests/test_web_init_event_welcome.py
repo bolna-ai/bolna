@@ -86,3 +86,21 @@ async def test_init_without_meta_data_reaches_task_manager(message):
     await handler.process_message(message)
     await asyncio.sleep(0)
     assert seen == [{}]
+
+
+@pytest.mark.asyncio
+async def test_a_second_init_never_reaches_task_manager():
+    seen = []
+
+    async def observer(value):
+        seen.append(value)
+
+    observable = ObservableVariable(None)
+    observable.add_observer(observer)
+    handler = DefaultInputHandler.__new__(DefaultInputHandler)
+    handler.observable_variables = {"init_event_observable": observable}
+
+    await handler.process_message({"type": "init", "meta_data": {"context_data": {"name": "Asha"}}})
+    await handler.process_message({"type": "init", "meta_data": {"context_data": {"name": "Ravi"}}})
+    await asyncio.sleep(0)
+    assert seen == [{"context_data": {"name": "Asha"}}]
