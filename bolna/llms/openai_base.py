@@ -20,7 +20,12 @@ from .routing_stream import read_routing_stream, responses_as_chat_chunks
 from .schema_forced_tool_call import force_tools_by_schema
 from .tool_call_accumulator import words_after_tool_call
 from .types import APIParams, LLMStreamChunk, LatencyData, FunctionCallPayload
-from bolna.helpers.function_calling_helpers import record_unresolved_tool_call, redacted_url, resolve_tool_name
+from bolna.helpers.function_calling_helpers import (
+    dispatchable_tool_names,
+    record_unresolved_tool_call,
+    redacted_url,
+    resolve_tool_name,
+)
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -542,7 +547,7 @@ class OpenAICompatibleLLM(BaseLLM):
         call_id = func_call_ids[first_item_id]
         arguments_str = func_call_args[first_item_id]
 
-        if func_name not in self.api_params:
+        if func_name not in dispatchable_tool_names(responses_tools, self.api_params):
             record_unresolved_tool_call(func_name, meta_info, self.model)
             return None
 
@@ -576,28 +581,25 @@ class OpenAICompatibleLLM(BaseLLM):
             textual_response=answer.strip() if received_textual else None,
         )
 
-        tool_spec = next((t for t in responses_tools if t["name"] == func_name), None)
-        if tool_spec:
-            try:
-                parsed_args = json.loads(arguments_str)
-                required_keys = tool_spec.get("parameters", {}).get("required", [])
-                if tool_spec.get("parameters") is not None and all(k in parsed_args for k in required_keys):
-                    convert_to_request_log(
-                        arguments_str,
-                        meta_info,
-                        self.request_log_model,
-                        LogComponent.LLM,
-                        direction=LogDirection.RESPONSE,
-                        is_cached=False,
-                        run_id=self.run_id,
-                    )
-                    api_call_payload.arguments = dict(parsed_args)
-                else:
-                    api_call_payload.resp = None
-            except (json.JSONDecodeError, KeyError) as e:
-                logger.error(f"Error parsing function arguments: {e}")
+        tool_spec = next(t for t in responses_tools if resolve_tool_name(t["name"], self.api_params) == func_name)
+        try:
+            parsed_args = json.loads(arguments_str)
+            required_keys = tool_spec.get("parameters", {}).get("required", [])
+            if tool_spec.get("parameters") is not None and all(k in parsed_args for k in required_keys):
+                convert_to_request_log(
+                    arguments_str,
+                    meta_info,
+                    self.request_log_model,
+                    LogComponent.LLM,
+                    direction=LogDirection.RESPONSE,
+                    is_cached=False,
+                    run_id=self.run_id,
+                )
+                api_call_payload.arguments = dict(parsed_args)
+            else:
                 api_call_payload.resp = None
-        else:
+        except (json.JSONDecodeError, KeyError) as e:
+            logger.error(f"Error parsing function arguments: {e}")
             api_call_payload.resp = None
 
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
@@ -797,12 +799,12 @@ class OpenAICompatibleLLM(BaseLLM):
                     func_call_names[item.id] = func_name
                     func_call_ids[item.id] = item.call_id
 
-                    # An unconfigured tool is dropped later, so a filler would promise a reply that never comes.
+                    # A tool not offered this turn is dropped later, so a filler would promise a reply that never comes.
                     if (
                         not gave_pre_call_msg
                         and not received_textual
                         and self.trigger_function_call
-                        and func_name in self.api_params
+                        and func_name in dispatchable_tool_names(responses_tools, self.api_params)
                     ):
                         gave_pre_call_msg = True
                         func_params = self.api_params.get(func_name)

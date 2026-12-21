@@ -34,7 +34,13 @@ from bolna.constants import (
 from bolna.enums import LLMProvider, ResponseStreamEvent, ResponseItemType, Verbosity
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import compute_function_pre_call_message, now_ms
-from bolna.helpers.function_calling_helpers import environment_key, guard_llm_base_url, resolve_tool_name, tool_names
+from bolna.helpers.function_calling_helpers import (
+    dispatchable_tool_names,
+    environment_key,
+    guard_llm_base_url,
+    resolve_tool_name,
+    tool_names,
+)
 from .first_chunk_deadline import chat_chunk_has_output
 from .openai_base import OpenAICompatibleLLM
 from .schema_forced_tool_call import SCHEMA_FORCED_TOOL_PROVIDERS, force_tools_by_schema
@@ -797,12 +803,12 @@ class OpenAiLLM(OpenAICompatibleLLM):
                         func_call_names[item_id] = resolve_tool_name(item.get("name", ""), self.api_params)
                         func_call_ids[item_id] = item.get("call_id", "")
 
-                        # An unconfigured tool is dropped later, so a filler would promise a reply that never comes.
+                        # A tool not offered this turn is dropped later, so a filler would promise a reply that never comes.
                         if (
                             not gave_pre_call_msg
                             and not received_textual
                             and self.trigger_function_call
-                            and func_call_names[item_id] in self.api_params
+                            and func_call_names[item_id] in dispatchable_tool_names(responses_tools, self.api_params)
                         ):
                             gave_pre_call_msg = True
                             func_name = func_call_names[item_id]

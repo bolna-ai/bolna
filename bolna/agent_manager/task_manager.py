@@ -76,6 +76,7 @@ from bolna.helpers.function_calling_helpers import (
     SSRFError,
     declared_parameters,
     outbound_connector,
+    record_unresolved_tool_call,
     redacted_url,
     resolve_tool_name,
     trigger_api,
@@ -10814,9 +10815,14 @@ class TaskManager(BaseManager):
             tool_name=tool_name,
         )
 
-        ends_call = tool_name.startswith(END_CALL_FUNCTION_PREFIX)
+        known = tool_name in tools_params
+        ends_call = known and tool_name.startswith(END_CALL_FUNCTION_PREFIX)
         transfer_after_result = None
-        if ends_call:
+        if not known:
+            record_unresolved_tool_call(tool_name, meta_info, self.s2s_model)
+            self.record_non_fatal_llm_errors(meta_info, meta_info["_non_fatal_errors"])
+            result = json.dumps({"status": "error", "message": "No such tool. Answer the caller without it."})
+        elif ends_call:
             # A configured hangup message is the goodbye for an s2s call: there is no
             # synthesizer to play it separately, so the model has to speak it.
             goodbye = self.call_hangup_message

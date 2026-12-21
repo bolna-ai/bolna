@@ -15,6 +15,9 @@ from bolna.llms.tool_call_accumulator import ToolCallAccumulator
 TOOLS = [
     {"function": {"name": "book", "parameters": {"required": ["date"], "properties": {}}}},
     {"function": {"name": "lookup", "parameters": {"required": [], "properties": {}}}},
+    {"function": {"name": "custom", "parameters": {"required": [], "properties": {}}}},
+    {"function": {"name": "end_call_now", "parameters": {"required": [], "properties": {}}}},
+    {"function": {"name": "switch_language", "parameters": {"required": [], "properties": {}}}},
 ]
 API_PARAMS = {
     "book": {"url": "https://example.test/book", "method": "POST"},
@@ -174,3 +177,13 @@ def test_parallel_calls_accumulate_independently():
 
     assert [v["function"]["arguments"] for v in acc.final_tool_calls.values()] == ['{"date":"fri"}', '{"q":"hours"}']
     assert len(acc.build_api_payload({}, {}, "").model_response) == 2
+
+
+def test_a_configured_tool_not_offered_this_turn_is_dropped_without_a_filler():
+    acc = ToolCallAccumulator(API_PARAMS, TOOLS[:1], "en", "gpt-4o", "run-1")
+    acc.process_delta([_delta(0, "lookup", "{}", call_id="c")])
+    meta_info = {}
+
+    assert acc.get_pre_call_message({}) is None
+    assert acc.build_api_payload({}, meta_info, "") is None
+    assert meta_info["_non_fatal_errors"][0]["error"] == "lookup"
