@@ -1,6 +1,11 @@
 import json
 from bolna.constants import END_CALL_FUNCTION_PREFIX
-from bolna.helpers.function_calling_helpers import record_unresolved_tool_call, redacted_url, resolve_tool_name
+from bolna.helpers.function_calling_helpers import (
+    dispatchable_tool_names,
+    record_unresolved_tool_call,
+    redacted_url,
+    resolve_tool_name,
+)
 from bolna.helpers.utils import convert_to_request_log, compute_function_pre_call_message
 from bolna.helpers.logger_config import configure_logger
 from .types import FunctionCallPayload
@@ -41,6 +46,7 @@ class ToolCallAccumulator:
     def __init__(self, api_params: dict, tools: list, language: str, model: str, run_id: str):
         self.api_params = api_params
         self.tools = tools
+        self.dispatchable = dispatchable_tool_names(tools, api_params)
         self.language = language
         self.model = model
         self.run_id = run_id
@@ -90,8 +96,8 @@ class ToolCallAccumulator:
             return None
         if self.called_fun.startswith(END_CALL_FUNCTION_PREFIX):
             return None
-        # An unconfigured tool is dropped in build_api_payload, so a filler would promise a reply that never comes.
-        if self.called_fun not in self.api_params:
+        # A tool not offered this turn is dropped in build_api_payload, so a filler would promise a reply that never comes.
+        if self.called_fun not in self.dispatchable:
             return None
         self._gave_pre_call_msg = True
         api_tool_pre_call_message = self.api_params.get(self.called_fun, {}).get("pre_call_message", None)
@@ -115,7 +121,7 @@ class ToolCallAccumulator:
             return None
 
         first_func_name = self.final_tool_calls[0]["function"]["name"]
-        if first_func_name not in self.api_params:
+        if first_func_name not in self.dispatchable:
             record_unresolved_tool_call(first_func_name, meta_info, self.model)
             return None
 
@@ -147,11 +153,9 @@ class ToolCallAccumulator:
         )
 
         # Chat Completions tools use nested {"function": {"name": ..., "parameters": ...}}
-        tool_spec = next((t for t in self.tools if t["function"]["name"] == first_func_name), None)
-
-        if not tool_spec:
-            api_call_payload.resp = None
-            return api_call_payload
+        tool_spec = next(
+            t for t in self.tools if resolve_tool_name(t["function"]["name"], self.api_params) == first_func_name
+        )
 
         try:
             parsed_args = json.loads(arguments_received)

@@ -137,9 +137,16 @@ def declared_parameters(tools, name):
     return set()
 
 
+def dispatchable_tool_names(tools, tools_params):
+    """The configured tools a turn's tool list offers, whether its entries are nested under "function" or flat."""
+    specs = (tool.get("function", tool) for tool in tools or [] if isinstance(tool, dict))
+    offered = {resolve_tool_name(spec.get("name"), tools_params) for spec in specs if isinstance(spec, dict)}
+    return offered & (tools_params or {}).keys()
+
+
 def record_unresolved_tool_call(name, meta_info, model):
-    """Log a dropped tool call that names no configured tool and record it as a non-fatal LLM error."""
-    logger.warning(f"Model called tool {name!r}, which matches no configured tool; dropping the call")
+    """Log a dropped tool call that names no tool offered this turn and record it as a non-fatal LLM error."""
+    logger.warning(f"Model called tool {name!r}, which is not a tool offered this turn; dropping the call")
     if isinstance(meta_info, dict):
         meta_info.setdefault("_non_fatal_errors", []).append(
             {"error_type": "unresolved_tool_call", "error": name, "model": model}
