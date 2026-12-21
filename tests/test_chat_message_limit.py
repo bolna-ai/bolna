@@ -1,4 +1,4 @@
-"""A typed message past MAX_CHAT_MESSAGE_CHARS never reaches the model, and its socket is closed as too big."""
+"""A typed message past MAX_CHAT_MESSAGE_CHARS never reaches the model and ends the chat; a socket closes as too big."""
 
 import asyncio
 import logging
@@ -52,13 +52,20 @@ async def test_a_message_past_the_limit_closes_the_socket_and_ends_the_chat(monk
     websocket.close.assert_awaited_once()
 
 
-async def test_a_message_past_the_limit_from_a_queue_is_dropped_and_the_next_one_served(monkeypatch):
+async def test_a_message_past_the_limit_from_a_queue_ends_the_chat(monkeypatch):
     monkeypatch.setenv("BOLNA_MAX_CHAT_MESSAGE_CHARS", "10")
-    handler = _chat_handler(queue=asyncio.Queue())
-    await handler.process_message(_text(11))
-    await handler.process_message(_text(3))
-    assert handler.queues["llm"].get_nowait()["data"] == "aaa"
+    queue = asyncio.Queue()
+    for message in (_text(11), _text(3)):
+        queue.put_nowait(message)
+    handler = _chat_handler(queue=queue)
+
+    await handler._listen()
+
+    ended = handler.queues["llm"].get_nowait()
+    assert ended["data"] is None and ended["meta_info"]["eos"]
     assert handler.queues["llm"].empty()
+    assert queue.qsize() == 1
+    assert not handler.running
 
 
 async def test_the_environment_raises_the_limit(monkeypatch):
@@ -70,9 +77,11 @@ async def test_the_environment_raises_the_limit(monkeypatch):
 
 async def test_a_refusal_is_logged_under_the_shared_prefix(monkeypatch, caplog):
     monkeypatch.setenv("BOLNA_MAX_CHAT_MESSAGE_CHARS", "10")
-    handler = _chat_handler(queue=asyncio.Queue())
+    queue = asyncio.Queue()
+    queue.put_nowait(_text(11))
+    handler = _chat_handler(queue=queue)
     with caplog.at_level(logging.WARNING, logger="bolna.helpers.limits"):
-        await handler.process_message(_text(11))
+        await handler._listen()
     assert caplog.messages == [f"{LIMIT_EXCEEDED} MAX_CHAT_MESSAGE_CHARS=10: 11"]
 
 

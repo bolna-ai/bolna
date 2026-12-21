@@ -313,17 +313,16 @@ class DefaultInputHandler:
         self.queues["transcriber"].put_nowait(ws_data_packet)
 
     async def _refuse_text(self, text):
-        """Whether a typed message is past the length limit; one arriving on a socket also closes it."""
+        """End the chat on a typed message past the length limit, closing its socket, if any, as too big."""
         max_chars = MAX_CHAT_MESSAGE_CHARS.current()
         if not isinstance(text, str) or len(text) <= max_chars:
-            return False
+            return
         MAX_CHAT_MESSAGE_CHARS.exceeded(len(text))
+        reason = f"message longer than {max_chars} characters"
         if self.queue is None:
             self._socket_closed = True
-            reason = f"message longer than {max_chars} characters"
             await self.websocket.close(code=WS_1009_MESSAGE_TOO_BIG, reason=reason)
-            raise WebSocketDisconnect(code=WS_1009_MESSAGE_TOO_BIG, reason=reason)
-        return True
+        raise WebSocketDisconnect(code=WS_1009_MESSAGE_TOO_BIG, reason=reason)
 
     def __process_text(self, text):
         logger.info(f"Sequences {self.input_types}")
@@ -377,8 +376,7 @@ class DefaultInputHandler:
 
         elif message["type"] == "text":
             text = message["data"]
-            if await self._refuse_text(text):
-                return
+            await self._refuse_text(text)
             logger.info(f"Received text of {len(str(text))} characters: {str(text)[:LOGGED_TEXT_CHARS]}")
             self.__process_text(text)
 
