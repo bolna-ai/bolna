@@ -1,6 +1,7 @@
 from datetime import datetime
 from functools import lru_cache
 from typing import Union, Optional
+from urllib.parse import quote, urlsplit
 import json
 import asyncio
 import time
@@ -93,6 +94,11 @@ PROMPT_TOKEN_PATTERN = re.compile(
     r"\{\{\s*(?P<double>" + VARIABLE_PATH + r")\s*\}\}|\{(?P<single>" + VARIABLE_PATH + r")(?P<spec>:[^{}]*)?\}"
 )
 
+# A rendered prompt past this is more than any model reads. Values stop filling in once it is reached.
+MAX_RENDERED_PROMPT_CHARS = 4_000_000
+# A width or precision of four digits pads one value past any prompt's need, and format() allocates it up front.
+_OVERSIZED_FORMAT_NUMBER = re.compile(r"\d{4,}")
+
 
 def parse_json_container(value):
     """A JSON object/array that arrived as a string -> the parsed container, else unchanged.
@@ -178,13 +184,17 @@ def render_prompt(template, data, missing=""):
     missing=None is partial-fill mode: substitute only what resolves and leave every
     other token byte-identical. Agent template seeding needs this, because its leftover
     placeholders are the runtime variables and must survive to the live call.
+
+    The result never passes MAX_RENDERED_PROMPT_CHARS (or the template's own length when that
+    is longer): a token whose value would cross it stays as written.
     """
     if not template or not isinstance(template, str):
         return template
     if not isinstance(data, dict):
         data = {}
 
-    def substitute(match):
+    def rendered(match):
+        """The text a token becomes, or None when it stays as written."""
         double = match.group("double")
         path = double if double is not None else match.group("single")
         spec = match.group("spec")
@@ -192,18 +202,40 @@ def render_prompt(template, data, missing=""):
         if not found:
             # Unresolved spec tokens stay literal — more likely pseudo-JSON like "{name: string}" than a variable.
             if missing is None or spec:
-                return match.group(0)
+                return None
             return "{" + path + "}" if double is not None else missing
         if spec:
             # Partial fill leaves specs alone; applying one here would bake a seed-time value into the template.
-            if missing is None:
-                return match.group(0)
+            if missing is None or _OVERSIZED_FORMAT_NUMBER.search(spec):
+                return None
             try:
                 return format(value, spec[1:])
             except Exception:
                 # Broad on purpose: an escaping error upstream would lose every variable, as format_map did.
-                return match.group(0)
+                return None
         return render_variable_value(value, as_json=double is not None)
+
+    room = max(MAX_RENDERED_PROMPT_CHARS - len(template), 0)
+    # One render per distinct variable, however often the prompt names it. A text too long to fit keeps its length only.
+    texts, oversize = {}, {}
+
+    def substitute(match):
+        nonlocal room
+        token = match.group(0)
+        variable = (match.group("double"), match.group("single"), match.group("spec"))
+        if oversize.get(variable, 0) - len(token) > room:
+            return token
+        text = texts[variable] if variable in texts else rendered(match)
+        if text is None:
+            texts[variable] = None
+            return token
+        growth = len(text) - len(token)
+        if growth > room:
+            oversize[variable] = len(text)
+            return token
+        texts[variable] = text
+        room -= growth
+        return text
 
     try:
         return PROMPT_TOKEN_PATTERN.sub(substitute, template)
@@ -238,6 +270,12 @@ def resolve_deepgram_mip_opt_out(value=None):
 def safe_log_text(text, limit=120):
     """Strip control chars from caller text and truncate — blocks forged log entries."""
     return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))[:limit]
+
+
+def url_part(value) -> str:
+    """A value as one URL path segment or one query value: it adds no segment, parameter or fragment."""
+    # A colon separates nothing in either place, and model names carry one.
+    return quote(str(value), safe=":")
 
 
 def create_ws_data_packet(data, meta_info=None, is_md5_hash=False, llm_generated=False):
@@ -840,7 +878,7 @@ def resample(audio_bytes, target_sample_rate, format="mp3", pcm_channels=1, orig
 
 class StreamingPcmResampler:
     """resample(format="pcm") for audio arriving in pieces: output equals resampling the whole stream,
-    so piece edges don't click. The last few samples wait for the next piece; reset() drops them."""
+    so piece edges don't click. flush() emits the held tail and resets the stream. reset() alone discards it."""
 
     def __init__(self, original_sample_rate, target_sample_rate):
         divisor = math.gcd(original_sample_rate, target_sample_rate)
@@ -857,6 +895,14 @@ class StreamingPcmResampler:
         # Absolute input index of history[0]; kept a multiple of down so outputs land on whole indices.
         self.history_start = 0
         self.next_output = 0
+
+    def flush(self):
+        """Finish the stream with zero padding, returning only samples due for real input."""
+        input_samples = self.history_start + len(self.history)
+        remaining = (input_samples * self.up + self.down - 1) // self.down - self.next_output
+        tail = self.process(bytes(2 * self.margin))[: 2 * remaining] if remaining > 0 else b""
+        self.reset()
+        return tail
 
     def process(self, pcm_bytes):
         if self.up == self.down:
@@ -1449,6 +1495,21 @@ def static_start_node(task: dict) -> Optional[dict]:
     start_node_id = llm_config.get("current_node_id")
     start_node = next((n for n in llm_config.get("nodes") or [] if n.get("id") == start_node_id), None)
     return start_node if start_node and start_node.get("node_type") == NodeType.STATIC else None
+
+
+_HOSTNAME_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def model_endpoint(template: str, model) -> str:
+    """A server's endpoint for one model: `{model}` takes a hostname label in the host, one escaped segment in the path."""
+    if "{model}" not in template:
+        return template
+    model = model if isinstance(model, str) else ""
+    if "{model}" not in urlsplit(template).netloc:
+        return template.replace("{model}", url_part(model))
+    if not _HOSTNAME_LABEL.fullmatch(model):
+        raise ValueError(f"model {model!r} is not a valid model name")
+    return template.replace("{model}", model)
 
 
 # Bolna's language codes that differ from ISO 639-1.

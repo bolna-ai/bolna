@@ -95,6 +95,7 @@ class TranscriberProvider(str, Enum):
     OPENAI = "openai"
     SONIOX = "soniox"
     GEMINI = "gemini"
+    ZOOM_SCRIBE = "zoom_scribe"
     # Our self-hosted ASR, over the OpenAI Realtime transcription protocol.
     BOLNA = "bolna"
 

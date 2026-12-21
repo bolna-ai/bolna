@@ -55,7 +55,7 @@ def test_arguments_split_across_chunks_are_rejoined_in_order():
 
 def test_parsed_arguments_land_on_the_payload():
     payload = _booking('{"date": "friday"}').build_api_payload({"model": "m"}, {"request_id": "q"}, "")
-    assert payload.date == "friday"
+    assert payload.arguments["date"] == "friday"
     assert payload.called_fun == "book"
     assert payload.tool_call_id == "call-1"
     assert payload.url == "https://example.test/book"

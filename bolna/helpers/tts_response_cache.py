@@ -5,12 +5,11 @@ import json
 import os
 import struct
 import time
-from collections import deque
 from dataclasses import dataclass, field
 
 from bolna.constants import PREPROCESS_DIR
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.tts_clips import forget_clip, plausible_length, recall_clip, remember_clip
+from bolna.helpers.tts_clips import plausible_length
 from bolna.helpers.utils import (
     BUCKET_NAME,
     get_md5_hash,
@@ -27,10 +26,8 @@ CACHE_ROOT = "tts_cache"
 CLIP_SUFFIX = ".clip"
 # How long a pod trusts its list of stored clips before listing the store again.
 MANIFEST_REFRESH_S = 300
-# How long a reply waits for a stored clip this process does not hold yet before synthesizing live.
+# Replies wait for a stored clip this process does not hold yet until this long after its load started.
 MISS_WAIT_S = 0.1
-# Clip loads that decide whether waiting pays off: a reply waits only while most of the latest ones beat MISS_WAIT_S.
-RECENT_LOADS = 20
 
 
 @dataclass
@@ -55,22 +52,6 @@ class Capture:
     opened_its_turn: bool = False
 
 
-_manifests: dict[str, Manifest] = {}
-# Each clip load in flight, with the time after which a reply no longer waits for it.
-_loading: dict[str, tuple[asyncio.Task, float]] = {}
-_recent_loads_fast: deque = deque(maxlen=RECENT_LOADS)
-
-
-def recent_loads_are_fast():
-    """At least three in four recent clip loads finished within MISS_WAIT_S, or none has run yet."""
-    return sum(_recent_loads_fast) * 4 >= len(_recent_loads_fast) * 3
-
-
-def listed_version(prefix, object_key):
-    manifest = _manifests.get(prefix)
-    return manifest.keys.get(object_key) if manifest else None
-
-
 def encode_clip(audio_format, chunks):
     """One blob: a JSON header of chunk lengths and texts, then the chunks' audio back to back."""
     header = json.dumps({"format": audio_format, "chunks": [[len(audio), text] for audio, text in chunks]}).encode()
@@ -91,11 +72,12 @@ def decode_clip(blob):
 class TtsResponseCache:
     """Per-call view of the clips stored for one scope (an organisation) and the play counter behind them."""
 
-    def __init__(self, scope, min_plays, max_age_days, record_play, local=False):
+    def __init__(self, scope, min_plays, max_age_days, record_play, memory, local=False):
         self.scope = scope
         self.min_plays = min_plays
         self.max_age_s = max_age_days * 86400
         self.record_play = record_play
+        self.memory = memory
         self.local = local
         self._store_tasks = set()
 
@@ -108,7 +90,7 @@ class TtsResponseCache:
 
     def warm(self, prefix):
         """Start listing the stored clips under prefix unless a fresh list is held or one is loading."""
-        manifest = _manifests.setdefault(prefix, Manifest())
+        manifest = self.memory.manifests.setdefault(prefix, Manifest())
         if manifest.loading and not manifest.loading.done():
             return
         if time.time() - manifest.loaded_at < MANIFEST_REFRESH_S:
@@ -116,26 +98,35 @@ class TtsResponseCache:
         manifest.loading = asyncio.create_task(self._load_manifest(prefix, manifest))
 
     def has(self, object_key, prefix):
-        manifest = _manifests.get(prefix)
+        manifest = self.memory.manifests.get(prefix)
         return manifest is not None and object_key in manifest.keys
+
+    def listed_version(self, prefix, object_key):
+        manifest = self.memory.manifests.get(prefix)
+        return manifest.keys.get(object_key) if manifest else None
+
+    def recent_loads_are_fast(self):
+        """At least three in four recent clip loads finished within MISS_WAIT_S, or none has run yet."""
+        loads = self.memory.recent_loads_fast
+        return sum(loads) * 4 >= len(loads) * 3
 
     async def fetch(self, object_key, prefix):
         """A stored reply's (audio_format, chunks), briefly waiting for one not held yet; None means live."""
-        blob = recall_clip(object_key)
+        blob = self.memory.recall(object_key)
         if blob is None:
             started = time.perf_counter()
-            load, wait_until = self._load(object_key, prefix)
-            if not recent_loads_are_fast():
+            load, load_started = self.memory.load(object_key, lambda: self._load_clip(object_key, prefix))
+            if not self.recent_loads_are_fast():
                 logger.info(f"Reply clip {object_key} is not in this process yet and loads are slow, synthesizing live")
                 return None
             try:
-                await asyncio.wait_for(asyncio.shield(load), max(wait_until - started, 0))
+                await asyncio.wait_for(asyncio.shield(load), max(load_started + MISS_WAIT_S - started, 0))
             except asyncio.TimeoutError:
                 logger.info(
                     f"Reply clip {object_key} did not load within {MISS_WAIT_S * 1000:.0f} ms, synthesizing live"
                 )
                 return None
-            blob = recall_clip(object_key)
+            blob = self.memory.recall(object_key)
             if blob is None:
                 return None
             logger.info(f"Waited {(time.perf_counter() - started) * 1000:.0f} ms for reply clip {object_key}")
@@ -146,32 +137,23 @@ class TtsResponseCache:
             return None
         return clip if clip[1] else None
 
-    def _load(self, object_key, prefix):
-        """(task, wait_until) loading object_key into clip memory, shared by every reply waiting for it."""
-        entry = _loading.get(object_key)
-        if entry is None:
-            load = asyncio.create_task(self._load_clip(object_key, prefix))
-            load.add_done_callback(lambda _: _loading.pop(object_key, None))
-            entry = _loading[object_key] = (load, time.perf_counter() + MISS_WAIT_S)
-        return entry
-
     async def _load_clip(self, object_key, prefix):
-        version = listed_version(prefix, object_key)
+        version = self.listed_version(prefix, object_key)
         started = time.perf_counter()
         read = asyncio.ensure_future(self._read(object_key))
         # Judged at MISS_WAIT_S, so a read that stalls counts as slow before it ends.
         finished_in_time, _ = await asyncio.wait({read}, timeout=MISS_WAIT_S)
-        _recent_loads_fast.append(bool(finished_in_time))
+        self.memory.recent_loads_fast.append(bool(finished_in_time))
         try:
             blob = await read
             elapsed_s = time.perf_counter() - started
             if not blob or not decode_clip(blob)[1]:
                 logger.info(f"Reply clip {object_key} read back empty in {elapsed_s * 1000:.0f} ms")
-            elif version is None or listed_version(prefix, object_key) != version:
+            elif version is None or self.listed_version(prefix, object_key) != version:
                 # A listing during the read replaced or expired the take that was read.
                 logger.info(f"Reply clip {object_key} changed while it loaded, not keeping the take it read")
             else:
-                remember_clip(object_key, blob)
+                self.memory.remember(object_key, blob)
                 logger.info(f"Loaded reply clip {object_key} in {elapsed_s * 1000:.0f} ms ({len(blob)} bytes)")
         except Exception as e:
             elapsed_s = time.perf_counter() - started
@@ -205,13 +187,13 @@ class TtsResponseCache:
                 logger.info(f"Reply clip {capture.object_key} is being stored by another process, not recording it yet")
                 return
             version, stored = written
-            _manifests.setdefault(capture.prefix, Manifest()).keys[capture.object_key] = version
+            self.memory.manifests.setdefault(capture.prefix, Manifest()).keys[capture.object_key] = version
             if not stored:
                 # Every process plays the take stored first, loading it on its next play of the line.
-                forget_clip(capture.object_key)
+                self.memory.forget(capture.object_key)
                 logger.info(f"Reply clip {capture.object_key} was stored by another process first, keeping that take")
                 return
-            remember_clip(capture.object_key, blob)
+            self.memory.remember(capture.object_key, blob)
             logger.info(f"Stored reply clip {capture.object_key} after {plays} plays ({len(blob)} bytes)")
         except Exception as e:
             logger.error(f"Could not count or store reply clip {capture.object_key}: {e}")
@@ -228,7 +210,7 @@ class TtsResponseCache:
             for key in (held.keys() | keys.keys()) - stored.keys():
                 # A held take that was replaced or expired is dropped, so the next play loads the stored one.
                 if held.get(key) != keys.get(key):
-                    forget_clip(key)
+                    self.memory.forget(key)
             manifest.keys = keys | stored
             elapsed_ms = (time.perf_counter() - started) * 1000
             logger.info(

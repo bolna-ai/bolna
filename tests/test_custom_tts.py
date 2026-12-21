@@ -14,7 +14,7 @@ from pydantic import TypeAdapter, ValidationError
 from bolna.helpers.function_calling_helpers import SSRFError, _GuardedNetworkBackend
 from bolna.models import CustomTTSConfig, OpenAIConfig, Synthesizer
 from bolna.providers import SUPPORTED_SYNTHESIZER_MODELS
-from bolna.synthesizer.openai_synthesizer import OPENAISynthesizer, _PcmChunk
+from bolna.synthesizer.openai_synthesizer import OPENAISynthesizer, SpeechRequestRefused, _PcmChunk
 
 BASE_URL = "https://tts.customer.example.com/v1"
 CUSTOMER_KEY = "customer-key"
@@ -39,9 +39,18 @@ def _dials_through_the_ssrf_guard(synth):
     return isinstance(synth.async_client._client._transport._pool._network_backend, _GuardedNetworkBackend)
 
 
-def _answer(synth):
-    synth.async_client.audio.speech.create = AsyncMock(return_value=MagicMock(iter_bytes=lambda chunk_size: [b"mp3"]))
-    return synth.async_client.audio.speech.create
+def _answer(synth, audio=b"mp3"):
+    """Answers every speech request with audio; returns the call a customer endpoint's request goes through."""
+    speech = synth.async_client.audio.speech
+    speech.create = AsyncMock(return_value=MagicMock(iter_bytes=lambda chunk_size: [audio]))
+
+    async def body():
+        yield audio
+
+    stream = MagicMock()
+    stream.__aenter__.return_value = MagicMock(iter_bytes=body)
+    speech.with_streaming_response.create = MagicMock(return_value=stream)
+    return speech.with_streaming_response.create
 
 
 def test_runs_on_the_openai_synthesizer():
@@ -569,6 +578,46 @@ class TestStreamState:
         assert packet["meta_info"]["text_rendered"] == "One."
 
 
+class TestRequestBounds:
+    """A customer's server cannot make one request hold more audio than the cap, or run past the deadline."""
+
+    async def test_audio_past_the_cap_fails_the_request_and_keeps_what_played(self, monkeypatch):
+        monkeypatch.setattr("bolna.synthesizer.openai_synthesizer._CUSTOM_ENDPOINT_MAX_AUDIO_BYTES", len(_A))
+        recorder = _RecordingSequences()
+        synth = _scripted_tts(monkeypatch, {"One.": [_A, _B]}, task_manager=recorder)
+        await synth.push({"data": "One.", "meta_info": {"sequence_id": 1, "end_of_llm_stream": True}})
+        stream = synth.generate()
+        played, end = [await asyncio.wait_for(stream.__anext__(), 1) for _ in range(2)]
+        assert played["data"] == _A
+        assert end["meta_info"]["synthesis_failed"] is True
+        assert [e["error_type"] for e in recorder.non_fatal] == ["tts_request_failed"]
+
+    @pytest.mark.parametrize(
+        "bound, value", [("_CUSTOM_ENDPOINT_MAX_AUDIO_BYTES", 2), ("_CUSTOM_ENDPOINT_DEADLINE_SECONDS", -1)]
+    )
+    async def test_a_whole_clip_past_a_bound_is_refused(self, monkeypatch, bound, value):
+        monkeypatch.setattr(f"bolna.synthesizer.openai_synthesizer.{bound}", value)
+        monkeypatch.setattr("bolna.synthesizer.openai_synthesizer.validate_outbound_url", AsyncMock())
+        synth = _custom_tts()
+        _answer(synth)
+        with pytest.raises(SpeechRequestRefused):
+            await synth.synthesize("hello")
+
+    async def test_our_own_servers_are_not_bounded(self, monkeypatch):
+        monkeypatch.setattr("bolna.synthesizer.openai_synthesizer._CUSTOM_ENDPOINT_MAX_AUDIO_BYTES", 1)
+        monkeypatch.setattr("bolna.synthesizer.openai_synthesizer._CUSTOM_ENDPOINT_DEADLINE_SECONDS", -1)
+        monkeypatch.setattr(
+            "bolna.synthesizer.openai_synthesizer.DefaultAsyncHttpxClient",
+            lambda **k: DefaultAsyncHttpxClient(
+                **{**k, "transport": httpx.MockTransport(lambda request: httpx.Response(200, content=_A + _B))}
+            ),
+        )
+        synth = TestBolnaProvider()._bolna(monkeypatch, task_manager_instance=_Sequences(), sampling_rate=24000)
+        await _push(synth)
+        packet = await asyncio.wait_for(synth.generate().__anext__(), 1)
+        assert packet["data"] == _A + _B
+
+
 class TestSentenceRequests:
     """The server renders each request as a finished sentence, so a request never ends mid-sentence."""
 
@@ -643,6 +692,23 @@ class TestBolnaProvider:
         with pytest.raises(ValueError, match="model"):
             self._bolna(monkeypatch, model=model)
 
+    def test_a_model_in_the_host_picks_its_server(self, monkeypatch):
+        monkeypatch.setenv("SPEECH_SYNTHESIZER_URL", "https://{model}.tts.example.com/v1")
+        synth = SUPPORTED_SYNTHESIZER_MODELS["bolna"](
+            voice="Ritvik", voice_id="ritvik", model="speech-1", language="hi"
+        )
+        assert _base_url(synth) == "https://speech-1.tts.example.com/v1"
+
+    @pytest.mark.parametrize("model", ["other.example/", "other.example#", "a.b", "speech_1", "user@other", "-a"])
+    def test_a_model_in_the_host_must_be_a_hostname_label(self, monkeypatch, model):
+        monkeypatch.setenv("SPEECH_SYNTHESIZER_URL", "https://{model}.tts.example.com/v1")
+        with pytest.raises(ValueError, match="model"):
+            SUPPORTED_SYNTHESIZER_MODELS["bolna"](voice="Ritvik", voice_id="ritvik", model=model, language="hi")
+
+    def test_a_model_in_the_path_stays_one_segment(self, monkeypatch):
+        synth = self._bolna(monkeypatch, model="speech-1.5/../x?y#z")
+        assert _base_url(synth) == "https://tts.example.com/speech-1.5%2F..%2Fx%3Fy%23z/v1"
+
     def test_a_single_server_endpoint_needs_no_model_in_the_url(self, monkeypatch):
         monkeypatch.setenv("SPEECH_SYNTHESIZER_URL", "http://tts.internal:8000/v1")
         synth = SUPPORTED_SYNTHESIZER_MODELS["bolna"](voice="Ritvik", voice_id="ritvik", model="m", language="hi")
@@ -667,8 +733,7 @@ class TestBolnaProvider:
     async def test_a_customer_pcm_server_gets_one_shot_renders_as_pcm_too(self, monkeypatch):
         monkeypatch.setattr("bolna.synthesizer.openai_synthesizer.validate_outbound_url", AsyncMock())
         synth = _custom_tts(response_format="pcm", sampling_rate=8000)
-        create = AsyncMock(return_value=MagicMock(iter_bytes=lambda chunk_size: [_A]))
-        synth.async_client.audio.speech.create = create
+        create = _answer(synth, _A)
         clip = await synth.synthesize("hello")
         assert clip[:4] == b"RIFF" and create.call_args.kwargs["response_format"] == "pcm"
 

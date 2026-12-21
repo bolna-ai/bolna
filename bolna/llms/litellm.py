@@ -6,7 +6,7 @@ from litellm import acompletion, ContentPolicyViolationError
 from litellm.exceptions import AuthenticationError, RateLimitError, APIError, APIConnectionError
 from dotenv import load_dotenv
 
-from bolna.constants import DEFAULT_LANGUAGE_CODE
+from bolna.constants import DEFAULT_LANGUAGE_CODE, LLM_PROVIDER_API_URLS
 from bolna.enums import LogComponent, LogDirection
 from bolna.helpers.utils import convert_to_request_log, compute_function_pre_call_message, now_ms
 from .aws_credentials import bedrock_credentials
@@ -15,7 +15,7 @@ from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
 from .message_models import strip_internal_keys
 from .routing_stream import read_routing_stream
-from bolna.helpers.function_calling_helpers import tool_names
+from bolna.helpers.function_calling_helpers import environment_key, tool_names
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -34,26 +34,23 @@ class LiteLLM(BaseLLM):
 
         self.language = language
         self.model_args = {"max_tokens": max_tokens, "temperature": temperature, "model": self.model}
-        self.api_key = kwargs.get("llm_key", os.getenv("LITELLM_MODEL_API_KEY"))
-        self.api_base = kwargs.get("base_url", os.getenv("LITELLM_MODEL_API_BASE"))
-        self.api_version = kwargs.get("api_version", os.getenv("LITELLM_MODEL_API_VERSION"))
-        if self.api_key:
-            self.model_args["api_key"] = self.api_key
-        if self.api_base:
-            self.model_args["api_base"] = self.api_base
-        if self.api_version:
-            self.model_args["api_version"] = self.api_version
-
-        if len(kwargs) != 0:
-            if kwargs.get("base_url", None):
-                self.model_args["api_base"] = kwargs["base_url"]
-            if kwargs.get("llm_key", None):
-                self.model_args["api_key"] = kwargs["llm_key"]
-            if kwargs.get("api_version", None):
-                self.model_args["api_version"] = kwargs["api_version"]
-            if kwargs.get("aws_region_name", None):
-                # Bedrock models: region for boto3 under litellm (no per-box aws config needed).
-                self.model_args["aws_region_name"] = kwargs["aws_region_name"]
+        env_api_base = os.getenv("LITELLM_MODEL_API_BASE")
+        # A key left out here is filled in by litellm from the environment, so an endpoint it may not reach gets the
+        # placeholder instead.
+        api_key = kwargs.get("llm_key") or environment_key(
+            os.getenv("LITELLM_MODEL_API_KEY"),
+            kwargs.get("base_url"),
+            LLM_PROVIDER_API_URLS.get(kwargs.get("provider")),
+            env_api_base,
+        )
+        endpoint = {
+            "api_key": api_key,
+            "api_base": kwargs.get("base_url") or env_api_base,
+            "api_version": kwargs.get("api_version") or os.getenv("LITELLM_MODEL_API_VERSION"),
+            # Bedrock models: region for boto3 under litellm (no per-box aws config needed).
+            "aws_region_name": kwargs.get("aws_region_name"),
+        }
+        self.model_args.update({name: value for name, value in endpoint.items() if value})
 
         self.custom_tools = kwargs.get("api_tools", None)
         logger.info("API Tools %s", tool_names(self.custom_tools))
@@ -148,6 +145,7 @@ class LiteLLM(BaseLLM):
 
             if hasattr(delta, "tool_calls") and delta.tool_calls and accumulator:
                 if buffer:
+                    accumulator.note_sent(buffer)
                     yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                     buffer = ""
 
@@ -170,6 +168,8 @@ class LiteLLM(BaseLLM):
                 buffer += delta.content
                 if synthesize and len(buffer) >= self.buffer_size:
                     split = buffer.rsplit(" ", 1)
+                    if accumulator:
+                        accumulator.note_sent(split[0])
                     yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
                     buffer = split[1] if len(split) > 1 else ""
 
@@ -181,6 +181,10 @@ class LiteLLM(BaseLLM):
         if accumulator and accumulator.final_tool_calls:
             api_call_payload = accumulator.build_api_payload(model_args, meta_info, answer)
             if api_call_payload:
+                words = accumulator.words_after_call(buffer) if synthesize else None
+                if words:
+                    yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
+                    buffer = ""
                 yield LLMStreamChunk(
                     data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True
                 )

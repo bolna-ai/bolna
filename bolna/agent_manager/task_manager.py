@@ -71,6 +71,7 @@ from bolna.constants import (
     WEBCALL_TTS_SAMPLE_RATE,
 )
 from bolna.helpers.function_calling_helpers import (
+    ResponseTooLarge,
     SSRFError,
     outbound_connector,
     redacted_url,
@@ -78,6 +79,7 @@ from bolna.helpers.function_calling_helpers import (
     trigger_api,
     computed_api_response,
     prepare_api_request,
+    read_response_text,
     validate_outbound_url,
 )
 from bolna.helpers.prompt_transcript import with_prompt_transcript
@@ -186,7 +188,7 @@ from bolna.helpers.utils import (
 from bolna.helpers.logger_config import configure_logger
 from ..helpers.mark_event_meta_data import MarkEventMetaData, PlaybackChunk
 from ..helpers.tts_audio_monitor import TtsAudioMonitor
-from ..helpers.tts_clips import clip_pieces, load_fixed_line_clip, recall_clip, render_clip, wire_seconds
+from ..helpers.tts_clips import clip_memory, clip_pieces, load_fixed_line_clip, render_clip, wire_seconds
 from ..helpers.tts_response_cache import Capture, TtsResponseCache
 from ..helpers import expression_tags
 from ..helpers.observable_variable import ObservableVariable
@@ -536,6 +538,7 @@ class TaskManager(BaseManager):
         # scope, min_plays, max_age_days and the record_play counter for replaying repeated replies.
         self.tts_response_cache_config = self.kwargs.pop("tts_response_cache", None)
         self.tts_response_cache = None
+        self.clip_memory = clip_memory
         self._response_captures = {}
         # Whether the synthesizer's last item ended a turn, so its next audio opens the next turn.
         self._synthesizer_turn_ended = True
@@ -1402,7 +1405,7 @@ class TaskManager(BaseManager):
             "to_number": recipient_data.get("to_number"),
         }
 
-    def fire_pre_call_webhook(self, webhook_url, called_fun, resp, meta_info, webhook_param=None):
+    def fire_pre_call_webhook(self, webhook_url, called_fun, arguments, meta_info, webhook_param=None, tool_call_id=""):
         """Fire-and-forget pre-call webhook before the tool's main request runs.
 
         ``params`` = the ``pre_call_webhook_param`` template substituted with the LLM args
@@ -1414,8 +1417,7 @@ class TaskManager(BaseManager):
             params + the common call-state fields.
         Never blocks or fails the main tool call: background task, errors swallowed.
         """
-        excluded = {"model_response", "textual_response", "tool_call_id", "resp"}
-        llm_args = {key: copy.deepcopy(value) for key, value in resp.items() if key not in excluded}
+        llm_args = copy.deepcopy(arguments)
 
         # Default missing %(name)s placeholders to "" so one absent field doesn't crash the
         # whole substitution and wipe the payload.
@@ -1425,7 +1427,7 @@ class TaskManager(BaseManager):
             substitution_args = {name: "" for name in re.findall(r"%\((\w+)\)s", template_str)}
             substitution_args.update(llm_args)
             try:
-                prepared = prepare_api_request(webhook_param, None, None, **substitution_args)
+                prepared = prepare_api_request(webhook_param, None, None, arguments=substitution_args)
                 if prepared.get("api_params") is not None:
                     params = prepared["api_params"]
             except Exception as exc:
@@ -1451,7 +1453,7 @@ class TaskManager(BaseManager):
             param=None,
             headers={"Content-Type": "application/json"},
             meta_info=meta_info,
-            runtime_args={"tool_call_id": resp.get("tool_call_id", "")},
+            runtime_args={"tool_call_id": tool_call_id},
             request_body=json.dumps(payload),
             api_params=payload,
         )
@@ -1482,7 +1484,7 @@ class TaskManager(BaseManager):
                     async with session.post(
                         target_url, json=payload, headers=headers, allow_redirects=False
                     ) as response:
-                        response_text = await response.text()
+                        response_text = await read_response_text(response)
                         logger.info(f"pre_call_webhook response ({response.status}): {response_text}")
                         convert_to_request_log(
                             str(response_text),
@@ -2949,7 +2951,9 @@ class TaskManager(BaseManager):
         agent_type = (self.task_config["tools_config"].get("llm_agent") or {}).get("agent_type", "simple_llm_agent")
         self.is_local = local
         if self.tts_response_cache_config and self._is_conversation_task():
-            self.tts_response_cache = TtsResponseCache(**self.tts_response_cache_config, local=local)
+            self.tts_response_cache = TtsResponseCache(
+                **self.tts_response_cache_config, memory=self.clip_memory, local=local
+            )
             wire_format = self.__fixed_line_wire_format()
             for voice_identity in self.fixed_line_voices.values() if wire_format else ():
                 self.tts_response_cache.warm(self.tts_response_cache.prefix(voice_identity, wire_format))
@@ -4379,17 +4383,34 @@ class TaskManager(BaseManager):
                     )
 
     async def __execute_function_call(
-        self, url, method, param, api_token, headers, model_args, meta_info, next_step, called_fun, **resp
+        self,
+        url,
+        method,
+        param,
+        api_token,
+        headers,
+        model_args,
+        meta_info,
+        next_step,
+        called_fun,
+        arguments=None,
+        **resp,
     ):
+        """Run one tool call. `arguments` is what the model passed; the rest is the tool's settings and the call's own."""
+        arguments = dict(arguments or {})
         self.check_if_user_online = False
         function_call_log = None
         turn_id = meta_info.get("turn_id")
         response_uid = meta_info.get("response_uid")
 
         # The call id is ours, not the model's: a reply cut off before it still needs it to fill the request.
-        if resp.get("execution_id") != self.run_id and ("execution_id" in resp or "execution_id" in str(param)):
-            logger.warning(f"Correcting LLM-generated execution_id: '{resp.get('execution_id')}' -> '{self.run_id}'")
-            resp["execution_id"] = self.run_id
+        if arguments.get("execution_id") != self.run_id and (
+            "execution_id" in arguments or "execution_id" in str(param)
+        ):
+            logger.warning(
+                f"Correcting LLM-generated execution_id: '{arguments.get('execution_id')}' -> '{self.run_id}'"
+            )
+            arguments["execution_id"] = self.run_id
 
         if called_fun.startswith(END_CALL_FUNCTION_PREFIX):
             # Lock out barge-in before the goodbye is generated, otherwise an interruption
@@ -4399,7 +4420,7 @@ class TaskManager(BaseManager):
             self._end_call_tool_call_id = resp.get("tool_call_id", "")
             if self.interruptible_hangup_message:
                 self._hangup_interruptible_window = True
-            reason = resp.get("reason", "")
+            reason = arguments.get("reason", "")
 
             logger.info(f"end_call tool invoked, reason: {reason}")
             convert_to_request_log(
@@ -4544,7 +4565,7 @@ class TaskManager(BaseManager):
             transfer_pre_call_webhook_url = tool_conf.get("pre_call_webhook_url")
             if transfer_pre_call_webhook_url:
                 # call_transfer_number is config, not an LLM arg — inject it for the template.
-                webhook_resp = dict(resp)
+                webhook_resp = dict(arguments)
                 try:
                     transfer_param = json.loads(param) if isinstance(param, str) else (param or {})
                     if transfer_param.get("call_transfer_number"):
@@ -4557,13 +4578,14 @@ class TaskManager(BaseManager):
                     webhook_resp,
                     meta_info,
                     tool_conf.get("pre_call_webhook_param"),
+                    tool_call_id=resp.get("tool_call_id", ""),
                 )
-            await self._execute_transfer_call_webhook(called_fun, url, param, resp, meta_info)
+            await self._execute_transfer_call_webhook(called_fun, url, param, {**arguments, **resp}, meta_info)
             return
 
         # switch_language tool handler (injected in BOTH flows): waits for in-flight
         if called_fun == "switch_language":
-            language_label = resp.get("language", "")
+            language_label = arguments.get("language", "")
 
             # If the requested language is already active, skip handoff and switch entirely
             if language_label == self.language:
@@ -4693,7 +4715,7 @@ class TaskManager(BaseManager):
 
         if called_fun == WEB_SEARCH_FUNCTION_NAME and self.web_search_config is not None:
             convert_to_request_log(
-                json.dumps({"query": resp.get("query", "")}),
+                json.dumps({"query": arguments.get("query", "")}),
                 meta_info,
                 None,
                 LogComponent.FUNCTION_CALL,
@@ -4702,7 +4724,7 @@ class TaskManager(BaseManager):
                 tool_name=called_fun,
             )
             search_task = asyncio.create_task(
-                self._run_web_search(resp.get("query", ""), meta_info, resp.get("tool_call_id", ""))
+                self._run_web_search(arguments.get("query", ""), meta_info, resp.get("tool_call_id", ""))
             )
             try:
                 await self.wait_for_current_message()
@@ -4739,7 +4761,7 @@ class TaskManager(BaseManager):
             return
 
         if called_fun == UPDATE_MEMORY_FUNCTION_NAME and self.call_memory is not None:
-            updates = resp.get("updates")
+            updates = arguments.get("updates")
             convert_to_request_log(
                 json.dumps({"updates": updates}, ensure_ascii=False),
                 meta_info,
@@ -4798,15 +4820,20 @@ class TaskManager(BaseManager):
         pre_call_webhook_url = tool_conf.get("pre_call_webhook_url")
         if pre_call_webhook_url:
             self.fire_pre_call_webhook(
-                pre_call_webhook_url, called_fun, resp, meta_info, tool_conf.get("pre_call_webhook_param")
+                pre_call_webhook_url,
+                called_fun,
+                arguments,
+                meta_info,
+                tool_conf.get("pre_call_webhook_param"),
+                tool_call_id=resp.get("tool_call_id", ""),
             )
             # Give the fire-and-forget dispatch a head start so the pre-call webhook
             # reaches the backend before the tool's main request proceeds.
             await asyncio.sleep(0.3)
 
-        runtime_args = self._extract_api_call_runtime_args(resp)
+        runtime_args = {**self._extract_api_call_runtime_args(resp), **copy.deepcopy(arguments)}
         try:
-            prepared_request = prepare_api_request(param, api_token, headers, **runtime_args)
+            prepared_request = prepare_api_request(param, api_token, headers, arguments=runtime_args)
         except Exception as exc:
             logger.warning(f"Could not prepare structured function call request for logging: {exc}")
             prepared_request = {
@@ -4836,7 +4863,7 @@ class TaskManager(BaseManager):
                 run_id=self.run_id,
                 return_response_metadata=True,
                 called_fun=called_fun,
-                **resp,
+                arguments={**resp, **arguments},
             )
         except asyncio.CancelledError:
             self._finalize_api_call_detail(function_call_log, error="cancelled")
@@ -5367,8 +5394,8 @@ class TaskManager(BaseManager):
 
                 if trigger_function_call:
                     self.function_call_in_flight = True  # so a parallel LID switch won't truncate it
-                    # model_extra is the model-produced arguments; the declared fields carry the
-                    # tool's api_token, its auth headers and the whole conversation history.
+                    # Only the model's arguments are logged; the other fields carry the tool's
+                    # api_token, its auth headers and the whole conversation history.
                     logger.info(
                         "Triggering function call %s url=%s method=%s seq=%s turn=%s args=%s",
                         data.called_fun,
@@ -5376,7 +5403,7 @@ class TaskManager(BaseManager):
                         data.method,
                         meta_info.get("sequence_id"),
                         meta_info.get("turn_id"),
-                        data.model_extra,
+                        data.arguments,
                     )
                     # Stamp total_stream_duration_ms before early return — function call chunk carries the final latency
                     if latency:
@@ -5960,10 +5987,10 @@ class TaskManager(BaseManager):
 
         if param is not None:
             logger.info(f"Gotten response {resp}")
-            payload = {**payload, **resp}
-
-        if self.tools["input"].io_provider != "default":
-            payload["call_sid"] = self.tools["input"].get_call_sid()
+            # The call's own fields stand over an argument of the same name. The number is the model's to pick.
+            payload = {**resp, **payload}
+            if resp.get("call_transfer_number"):
+                payload["call_transfer_number"] = resp["call_transfer_number"]
 
         self.transfer_call_events.append(
             {
@@ -6073,7 +6100,11 @@ class TaskManager(BaseManager):
                 async with session.post(
                     url, json=payload, headers=headers, allow_redirects=not customer_url
                 ) as response:
-                    response_text = await response.text()
+                    try:
+                        response_text = await read_response_text(response)
+                    except ResponseTooLarge as exc:
+                        # The transfer's outcome is in the status; an oversized body only loses its text.
+                        response_text = str(exc)
                     logger.info(f"Response from the server after call transfer: {response_text}")
                     convert_to_request_log(
                         str(response_text),
@@ -8609,9 +8640,9 @@ class TaskManager(BaseManager):
             "assistant_id": self.assistant_id,
             "local": self.is_local,
         }
-        clip = recall_clip(clip_key)
+        clip = self.clip_memory.recall(clip_key)
         if clip is None:
-            load_fixed_line_clip(synth, text, clip_key, mulaw_wire, storage)
+            load_fixed_line_clip(self.clip_memory, synth, text, clip_key, mulaw_wire, storage)
             return False
 
         meta_info = {
@@ -10902,7 +10933,7 @@ class TaskManager(BaseManager):
                 run_id=self.run_id,
                 return_response_metadata=True,
                 called_fun=tool_name,
-                **args,
+                arguments=args,
             )
         except asyncio.CancelledError:
             self._finalize_api_call_detail(call_log, error="cancelled")

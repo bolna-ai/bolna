@@ -14,7 +14,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip setuptools wheel && \
     pip install -r requirements.txt
 
-COPY telephony_server/twilio_api_server.py /app/
+COPY telephony_server/twilio_api_server.py local_auth.py /app/
 
 EXPOSE 8001
 

@@ -1,6 +1,7 @@
 import os
 
 from bolna.constants import BEDROCK_DEFAULT_BASE_URL, BEDROCK_MODEL_IDS, DEFAULT_LANGUAGE_CODE
+from bolna.helpers.function_calling_helpers import environment_key
 from .openai_llm import OpenAiLLM
 
 
@@ -17,11 +18,14 @@ class BedrockLLM(OpenAiLLM):
         **kwargs,
     ):
         family = model.split("/", 1)[-1]
-        kwargs["llm_key"] = kwargs.get("llm_key") or os.getenv("BEDROCK_API_KEY")
+        env_base_url = os.getenv("BEDROCK_BASE_URL")
+        kwargs["llm_key"] = kwargs.get("llm_key") or environment_key(
+            os.getenv("BEDROCK_API_KEY"), kwargs.get("base_url"), BEDROCK_DEFAULT_BASE_URL, env_base_url
+        )
         if not kwargs["llm_key"]:
             # Otherwise the OpenAI SDK falls back to OPENAI_API_KEY and sends our OpenAI key to Bedrock.
             raise ValueError("No API key for LLM provider bedrock: pass llm_key or set BEDROCK_API_KEY")
-        kwargs["base_url"] = kwargs.get("base_url") or os.getenv("BEDROCK_BASE_URL") or BEDROCK_DEFAULT_BASE_URL
+        kwargs["base_url"] = kwargs.get("base_url") or env_base_url or BEDROCK_DEFAULT_BASE_URL
         # Built on the bare family so reasoning params and transport follow it; only the wire id is Bedrock's.
         super().__init__(max_tokens, buffer_size, family, temperature, language, **kwargs)
         self.model = self.model_args["model"] = BEDROCK_MODEL_IDS.get(family, family)

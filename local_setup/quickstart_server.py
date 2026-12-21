@@ -2,7 +2,8 @@ import os
 import asyncio
 import uuid
 import traceback
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query, Body
+from typing import Annotated
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Path, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 import redis.asyncio as redis
 from dotenv import load_dotenv
@@ -12,6 +13,7 @@ from bolna.helpers.logger_config import configure_logger
 from bolna.models import *
 from bolna.llms import LiteLLM
 from bolna.agent_manager.assistant_manager import AssistantManager
+from local_auth import is_api_key, is_stream_token, require_api_key
 
 load_dotenv()
 logger = configure_logger(__name__)
@@ -20,10 +22,17 @@ redis_pool = redis.ConnectionPool.from_url(os.getenv("REDIS_URL"), decode_respon
 redis_client = redis.Redis.from_pool(redis_pool)
 active_websockets: List[WebSocket] = []
 
+# Agent ids are the UUIDs create_agent issues; they also name the agent's directory on disk.
+AgentId = Annotated[str, Path(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")]
+
 app = FastAPI()
+agent_routes = APIRouter(dependencies=[Depends(require_api_key)])
 
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
+    CORSMiddleware,
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -32,8 +41,8 @@ class CreateAgentPayload(BaseModel):
     agent_prompts: Optional[Dict[str, Dict[str, str]]]
 
 
-@app.get("/agent/{agent_id}")
-async def get_agent(agent_id: str):
+@agent_routes.get("/agent/{agent_id}")
+async def get_agent(agent_id: AgentId):
     """Fetches an agent's information by ID."""
     try:
         agent_data = await redis_client.get(agent_id)
@@ -47,13 +56,13 @@ async def get_agent(agent_id: str):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
-@app.post("/agent")
+@agent_routes.post("/agent")
 async def create_agent(agent_data: CreateAgentPayload):
     agent_uuid = str(uuid.uuid4())
     data_for_db = agent_data.agent_config.model_dump()
     data_for_db["assistant_status"] = "seeding"
     agent_prompts = agent_data.agent_prompts
-    logger.info(f"Data for DB {data_for_db}")
+    logger.info(f"Creating agent {agent_uuid}")
 
     if len(data_for_db["tasks"]) > 0:
         logger.info("Setting up follow up tasks")
@@ -81,8 +90,8 @@ async def create_agent(agent_data: CreateAgentPayload):
     return {"agent_id": agent_uuid, "state": "created"}
 
 
-@app.put("/agent/{agent_id}")
-async def edit_agent(agent_id: str, agent_data: CreateAgentPayload = Body(...)):
+@agent_routes.put("/agent/{agent_id}")
+async def edit_agent(agent_id: AgentId, agent_data: CreateAgentPayload = Body(...)):
     """Edits an existing agent based on the provided agent_id."""
     try:
         existing_data = await redis_client.get(agent_id)
@@ -95,7 +104,7 @@ async def edit_agent(agent_id: str, agent_data: CreateAgentPayload = Body(...)):
         new_data["assistant_status"] = "updated"
         agent_prompts = agent_data.agent_prompts
 
-        logger.info(f"Updating Agent {agent_id}: {new_data}")
+        logger.info(f"Updating agent {agent_id}")
 
         for index, task in enumerate(new_data.get("tasks", [])):
             if task.get("task_type") == "extraction":
@@ -128,8 +137,8 @@ async def edit_agent(agent_id: str, agent_data: CreateAgentPayload = Body(...)):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
-@app.delete("/agent/{agent_id}")
-async def delete_agent(agent_id: str):
+@agent_routes.delete("/agent/{agent_id}")
+async def delete_agent(agent_id: AgentId):
     """Deletes an agent by ID."""
     try:
         agent_exists = await redis_client.exists(agent_id)
@@ -144,7 +153,7 @@ async def delete_agent(agent_id: str):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
-@app.get("/all")
+@agent_routes.get("/all")
 async def get_all_agents():
     """Fetches all agents stored in Redis."""
     try:
@@ -169,18 +178,38 @@ async def get_all_agents():
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+app.include_router(agent_routes)
+
+
 #############################################################################################
 # Websocket
 #############################################################################################
 @app.websocket("/chat/v1/{agent_id}")
-async def websocket_endpoint(agent_id: str, websocket: WebSocket, user_agent: str = Query(None)):
+async def websocket_endpoint(agent_id: AgentId, websocket: WebSocket, api_key: str = Query(None)):
+    """A local client's conversation, which passes the API key as the api_key query parameter."""
+    if not is_api_key(api_key):
+        await websocket.close(code=1008)
+        return
+    await run_agent(agent_id, websocket)
+
+
+@app.websocket("/chat/v1/{agent_id}/{stream_token}")
+async def telephony_stream_endpoint(agent_id: AgentId, stream_token: str, websocket: WebSocket):
+    """A telephony provider's audio stream, which passes the token its signed connect request handed out."""
+    if not is_stream_token(agent_id, stream_token):
+        await websocket.close(code=1008)
+        return
+    await run_agent(agent_id, websocket)
+
+
+async def run_agent(agent_id: str, websocket: WebSocket):
     logger.info("Connected to ws")
     await websocket.accept()
     active_websockets.append(websocket)
     agent_config, context_data = None, None
     try:
         retrieved_agent_config = await redis_client.get(agent_id)
-        logger.info(f"Retrieved agent config: {retrieved_agent_config}")
+        logger.info(f"Loaded agent {agent_id}")
         agent_config = json.loads(retrieved_agent_config)
     except Exception as e:
         traceback.print_exc()

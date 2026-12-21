@@ -14,6 +14,14 @@ from bolna.helpers.utils import create_ws_data_packet
 logger = configure_logger(__name__)
 load_dotenv()
 
+# A web caller's audio is 16 kHz 16-bit mono: this many bytes a second when it arrives in real time.
+WEB_CALL_AUDIO_BYTES_PER_SECOND = 32_000
+# A client decides how much audio it sends and how fast. A frame past this, or audio arriving faster than the rate
+# once the burst allowance is spent, is dropped before the recording and the transcriber.
+MAX_INPUT_AUDIO_FRAME_BYTES = 5 * WEB_CALL_AUDIO_BYTES_PER_SECOND
+MAX_INPUT_AUDIO_BYTES_PER_SECOND = 4 * WEB_CALL_AUDIO_BYTES_PER_SECOND
+INPUT_AUDIO_BURST_BYTES = 10 * WEB_CALL_AUDIO_BYTES_PER_SECOND
+
 
 class DefaultInputHandler:
     def __init__(
@@ -64,6 +72,9 @@ class DefaultInputHandler:
         # agent_end_ms in user_bot_latencies.
         self.last_final_chunk_sequence_id: Optional[int] = None
         self.last_final_chunk_played_ts: Optional[float] = None
+        self._audio_allowance = INPUT_AUDIO_BURST_BYTES
+        self._audio_allowance_ts = time.monotonic()
+        self._audio_dropped = False
 
     def _end_input_stream(self, io, **meta_info):
         """Mark the caller's audio as over, tell the transcriber to close and wake mark waiters."""
@@ -74,6 +85,20 @@ class DefaultInputHandler:
         # No mark will be acknowledged on a closed stream, so playout waits must re-check now.
         if self.mark_event_meta_data is not None:
             self.mark_event_meta_data.mark_changed.set()
+
+    def _admit_audio(self, data):
+        """Whether a frame of caller audio may go on: within the frame cap and the per-second budget."""
+        now = time.monotonic()
+        refill = (now - self._audio_allowance_ts) * MAX_INPUT_AUDIO_BYTES_PER_SECOND
+        self._audio_allowance = min(INPUT_AUDIO_BURST_BYTES, self._audio_allowance + refill)
+        self._audio_allowance_ts = now
+        if len(data) > MAX_INPUT_AUDIO_FRAME_BYTES or len(data) > self._audio_allowance:
+            if not self._audio_dropped:
+                logger.warning(f"Dropping caller audio past the input budget: a {len(data)}-byte frame")
+                self._audio_dropped = True
+            return False
+        self._audio_allowance -= len(data)
+        return True
 
     def get_calculated_plivo_latency(self):
         return self.calculated_plivo_latency
@@ -254,6 +279,8 @@ class DefaultInputHandler:
             # A text chat has no transcriber consuming this queue; an audio frame here would only accumulate.
             return
         data = base64.b64decode(audio)
+        if not self._admit_audio(data):
+            return
         ws_data_packet = create_ws_data_packet(
             data=data, meta_info={"io": "default", "type": "audio", "sequence": self.input_types["audio"]}
         )

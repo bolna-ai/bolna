@@ -55,12 +55,19 @@ def _make_self():
     return me
 
 
+class _FakeContent:
+    async def iter_any(self):
+        yield b"ok"
+
+
 class _FakeResponse:
     status = 200
     headers = {"Content-Type": "application/json"}
+    url = "https://hook.example/notify"
+    content = _FakeContent()
 
-    async def text(self):
-        return "ok"
+    def get_encoding(self):
+        return "utf-8"
 
     async def __aenter__(self):
         return self
@@ -221,7 +228,12 @@ async def test_pre_call_webhook_recorded_in_api_call_details():
         patch("bolna.agent_manager.task_manager.convert_to_request_log"),
     ):
         TaskManager.fire_pre_call_webhook(
-            me, "https://hook.example/notify", "custom_task_transfer", {"reason": "x"}, {"turn_id": 1}
+            me,
+            "https://hook.example/notify",
+            "custom_task_transfer",
+            {"reason": "x"},
+            {"turn_id": 1},
+            tool_call_id="tc-1",
         )
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -229,6 +241,7 @@ async def test_pre_call_webhook_recorded_in_api_call_details():
     assert len(me.function_tool_api_call_details) == 1
     detail = me.function_tool_api_call_details[0]
     assert detail["tool_name"] == "custom_task_transfer:pre_call_webhook"
+    assert detail["tool_call_id"] == "tc-1"
     assert detail["url"] == "https://hook.example/notify"
     assert detail["status"] == "completed"  # finalized after the POST
     assert detail["response_status_code"] == 200
@@ -469,6 +482,18 @@ async def test_transfer_to_operator_url_may_be_internal(monkeypatch, local_http_
     assert paths == ["/transfer"]
 
 
+async def test_an_oversized_transfer_response_keeps_the_transfer_outcome(monkeypatch, local_http_server):
+    port, paths = local_http_server
+    monkeypatch.setattr("bolna.helpers.function_calling_helpers._is_disallowed_ip", lambda ip: False)
+    monkeypatch.setattr("bolna.helpers.function_calling_helpers.MAX_RESPONSE_BYTES", 1)
+    me = _make_transfer_post_self()
+
+    await _post_transfer(me, f"http://127.0.0.1:{port}/transfer")
+
+    assert me._finalize_api_call_detail.call_args.kwargs["status_code"] == 200
+    assert me.transfer_call_events[-1]["success"] is True
+
+
 def test_build_call_context_has_common_fields_only():
     """Call context carries the common call-state fields — and NO transfer-specific ones."""
     me = _make_self()
@@ -534,7 +559,7 @@ async def _drive_transfer(me):
             "transfer_call",  # called_fun
             model_response=[{"x": 1}],
             tool_call_id="tc-1",
-            reason="billing question",
+            arguments={"reason": "billing question"},
             textual_response=None,
         )
 
@@ -552,6 +577,7 @@ async def test_transfer_call_fires_pre_call_webhook_when_configured():
     assert args[0] == "https://hook.example/notify"  # webhook_url
     assert args[1] == "transfer_call"  # called_fun
     assert args[4] == {"note": "%(reason)s"}  # webhook_param
+    assert me.fire_pre_call_webhook.call_args.kwargs["tool_call_id"] == "tc-1"
     # call_transfer_number (a static config value, not an LLM arg) is injected into the args
     # so %(call_transfer_number)s can resolve in the webhook template.
     assert args[2].get("call_transfer_number") == "+15559998888"

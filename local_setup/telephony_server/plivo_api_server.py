@@ -1,12 +1,14 @@
 import os
-import json
-import requests
-import uuid
-from dotenv import load_dotenv
-import redis.asyncio as redis
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse
+from urllib.parse import parse_qsl, urlencode
+
 import plivo
+import requests
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
+from plivo.utils import validate_v3_signature
+
+from local_auth import public_base_url, require_api_key, stream_token
 
 app = FastAPI()
 load_dotenv()
@@ -38,7 +40,12 @@ def populate_ngrok_tunnels():
         print(f"Error: Unable to fetch data. Status code: {response.status_code}")
 
 
-@app.post("/call")
+def connect_url(telephony_host, bolna_host, agent_id):
+    """The URL Plivo requests when the call is answered, and signs."""
+    return f"{telephony_host}/plivo_connect?{urlencode({'bolna_host': bolna_host, 'agent_id': agent_id})}"
+
+
+@app.post("/call", dependencies=[Depends(require_api_key)])
 async def make_call(request: Request):
     try:
         call_details = await request.json()
@@ -60,7 +67,7 @@ async def make_call(request: Request):
         call = plivo_client.calls.create(
             from_=plivo_phone_number,
             to_=call_details.get("recipient_phone_number"),
-            answer_url=f"{telephony_host}/plivo_connect?bolna_host={bolna_host}&agent_id={agent_id}",
+            answer_url=connect_url(telephony_host, bolna_host, agent_id),
             hangup_url=f"{telephony_host}/plivo_hangup_callback",
             answer_method="POST",
         )
@@ -74,8 +81,20 @@ async def make_call(request: Request):
 
 @app.post("/plivo_connect")
 async def plivo_connect(request: Request, bolna_host: str = Query(...), agent_id: str = Query(...)):
+    params = dict(parse_qsl((await request.body()).decode(), keep_blank_values=True))
+    signed = validate_v3_signature(
+        "POST",
+        connect_url(public_base_url(request), bolna_host, agent_id),
+        request.headers.get("X-Plivo-Signature-V3-Nonce", ""),
+        plivo_auth_token,
+        request.headers.get("X-Plivo-Signature-V3", ""),
+        params,
+    )
+    if not signed:
+        raise HTTPException(status_code=403, detail="Request is not signed by Plivo")
+
     try:
-        bolna_websocket_url = f"{bolna_host}/chat/v1/{agent_id}"
+        bolna_websocket_url = f"{bolna_host}/chat/v1/{agent_id}/{stream_token(agent_id)}"
 
         response = """
         <Response>
