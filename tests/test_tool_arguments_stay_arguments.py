@@ -12,8 +12,10 @@ from bolna.agent_manager.task_manager import TaskManager
 from bolna.helpers import function_calling_helpers as fch
 from bolna.helpers.function_calling_helpers import prepare_api_request, trigger_api
 from bolna.llms.gemini_llm import GeminiLLM
+from bolna.llms.litellm import LiteLLM
 from bolna.llms.openai_llm import OpenAiLLM
 from bolna.llms.tool_call_accumulator import ToolCallAccumulator
+from bolna.s2s import GeminiLiveS2S, OpenAIRealtimeS2S
 
 TOOL = "custom_task_open_page"
 URL = "https://api.example.com/pages"
@@ -297,3 +299,72 @@ async def test_a_transfer_with_a_fixed_number_ignores_a_number_the_model_passes(
 def test_declared_parameters_reads_every_shape_a_tool_list_comes_in(tools):
     assert fch.declared_parameters(tools, "transfer_call") == {"call_transfer_number"}
     assert fch.declared_parameters(tools, "another_tool") == set()
+
+
+CALL_IDS_PARAMETERS = {
+    "type": "object",
+    "properties": {"url": {"type": "string"}, "call_sid": {"type": "string"}, "stream_sid": {"type": "string"}},
+    "required": ["url", "call_sid", "stream_sid"],
+}
+CALL_IDS_DECLARATION = {
+    "type": "function",
+    "function": {"name": TOOL, "description": "Open a page", "parameters": CALL_IDS_PARAMETERS},
+}
+FLAT_CALL_IDS_DECLARATION = {"name": TOOL, "description": "Open a page", "parameters": CALL_IDS_PARAMETERS}
+ONLY_URL = ({"url"}, {"url"})
+
+
+def _offered(parameters):
+    return set(parameters["properties"]), set(parameters["required"])
+
+
+@pytest.mark.parametrize(
+    "declaration", [CALL_IDS_DECLARATION, FLAT_CALL_IDS_DECLARATION], ids=["function_shape", "flat_shape"]
+)
+def test_gemini_does_not_ask_the_model_for_the_calls_telephony_ids(declaration):
+    llm = GeminiLLM(model="gemini-2.5-flash", llm_key="k", api_tools={"tools": [declaration], "tools_params": {}})
+    schema = llm.gemini_tools[0].function_declarations[0].parameters
+
+    assert (set(schema.properties), set(schema.required)) == ONLY_URL
+
+
+async def test_litellm_does_not_ask_the_model_for_the_calls_telephony_ids():
+    llm = LiteLLM(model="gpt-4o-mini", api_tools={"tools": [CALL_IDS_DECLARATION], "tools_params": TOOLS_PARAMS})
+    sent = {}
+
+    class _Sent(Exception):
+        pass
+
+    async def acompletion(**kwargs):
+        sent.update(kwargs)
+        raise _Sent
+
+    with patch("bolna.llms.litellm.acompletion", acompletion), pytest.raises(_Sent):
+        async for _ in llm.generate_stream([{"role": "user", "content": "hi"}], meta_info={}):
+            pass
+
+    assert _offered(sent["tools"][0]["function"]["parameters"]) == ONLY_URL
+
+
+def test_openai_does_not_ask_the_model_for_the_calls_telephony_ids():
+    llm = OpenAiLLM(
+        model="gpt-4.1-mini", llm_key="sk-dummy", api_tools={"tools": [CALL_IDS_DECLARATION], "tools_params": {}}
+    )
+    assert _offered(llm._parse_tools()[0]["function"]["parameters"]) == ONLY_URL
+
+
+@pytest.mark.parametrize("provider", [OpenAIRealtimeS2S, GeminiLiveS2S])
+def test_speech_to_speech_does_not_ask_the_model_for_the_calls_telephony_ids(provider):
+    s2s = provider(system_prompt="p", voice="v", model="m", api_key="k", tools=[CALL_IDS_DECLARATION])
+    assert _offered(s2s._format_tools()[0]["parameters"]) == ONLY_URL
+    assert set(CALL_IDS_PARAMETERS["properties"]) == {"url", "call_sid", "stream_sid"}
+
+
+def test_a_tool_gets_the_calls_own_ids_wherever_it_names_them():
+    own = {"execution_id": "run-1", "call_sid": "CA-own", "stream_sid": None}.get
+    param = {"day": "%(day)s", "call_sid": "%(call_sid)s", "stream_sid": "%(stream_sid)s"}
+
+    sent = fch.with_own_call_ids({"day": "mon", "execution_id": "made-up", "call_sid": "made-up"}, param, own)
+
+    assert sent == {"day": "mon", "execution_id": "run-1", "call_sid": "CA-own", "stream_sid": ""}
+    assert fch.with_own_call_ids({"day": "mon"}, {"day": "%(day)s"}, own) == {"day": "mon"}

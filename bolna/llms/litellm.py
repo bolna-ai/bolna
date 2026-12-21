@@ -15,7 +15,7 @@ from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
 from .message_models import strip_internal_keys
 from .routing_stream import read_routing_stream
-from bolna.helpers.function_calling_helpers import environment_key, tool_names
+from bolna.helpers.function_calling_helpers import environment_key, strip_server_owned_ids, tool_names
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -90,7 +90,7 @@ class LiteLLM(BaseLLM):
             _tools = tools if tools is not None else self.tools
             _tools = json.loads(_tools) if isinstance(_tools, str) else _tools
             if _tools:  # omit tools when none are visible this turn (an empty array is a 400)
-                model_args["tools"] = _tools
+                model_args["tools"] = strip_server_owned_ids(_tools)
                 model_args["tool_choice"] = tool_choice or "auto"
                 model_args["parallel_tool_calls"] = False
 
