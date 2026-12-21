@@ -91,12 +91,12 @@ PERMANENT_INIT_ERRORS = ACCOUNT_ERRORS | {"invalid_request", "not_found"}
 
 AUDIO_QUALITIES = {"low", "medium", "high"}
 
-# Voice display names resolve to catalog ids once per process, not once per call: the task
-# manager builds a fresh synthesizer for every call, and the GET /v1/voices round trip sits
-# on the connect path. The catalog is global (never key-scoped), so (host, model, name) is the
-# whole key; failures are never cached, so a typo keeps failing loudly and a voice added to
-# the catalog later is picked up without a restart.
-_VOICE_IDS = {}  # (host, model, lowercased display name) -> voice id
+# Voice display names resolve to catalog ids once per process and API key, not once per call:
+# the task manager builds a fresh synthesizer for every call, and the GET /v1/voices round trip
+# sits on the connect path. An entry answers only for the key that resolved it. Failures are
+# never cached, so a typo keeps failing loudly and a voice added to the catalog later is picked
+# up without a restart.
+_VOICE_IDS = {}  # (host, API key, model, lowercased display name) -> voice id
 
 
 def _retry_delay(retry_after, attempt):
@@ -335,7 +335,7 @@ class KalpaSynthesizer(StreamSynthesizer):
 
     async def _resolve_voice_id(self):
         """Return the opaque voice id, resolving a display name via GET /v1/voices?model=
-        once per process (see _VOICE_IDS).
+        once per process and API key (see _VOICE_IDS).
 
         Names match case-insensitively, on the full name ("Kiara (hindi)") or its base
         before the qualifier ("Kiara") — so agent configs don't have to carry UUIDs. With a
@@ -346,7 +346,7 @@ class KalpaSynthesizer(StreamSynthesizer):
             return self.voice_id
 
         wanted = self.voice.strip().lower()
-        cache_key = (self.kalpa_host, self.model, wanted)
+        cache_key = (self.kalpa_host, self.api_key, self.model, wanted)
         cached = _VOICE_IDS.get(cache_key)
         if cached:
             self.voice_id = cached

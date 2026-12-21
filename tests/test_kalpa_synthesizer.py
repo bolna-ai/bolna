@@ -55,7 +55,8 @@ def _synth(**kwargs):
     kwargs.setdefault("voice_id", VOICE_ID)
     kwargs.setdefault("stream", True)
     kwargs.setdefault("use_mulaw", True)
-    s = KalpaSynthesizer(synthesizer_key=KEY, task_manager_instance=MagicMock(), **kwargs)
+    kwargs.setdefault("synthesizer_key", KEY)
+    s = KalpaSynthesizer(task_manager_instance=MagicMock(), **kwargs)
     s.task_manager_instance.is_sequence_id_in_current_ids.return_value = True
     s.websocket = MagicMock()
     s.websocket.send = AsyncMock()
@@ -334,6 +335,26 @@ def test_voice_resolution_is_cached_across_instances(monkeypatch):
 
     monkeypatch.setattr("bolna.synthesizer.kalpa_synthesizer.aiohttp.ClientSession", boom)
     assert asyncio.run(_synth(voice_id=None, voice=" KIARA ")._resolve_voice_id()) == VOICE_ID
+
+
+def test_voice_resolution_is_cached_per_api_key(monkeypatch):
+    """A name resolved with one account's key never answers for another key."""
+    other_key = "kalpa_sk_test_other"
+
+    def resolve(key):
+        return asyncio.run(_synth(voice_id=None, voice="Kiara", synthesizer_key=key)._resolve_voice_id())
+
+    _patch_http(monkeypatch, CATALOG)
+    assert resolve(KEY) == VOICE_ID
+    session = _patch_http(monkeypatch, {"data": [{"id": "id-kiara-other", "name": "Kiara (hindi)"}]})
+    assert resolve(other_key) == "id-kiara-other"
+    assert session.get_kwargs["headers"] == {"Authorization": f"Bearer {other_key}"}
+
+    def boom(*a, **k):
+        raise AssertionError("each key must reuse its own cached id")
+
+    monkeypatch.setattr("bolna.synthesizer.kalpa_synthesizer.aiohttp.ClientSession", boom)
+    assert (resolve(KEY), resolve(other_key)) == (VOICE_ID, "id-kiara-other")
 
 
 # ----------------------------------------------------------------------
