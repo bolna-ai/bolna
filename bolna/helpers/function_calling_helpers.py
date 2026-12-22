@@ -44,8 +44,25 @@ def _parse_blocked_networks(cidrs):
     return tuple(networks)
 
 
-# Comma-separated CIDRs treated as internal on top of the non-public ranges.
-_BLOCKED_NETWORKS = _parse_blocked_networks(os.getenv("OUTBOUND_BLOCKED_CIDRS", ""))
+def _own_network():
+    """The /16 around this host's own IPv4 address when that address counts as public, else nothing."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))  # a UDP connect only picks the source address; nothing is sent
+            address = probe.getsockname()[0]
+    except OSError:
+        return ()
+    if not ipaddress.ip_address(address).is_global:
+        return ()
+    # shortcut: /16 is a guess, since a container often sees its own address as a /32; set the variable if it is wrong.
+    network = ipaddress.ip_network(f"{address}/16", strict=False)
+    logger.warning(f"OUTBOUND_BLOCKED_CIDRS is not set; blocking outbound requests to this host's network {network}")
+    return (network,)
+
+
+# Comma-separated CIDRs treated as internal on top of the non-public ranges. They replace the default, which is
+# this host's own network: an internal network can be numbered from public address space.
+_BLOCKED_NETWORKS = _parse_blocked_networks(os.getenv("OUTBOUND_BLOCKED_CIDRS", "")) or _own_network()
 
 
 class SSRFError(ValueError):
