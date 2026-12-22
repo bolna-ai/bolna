@@ -14,6 +14,7 @@ from pydub.generators import Sine
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.constants import WEBCALL_TTS_SAMPLE_RATE
 from bolna.output_handlers.telephony_providers.freeswitch import FreeSwitchOutputHandler
+from bolna.providers import SUPPORTED_OUTPUT_TELEPHONY_HANDLERS
 
 TONE_HZ = 440
 CLIP_SECONDS = 2.0
@@ -69,7 +70,7 @@ async def test_a_freeswitch_web_call_plays_the_clip_as_recorded():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["plivo", "twilio", "exotel", "vobiz", "sip-trunk"])
+@pytest.mark.parametrize("provider", SUPPORTED_OUTPUT_TELEPHONY_HANDLERS)
 async def test_a_phone_call_gets_the_clip_as_8k_mulaw(provider):
     packet = await queued_clip(MagicMock(get_provider=lambda: provider))
     assert packet["meta_info"]["format"] == "mulaw"

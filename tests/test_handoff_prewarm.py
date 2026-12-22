@@ -74,6 +74,7 @@ def _tm(cache=None):
     tm._TaskManager__handoff_text_for = TaskManager._TaskManager__handoff_text_for.__get__(tm, TaskManager)
     # Bind the real wire helper so the provider drives mulaw-vs-pcm, not a truthy MagicMock.
     tm._TaskManager__mulaw_wire = TaskManager._TaskManager__mulaw_wire.__get__(tm, TaskManager)
+    tm._TaskManager__wire_format = TaskManager._TaskManager__wire_format.__get__(tm, TaskManager)
     return tm
 
 
