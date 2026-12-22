@@ -2,7 +2,7 @@
 
 A model may call a custom tool without its custom_task_ prefix, padded, namespaced or re-cased.
 Such a call must reach the configured tool, with its own filler, config and required-fields check,
-instead of going out without its configuration.
+instead of going out without its configuration. A tool not offered this turn does not run.
 """
 
 import logging
@@ -44,9 +44,9 @@ async def _aiter(items):
         yield item
 
 
-def _chunk(parts=(), text=None):
+def _chunk(parts=(), text=None, usage=None):
     return SimpleNamespace(
-        usage_metadata=None,
+        usage_metadata=usage,
         candidates=[SimpleNamespace(content=SimpleNamespace(parts=list(parts)))],
         response_id="r1",
         text=text,
@@ -95,15 +95,20 @@ class TestGemini:
         )
 
     @staticmethod
-    async def _stream(llm, name="lookup_order", args=None, spoken_first=None):
+    async def _stream(llm, name="lookup_order", args=None, spoken_first=None, before=(), usage=None, meta_info=None):
         call = types.FunctionCall(name=name, args={"order_id": "A-100"} if args is None else args, id="call_1")
         part = types.Part(function_call=call, thought_signature=b"signature")
         chunks = [_chunk(text=spoken_first)] if spoken_first else []
-        chunks.append(_chunk(parts=[part]))
+        chunks.append(_chunk(parts=[*before, part], usage=usage))
         llm.client = MagicMock()
         llm.client.aio.models.generate_content_stream = AsyncMock(return_value=_aiter(chunks))
         with patch("bolna.llms.gemini_llm.convert_to_request_log"):
-            return [c async for c in llm.generate_stream([{"role": "user", "content": "hi"}], meta_info={})]
+            return [
+                c
+                async for c in llm.generate_stream(
+                    [{"role": "user", "content": "hi"}], meta_info={} if meta_info is None else meta_info
+                )
+            ]
 
     @staticmethod
     def _payload(chunks):
@@ -134,8 +139,34 @@ class TestGemini:
 
     async def test_a_recased_builtin_reaches_its_own_branch(self):
         """task_manager branches on the called_fun prefix, so a builtin must arrive resolved."""
-        payload = self._payload(await self._stream(self._llm(), name="Transfer_Call_Support"))
+        transfer = {"type": "function", "function": {**DECLARATION["function"], "name": "transfer_call_support"}}
+        llm = GeminiLLM(
+            model="gemini-2.5-flash",
+            llm_key="k",
+            api_tools={"tools": [DECLARATION, transfer], "tools_params": TOOLS_PARAMS},
+        )
+        payload = self._payload(await self._stream(llm, name="Transfer_Call_Support"))
         assert payload.called_fun == "transfer_call_support"
+
+    @pytest.mark.parametrize("name", ["ghost_tool", "end_call_now", "transfer_call", "transfer_call_support"])
+    async def test_a_tool_not_offered_is_dropped_and_the_turn_keeps_its_usage(self, name):
+        """transfer_call_support is configured but not offered."""
+        usage = SimpleNamespace(
+            prompt_token_count=40, candidates_token_count=2, thoughts_token_count=0, cached_content_token_count=0
+        )
+        meta_info = {}
+        chunks = await self._stream(self._llm(), name=name, usage=usage, meta_info=meta_info)
+
+        assert [(c.data, c.is_function_call, c.input_tokens) for c in chunks] == [("", False, 40)]
+        assert meta_info["_non_fatal_errors"][0]["error"] == name
+
+    async def test_calls_after_a_dropped_first_call_do_not_run(self):
+        ghost = types.Part(
+            function_call=types.FunctionCall(name="ghost_tool", args={}, id="c0"), thought_signature=b"s"
+        )
+        chunks = await self._stream(self._llm(), before=[ghost])
+
+        assert not any(c.is_function_call or c.function_name for c in chunks)
 
     async def test_history_keeps_the_emitted_name_with_and_without_the_cached_part(self):
         """The thought_signature belongs to the call as emitted, so history must replay that name."""
