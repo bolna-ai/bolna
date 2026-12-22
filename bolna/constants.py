@@ -383,8 +383,13 @@ RESERVED_LLM_REQUEST_KEYS = frozenset(
 )
 # Key for an endpoint whose key was not given and may not come from the environment, so no SDK fills one in itself.
 NO_API_KEY = "none"
-# OpenAI's own API hosts, regional ones included.
-OPENAI_API_HOSTS = frozenset({"api.openai.com", "us.api.openai.com", "eu.api.openai.com", "in.api.openai.com"})
+# OpenAI's own APIs, regional ones included.
+OPENAI_API_URLS = (
+    "https://api.openai.com",
+    "https://us.api.openai.com",
+    "https://eu.api.openai.com",
+    "https://in.api.openai.com",
+)
 # Each provider's own API: with the endpoint the environment names, the only place its environment key goes.
 LLM_PROVIDER_API_URLS = {
     LLMProvider.OPENAI.value: "https://api.openai.com/v1",
