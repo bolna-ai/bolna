@@ -518,6 +518,42 @@ def substitute_var_markers(obj, values):
         return obj  # Primitives returned as-is
 
 
+# A JSON escape, a quote, %%, or a %(name)s placeholder with any conversion the % operator takes.
+_TEMPLATE_TOKEN = re.compile(
+    r'\\.|"|%%|%\((?P<name>[^)]*)\)(?P<conversion>[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa])', re.DOTALL
+)
+
+
+def fill_json_template(template, values):
+    """Fill the %(name)s placeholders of a JSON template so that a value can only ever be a value, never more JSON."""
+    in_string = False
+
+    def fill(match):
+        nonlocal in_string
+        token = match.group(0)
+        if token == '"':
+            in_string = not in_string
+        if token == "%%":
+            return "%"
+        name = match.group("name")
+        if name is None:
+            return token
+        value = values[name]
+        if isinstance(value, (list, dict)):
+            value = json.dumps(value)
+        text = ("%" + match.group("conversion")) % (value,)
+        if in_string:
+            return json.dumps(text, ensure_ascii=False)[1:-1]
+        # Outside quotes a value may be any JSON value, or several of them for a list the template opened.
+        try:
+            json.loads(f"[{text}]")
+        except ValueError:
+            raise ValueError(f"the value of {name} is not valid JSON where the template uses it") from None
+        return text
+
+    return _TEMPLATE_TOKEN.sub(fill, template)
+
+
 def prepare_api_request(param, api_token, headers_data, arguments=None, **kwargs):
     """The request a tool sends: `param` filled from `arguments`, a dict so that an argument may carry any name."""
     kwargs = {**kwargs, **(arguments or {})}
@@ -533,12 +569,7 @@ def prepare_api_request(param, api_token, headers_data, arguments=None, **kwargs
             if isinstance(param, dict):
                 param = json.dumps(param)
 
-            # JSON-serialize complex values (lists, dicts) for proper string substitution
-            # Python's % formatting uses repr() which produces single quotes,
-            # but JSON requires double quotes for valid JSON output
-            json_kwargs = {k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in kwargs.items()}
-
-            request_body = param % json_kwargs
+            request_body = fill_json_template(param, kwargs)
             api_params = json.loads(request_body)
 
     headers = {"Content-Type": "application/json"}
