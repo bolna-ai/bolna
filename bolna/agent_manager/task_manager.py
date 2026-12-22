@@ -2813,11 +2813,8 @@ class TaskManager(BaseManager):
             logger.info(f"Graph agent config: {llm_config}")
             logger.info(f"RAG server URL: {rag_server_url}")
 
-            # Set RAG server URL in environment for GraphAgent to use
-            os.environ["RAG_SERVER_URL"] = rag_server_url
-
             # Inject provider credentials for routing and response generation
-            injected_cfg = dict(llm_config)
+            injected_cfg = {**llm_config, "rag_server_url": rag_server_url}
             if "llm_key" in self.kwargs:
                 injected_cfg["llm_key"] = self.kwargs["llm_key"]
             if "base_url" in self.kwargs:
@@ -2884,11 +2881,8 @@ class TaskManager(BaseManager):
             logger.info(f"Knowledge agent config: {llm_config}")
             logger.info(f"RAG server URL: {rag_server_url}")
 
-            # Set RAG server URL in environment for KnowledgeAgent to use
-            os.environ["RAG_SERVER_URL"] = rag_server_url
-
             # Inject provider credentials and endpoints into KnowledgeAgent config
-            injected_cfg = dict(llm_config)
+            injected_cfg = {**llm_config, "rag_server_url": rag_server_url}
             if "llm_key" in self.kwargs:
                 injected_cfg["llm_key"] = self.kwargs["llm_key"]
             if "base_url" in self.kwargs:

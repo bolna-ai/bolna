@@ -323,11 +323,10 @@ Please respond to the user's query using the above context when relevant. If the
 
 class RAGServiceClientSingleton:
     """
-    Singleton wrapper for RAG service client to avoid creating multiple sessions.
+    One RAG service client per server URL, so calls to a server share its session.
     """
 
-    _instance = None
-    _client = None
+    _clients: Dict[str, RAGServiceClient] = {}
 
     @classmethod
     async def get_client(cls, rag_server_url: str) -> RAGServiceClient:
@@ -340,16 +339,13 @@ class RAGServiceClientSingleton:
         Returns:
             RAGServiceClient instance
         """
-        if cls._instance is None or cls._client is None:
-            cls._client = RAGServiceClient(rag_server_url)
-            cls._instance = cls
-
-        return cls._client
+        if rag_server_url not in cls._clients:
+            cls._clients[rag_server_url] = RAGServiceClient(rag_server_url)
+        return cls._clients[rag_server_url]
 
     @classmethod
     async def close_client(cls):
-        """Close the client if it exists."""
-        if cls._client:
-            await cls._client.close()
-            cls._client = None
-            cls._instance = None
+        """Close every client."""
+        while cls._clients:
+            _, client = cls._clients.popitem()
+            await client.close()
