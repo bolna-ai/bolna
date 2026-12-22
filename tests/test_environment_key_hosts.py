@@ -26,6 +26,7 @@ def _transcriber_key(**kwargs):
     [
         ({}, "env-key"),
         ({"transcriber_host": "in.api.openai.com"}, "env-key"),
+        ({"transcriber_host": "us.api.openai.com"}, "env-key"),
         ({"transcriber_host": "eu.api.openai.com"}, "env-key-eu"),
         ({"transcriber_host": "asr.example"}, NO_API_KEY),
         ({"transcriber_host": "eu.asr.example"}, NO_API_KEY),
