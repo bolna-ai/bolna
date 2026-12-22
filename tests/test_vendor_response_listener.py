@@ -1,11 +1,12 @@
-"""Every response from an LLM vendor on the shared HTTP clients reaches the vendor response listener: each attempt the
-SDK retries, tagged with whether Bolna's own key sent it, and a failing listener never fails the request."""
+"""Every request to an LLM vendor on the shared HTTP clients reaches the vendor response listener: each attempt the
+SDK retries and each one that got no response, tagged with whether Bolna's own key sent it, and a failing listener
+never fails the request."""
 
 import httpx
 import pytest
 from openai import AsyncOpenAI
 
-from bolna.llms.http_client_pool import VendorResponse, get_shared_http_client, set_vendor_response_listener
+from bolna.llms.http_client_pool import VendorResponse, _VendorReportingClient, set_vendor_response_listener
 
 PLATFORM_KEY = "platform-key"
 COMPLETION = {
@@ -28,9 +29,8 @@ def heard(monkeypatch):
 
 
 def _client(handler) -> httpx.AsyncClient:
-    """A client with the shared pool's own hooks, on a transport that answers locally."""
-    hooks = get_shared_http_client(base_url="https://api.sarvam.ai/v1", http2=False).event_hooks
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler), event_hooks=hooks)
+    """The shared pool's client, on a transport that answers locally."""
+    return _VendorReportingClient(transport=httpx.MockTransport(handler))
 
 
 async def test_each_retried_attempt_is_heard(heard):
@@ -65,6 +65,24 @@ async def test_key_owner_is_told_apart(heard, url, headers, expected):
         await client.post(url, headers=headers)
 
     assert [response.platform_key for response in heard] == ([] if expected is None else [expected])
+
+
+async def test_a_request_without_a_response_is_heard_once(heard):
+    def timed_out(request):
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    async with _client(timed_out) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            await client.post("https://api.sarvam.ai/v2/systemone", headers={"api-subscription-key": PLATFORM_KEY})
+
+    assert heard == [VendorResponse("sarvam", "/v2/systemone", None, True)]
+
+
+async def test_a_path_bolna_does_not_call_is_heard_as_other(heard):
+    async with _client(lambda request: httpx.Response(404)) as client:
+        await client.post("https://api.sarvam.ai/anything/a-customer/chose")
+
+    assert heard == [VendorResponse("sarvam", "other", 404, False)]
 
 
 async def test_a_failing_listener_does_not_fail_the_request(heard):
