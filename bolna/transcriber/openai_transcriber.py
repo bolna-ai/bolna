@@ -16,9 +16,11 @@ from websockets.exceptions import InvalidHandshake, ConnectionClosed, Connection
 
 from .base_transcriber import BaseTranscriber
 from bolna.constants import (
+    OPENAI_API_HOSTS,
     OPENAI_TRANSCRIBER_HEARTBEAT_INTERVAL_S,
     OPENAI_TRANSCRIBER_UTTERANCE_TIMEOUT_S,
 )
+from bolna.helpers.function_calling_helpers import environment_key
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
@@ -63,7 +65,11 @@ class OpenAITranscriber(BaseTranscriber):
 
         self.api_host = kwargs.get("transcriber_host", os.getenv("OPENAI_REALTIME_HOST", "api.openai.com"))
         _default_key_env = "OPENAI_API_KEY_EU" if "eu." in self.api_host else "OPENAI_API_KEY"
-        self.api_key = kwargs.get("transcriber_key", os.getenv(_default_key_env))
+        self.api_key = kwargs.get("transcriber_key") or environment_key(
+            os.getenv(_default_key_env),
+            f"https://{self.api_host}",
+            *(f"https://{host}" for host in (*OPENAI_API_HOSTS, os.getenv("OPENAI_REALTIME_HOST")) if host),
+        )
 
         self.transcriber_output_queue = output_queue
         self.transcription_task = None

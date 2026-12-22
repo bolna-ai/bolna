@@ -33,7 +33,7 @@ from .openai_base import OpenAICompatibleLLM
 from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
 from .message_models import strip_internal_keys
-from bolna.helpers.function_calling_helpers import tool_names
+from bolna.helpers.function_calling_helpers import environment_key, tool_names
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -142,7 +142,12 @@ class AzureLLM(OpenAICompatibleLLM):
                 f"Azure OpenAI endpoint must be an https URL on {', '.join(azure_openai_allowed_domains())}; "
                 "set AZURE_OPENAI_ALLOWED_DOMAINS to allow others"
             )
-        api_key = kwargs.get("llm_key", os.getenv("AZURE_OPENAI_API_KEY"))
+        api_key = kwargs.get("llm_key") or environment_key(
+            os.getenv("AZURE_OPENAI_API_KEY"),
+            azure_endpoint,
+            os.getenv("AZURE_OPENAI_ENDPOINT"),
+            os.getenv("AZURE_OPENAI_BASE_URL"),
+        )
         api_version = kwargs.get("api_version", os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"))
 
         http_client = get_shared_http_client(base_url=azure_endpoint, http2=False)

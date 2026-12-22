@@ -27,6 +27,7 @@ from bolna.constants import (
     LLM_PROVIDER_API_URLS,
     LLM_VENDOR_ENDPOINTS,
     NO_API_KEY,
+    OPENAI_API_HOSTS,
     default_reasoning_effort,
     is_reasoning_model,
     routes_thinking_on_responses,
@@ -53,7 +54,7 @@ logger = configure_logger(__name__)
 load_dotenv()
 
 # OpenAI hosts verified to serve Responses over WebSocket; any other endpoint streams over HTTP.
-RESPONSES_WS_HOSTS = frozenset({"api.openai.com", "eu.api.openai.com", "in.api.openai.com"})
+RESPONSES_WS_HOSTS = OPENAI_API_HOSTS
 
 
 # OpenAI cannot continue from the chained previous_response_id: the turn is re-run on full history
