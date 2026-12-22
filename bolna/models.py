@@ -61,6 +61,7 @@ from .constants import (
     SARVAM_LOUDNESS_MIN,
     SMALLEST_TTS_SPEED_MAX,
     SMALLEST_TTS_SPEED_MIN,
+    SONIOX_ENDPOINT_FIELDS,
     TTS_AUDIO_SETTINGS,
     TTS_CONTROL_MODEL_PREFIXES,
     TTS_CONTROL_MODELS,
@@ -511,7 +512,7 @@ class Transcriber(BaseModel):
             for path, leg in legs:
                 if not isinstance(leg, dict):
                     continue
-                if leg.get("provider") in (TranscriberProvider.ZOOM_SCRIBE.value, TranscriberProvider.SONIOX.value):
+                if leg.get("provider") == TranscriberProvider.ZOOM_SCRIBE.value:
                     try:
                         # Keep arbitrary runtime fields and avoid validating fallbacks twice.
                         config = Transcriber.model_validate(
@@ -520,6 +521,12 @@ class Transcriber(BaseModel):
                         leg.update(config.model_dump(exclude_unset=True))
                     except ValidationError as e:
                         problems.extend(f"{path}: {err['msg']}" for err in e.errors())
+                endpoint_settings = {k: leg[k] for k in SONIOX_ENDPOINT_FIELDS if leg.get(k) is not None}
+                if endpoint_settings:
+                    try:
+                        leg.update(Transcriber.model_validate(endpoint_settings).model_dump(exclude_unset=True))
+                    except ValidationError as e:
+                        problems += [".".join([path, *map(str, err["loc"])]) + f": {err['msg']}" for err in e.errors()]
                 if leg.get("bolna_config") is not None:
                     try:
                         # Kept as validated, so a numeric string reaches the server as a number.

@@ -195,6 +195,8 @@ SONIOX_REGION_HOSTS = {
     "in": "stt-rt.in.soniox.com",
     "jp": "stt-rt.jp.soniox.com",
 }
+# Transcriber config fields that tune Soniox's end of turn.
+SONIOX_ENDPOINT_FIELDS = ("endpoint_delay_ms", "endpoint_sensitivity", "endpoint_latency_level")
 SONIOX_ENDPOINT_TOKEN = "<end>"  # sentinel token emitted when the speaker stops
 SONIOX_FINALIZE_TOKEN = "<fin>"  # closes the tokens a {"type": "finalize"} request flushed
 # Ceiling on dropping a finalized turn's leftovers, in case its <fin> never comes back.
