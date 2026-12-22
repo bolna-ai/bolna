@@ -11,6 +11,7 @@ import audioop
 import os
 import traceback
 from collections import deque
+from contextlib import suppress
 
 from bolna.helpers.ssl_context import get_ssl_context
 from .base_synthesizer import BaseSynthesizer
@@ -389,13 +390,18 @@ class PixaSynthesizer(BaseSynthesizer):
         consecutive_failures = 0
         max_failures = 3
 
-        while consecutive_failures < max_failures:
+        while consecutive_failures < max_failures and not self.conversation_ended:
             if (
                 self.websocket_holder["websocket"] is None
                 or self.websocket_holder["websocket"].state != websockets.protocol.State.OPEN
             ):
                 logger.info("Re-establishing Pixa connection...")
                 result = await self.establish_connection()
+                if self.conversation_ended:
+                    if result is not None:
+                        with suppress(Exception):
+                            await result.close()
+                    break
                 if result is None:
                     consecutive_failures += 1
                     logger.warning(f"Pixa connection failed (attempt {consecutive_failures}/{max_failures})")
