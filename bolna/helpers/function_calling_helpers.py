@@ -13,6 +13,7 @@ import httpcore
 import httpx
 from yarl import URL
 from bolna.constants import NO_API_KEY
+from bolna.helpers.json_template import fill_json_template
 from bolna.helpers.limits import MAX_RESPONSE_BYTES, describe_bytes
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
@@ -516,69 +517,6 @@ def substitute_var_markers(obj, values):
         return [substitute_var_markers(item, values) for item in obj]
     else:
         return obj  # Primitives returned as-is
-
-
-_PLACEHOLDER = r"%%|%\((?P<name>[^)]*)\)(?P<conversion>[#0\- +]*\d*(?:\.\d*)?[hlL]?[diouxXeEfFgGcrsa])"
-_PLACEHOLDER_IN_STRING = re.compile(_PLACEHOLDER)
-_STRING_OR_PLACEHOLDER = re.compile(rf'(?P<string>"(?:[^"\\]|\\.)*")|{_PLACEHOLDER}', re.DOTALL)
-
-
-def _loads_or_none(text):
-    try:
-        return json.loads(text, strict=False)
-    except ValueError:
-        return None
-
-
-def _placeholder_text(match, values):
-    value = values[match["name"]]
-    if isinstance(value, (list, dict)):
-        value = json.dumps(value)
-    return ("%" + match["conversion"]) % (value,)
-
-
-def _is_json_document(text):
-    """Whether a string in a template holds JSON of its own, such as a serialised payload."""
-    sample = _PLACEHOLDER_IN_STRING.sub("0", text)
-    return '"' in text and isinstance(_loads_or_none(sample), (dict, list))
-
-
-def _fill_json_string(literal, values):
-    if not _PLACEHOLDER_IN_STRING.search(literal):
-        return literal
-    text = _loads_or_none(literal)
-    if text is not None and _is_json_document(text):
-        return json.dumps(fill_json_template(text, values), ensure_ascii=False)
-
-    def fill(match):
-        if match["name"] is None:
-            return "%"
-        value = _placeholder_text(match, values)
-        try:
-            # A value the model already escaped for JSON is used as it is.
-            json.loads(f'"{value}"')
-            return value
-        except ValueError:
-            return json.dumps(value, ensure_ascii=False)[1:-1]
-
-    return _PLACEHOLDER_IN_STRING.sub(fill, literal)
-
-
-def fill_json_template(template, values):
-    """Fill the %(name)s placeholders of a JSON template so that a value can only ever be a value, never more JSON."""
-
-    def fill(match):
-        if match["string"] is not None:
-            return _fill_json_string(match["string"], values)
-        if match["name"] is None:
-            return "%"
-        value = _placeholder_text(match, values)
-        # Outside quotes a value may be any JSON value, or several of them for a list the template opened.
-        if _loads_or_none(f"[{value}]") is None:
-            raise ValueError(f"the value of {match['name']} is not valid JSON where the template uses it")
-        return value
-
-    return _STRING_OR_PLACEHOLDER.sub(fill, template)
 
 
 def prepare_api_request(param, api_token, headers_data, arguments=None, **kwargs):

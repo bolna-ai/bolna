@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from bolna.helpers.function_calling_helpers import fill_json_template, prepare_api_request
+from bolna.helpers.function_calling_helpers import prepare_api_request
+from bolna.helpers.json_template import fill_json_template
 
 
 def _sent(template, **values):
