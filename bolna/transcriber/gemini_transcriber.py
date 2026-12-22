@@ -4,6 +4,7 @@ import json
 import os
 import time
 import traceback
+from contextlib import suppress
 
 import websockets
 from dotenv import load_dotenv
@@ -159,6 +160,7 @@ class GeminiTranscriber(BaseTranscriber):
         if not self.api_key:
             raise ConnectionError("No Gemini API key: set GEMINI_API_KEY or pass transcriber_key")
         url = f"{GEMINI_LIVE_URL}?key={self.api_key}"
+        gemini_ws = None
         try:
             gemini_ws = await asyncio.wait_for(websockets.connect(url, max_size=None), timeout=10.0)
             await gemini_ws.send(json.dumps({"setup": self._build_setup()}))
@@ -171,12 +173,17 @@ class GeminiTranscriber(BaseTranscriber):
             self.connection_authenticated = True
             logger.info(f"Connected to Gemini Live (model={self.model}, source={self.encoding}@{self.sampling_rate})")
             return gemini_ws
-        except asyncio.TimeoutError:
-            raise ConnectionError("Timeout while connecting to Gemini Live websocket")
-        except InvalidHandshake as e:
-            raise ConnectionError(f"Invalid handshake during Gemini Live websocket connection: {e}")
-        except ConnectionClosed as e:
-            raise ConnectionError(f"Gemini Live websocket closed during setup: {e}")
+        except BaseException as e:
+            if gemini_ws is not None and self.websocket_connection is not gemini_ws:
+                with suppress(Exception):
+                    await gemini_ws.close()
+            if isinstance(e, asyncio.TimeoutError):
+                raise ConnectionError("Timeout while connecting to Gemini Live websocket")
+            if isinstance(e, InvalidHandshake):
+                raise ConnectionError(f"Invalid handshake during Gemini Live websocket connection: {e}")
+            if isinstance(e, ConnectionClosed):
+                raise ConnectionError(f"Gemini Live websocket closed during setup: {e}")
+            raise
 
     def _to_gemini_pcm(self, data):
         """Telephony audio to the 16 kHz PCM-16 the Live API requires: decode mulaw, then upsample."""
