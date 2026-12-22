@@ -6169,7 +6169,9 @@ class TaskManager(BaseManager):
                     )
                     _transfer_end_recorded = True
             except Exception as transfer_exc:
-                logger.warning(f"Transfer webhook did not respond (call likely redirected): {redact_urls(transfer_exc)}")
+                logger.warning(
+                    f"Transfer webhook did not respond (call likely redirected): {redact_urls(transfer_exc)}"
+                )
                 timed_out = isinstance(transfer_exc, asyncio.TimeoutError)
                 if isinstance(transfer_exc, SSRFError):
                     transfer_error = "blocked by outbound URL policy"
