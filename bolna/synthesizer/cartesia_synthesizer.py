@@ -85,8 +85,8 @@ class CartesiaSynthesizer(StreamSynthesizer):
     # ------------------------------------------------------------------
 
     def _get_audio_format(self):
-        # WS always requests pcm_mulaw@8kHz (see form_payload)
-        return "mulaw"
+        # Matches output_format in form_payload(): pcm_mulaw when use_mulaw, else pcm_s16le.
+        return "mulaw" if self.use_mulaw else "pcm"
 
     def _sender_text(self, text):
         """Cartesia joins pieces exactly as sent, so restore the space dropped at each LLM cut."""
