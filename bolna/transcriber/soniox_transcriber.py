@@ -81,6 +81,8 @@ class SonioxTranscriber(BaseTranscriber):
         self.max_endpoint_delay_ms = max(500, min(3000, int(_delay))) if _delay is not None else None
         _sensitivity = kwargs.get("endpoint_sensitivity")
         self.endpoint_sensitivity = float(_sensitivity) if _sensitivity is not None else None
+        _level = kwargs.get("endpoint_latency_level")
+        self.endpoint_latency_level = int(_level) if _level is not None else None
         self.user_stop_offset_ms = self.max_endpoint_delay_ms if self.max_endpoint_delay_ms is not None else 2000
 
         # Resolve audio_format / sample_rate / frame duration from the call's I/O provider.
@@ -172,6 +174,7 @@ class SonioxTranscriber(BaseTranscriber):
             self.sampling_rate,
             max_endpoint_delay_ms=self.max_endpoint_delay_ms,
             endpoint_sensitivity=self.endpoint_sensitivity,
+            endpoint_latency_adjustment_level=self.endpoint_latency_level,
             language_hints=hints,
             # Strict with no hints would leave Soniox nothing to restrict to.
             language_hints_strict=True if hints and (self.hinglish or self.language_hints_strict) else None,

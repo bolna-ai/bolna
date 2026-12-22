@@ -466,6 +466,10 @@ class Transcriber(BaseModel):
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
     bolna_config: Optional[BolnaTranscriberConfig] = None
     zoom_scribe_config: Optional[ZoomScribeConfig] = None
+    # Soniox end-of-turn tuning; an unset field keeps Soniox's default.
+    endpoint_delay_ms: Optional[int] = Field(default=None, ge=500, le=3000)
+    endpoint_sensitivity: Optional[float] = Field(default=None, ge=-1, le=1)
+    endpoint_latency_level: Optional[int] = Field(default=None, ge=0, le=3)
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
 
@@ -507,7 +511,7 @@ class Transcriber(BaseModel):
             for path, leg in legs:
                 if not isinstance(leg, dict):
                     continue
-                if leg.get("provider") == TranscriberProvider.ZOOM_SCRIBE.value:
+                if leg.get("provider") in (TranscriberProvider.ZOOM_SCRIBE.value, TranscriberProvider.SONIOX.value):
                     try:
                         # Keep arbitrary runtime fields and avoid validating fallbacks twice.
                         config = Transcriber.model_validate(
