@@ -6,6 +6,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
+from contextlib import suppress
 from websockets.exceptions import InvalidHandshake
 import base64
 
@@ -799,6 +800,10 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
             websocket = await self.establish_connection()
             if websocket is None:
                 return False
+            if self.conversation_ended:
+                with suppress(Exception):
+                    await websocket.close()
+                return False
             self.websocket = websocket
             self.websocket_ready.set()
             return True
@@ -811,12 +816,16 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
                 if await self._ensure_connection():
                     consecutive_failures = 0
                 else:
+                    if self.conversation_ended:
+                        break
                     consecutive_failures += 1
                     logger.warning(f"ElevenLabs v3 connection failed (attempt {consecutive_failures}/3)")
                     if consecutive_failures >= 3:
                         logger.error("Max connection failures reached for ElevenLabs v3")
                         self.connection_error = self.connection_error or "Max connection failures reached"
                         break
+            if self.conversation_ended:
+                break
             if self._keep_alive_task is None or self._keep_alive_task.done():
                 self._keep_alive_task = asyncio.create_task(self._keep_alive_loop())
             await asyncio.sleep(1)
