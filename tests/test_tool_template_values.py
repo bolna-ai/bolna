@@ -41,6 +41,8 @@ def test_quotes_escaped_in_the_template_do_not_end_its_string():
         ('{"count": %(count)d, "ratio": "%(ratio).2f", "code": "%(count)05d"}', {"count": 3, "ratio": 0.456}),
         ('{"qty": %(qty)s, "off": "50%%"}', {"qty": "2"}),
         ('{"ids": [%(ids)s]}', {"ids": "1, 2, 3"}),
+        ('{"note": "%(note)s"}', {"note": r"already \"escaped\"\n\u0041"}),
+        ('{"tag": "[%(tag)s]", "total": %(total).f, "count": %(count)ld}', {"tag": "Pune", "total": 2.0, "count": 3}),
         ('{"flag": %(flag)s}', {"flag": "true"}),
         ('{"body": %(body)s}', {"body": '{"a": [1, "b"]}'}),
         ('{"n": "%(n)s", "none": "%(none)s", "yes": "%(yes)s"}', {"n": 4, "none": None, "yes": True}),
@@ -48,6 +50,23 @@ def test_quotes_escaped_in_the_template_do_not_end_its_string():
 )
 def test_ordinary_values_fill_as_the_percent_operator_fills_them(template, values):
     assert fill_json_template(template, values) == template % values
+
+
+@pytest.mark.parametrize("value", ['x", "admin": "1', r"x\", \"admin\": \"1", '5" pipe', "two\nlines"])
+def test_json_held_in_a_string_cannot_gain_fields(value):
+    template = json.dumps({"payload": json.dumps({"name": "%(name)s", "n": 1})})
+    assert json.loads(_sent(template, name=value)["payload"]).keys() == {"name", "n"}
+
+
+def test_an_unquoted_value_cannot_add_fields_to_json_held_in_a_string():
+    template = json.dumps({"payload": '{"name": "a", "qty": %(qty)s}'})
+    assert _sent(template, qty="2") == {"payload": '{"name": "a", "qty": 2}'}
+    with pytest.raises(ValueError, match="qty"):
+        _sent(template, qty='2, "admin": 1')
+
+
+def test_bracketed_text_is_not_taken_for_json():
+    assert _sent('{"note": "[%(city)s] \\"%(city)s\\""}', city="Pune") == {"note": '[Pune] "Pune"'}
 
 
 def test_a_list_or_dict_value_stays_structured():
