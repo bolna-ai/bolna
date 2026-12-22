@@ -1,11 +1,88 @@
+import os
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
 import httpx
 
+from bolna.constants import LLM_VENDOR_ENDPOINTS
 from bolna.helpers.function_calling_helpers import ResponseTooLarge, guarded_transport, redacted_url
 from bolna.helpers.limits import MAX_CUSTOM_LLM_RESPONSE_BYTES, describe_bytes
+from bolna.helpers.logger_config import configure_logger
+
+logger = configure_logger(__name__)
 
 _pool: dict[tuple, httpx.AsyncClient] = {}
 _lock = threading.Lock()
+
+# host -> (provider, env var holding the platform key), for every vendor in LLM_VENDOR_ENDPOINTS.
+_VENDOR_HOSTS = {
+    urlparse(url).hostname: (provider, key_env) for provider, (url, key_env) in LLM_VENDOR_ENDPOINTS.items()
+}
+
+
+# A custom LLM's base_url can put any path on a vendor's host; the rest are reported as "other".
+_KNOWN_PATHS = frozenset({"/v1/chat/completions", "/v2/systemone", "/v1/models"})
+_REPORTED = "bolna_vendor_reported"
+
+
+@dataclass(frozen=True, slots=True)
+class VendorResponse:
+    """How one request to a vendor in LLM_VENDOR_ENDPOINTS ended. Each attempt the SDK retries is its own request."""
+
+    provider: str
+    path: str  # one of _KNOWN_PATHS, else "other"
+    status: int | None  # None with no response: timed out, cancelled or never connected
+    platform_key: bool  # sent with the key in the vendor's env var, not a customer's
+
+
+_vendor_response_listener: Callable[[VendorResponse], None] | None = None
+
+
+def set_vendor_response_listener(listener: Callable[[VendorResponse], None] | None) -> None:
+    """Pass every vendor request on the shared clients to `listener`. It runs on the request path: it must not block."""
+    global _vendor_response_listener
+    _vendor_response_listener = listener
+
+
+def _sent_platform_key(request: httpx.Request, key_env: str) -> bool:
+    key = os.getenv(key_env)
+    bearer = request.headers.get("authorization", "").removeprefix("Bearer ")
+    return bool(key) and key in (request.headers.get("api-subscription-key"), bearer)
+
+
+def _report(request: httpx.Request, status: int | None) -> None:
+    listener = _vendor_response_listener
+    vendor = _VENDOR_HOSTS.get(request.url.host)
+    if listener is None or vendor is None or request.extensions.get(_REPORTED):
+        return
+    request.extensions[_REPORTED] = True
+    provider, key_env = vendor
+    path = request.url.path if request.url.path in _KNOWN_PATHS else "other"
+    try:
+        listener(VendorResponse(provider, path, status, _sent_platform_key(request, key_env)))
+    except Exception:
+        # The listener belongs to the host process; its failure must never fail the LLM request.
+        logger.exception("Vendor response listener failed")
+
+
+async def _report_response(response: httpx.Response) -> None:
+    _report(response.request, response.status_code)
+
+
+class _VendorReportingClient(httpx.AsyncClient):
+    """Reports each request to an LLM vendor to the vendor response listener, answered or not."""
+
+    def __init__(self, **kwargs):
+        super().__init__(event_hooks={"response": [_report_response]}, **kwargs)
+
+    async def send(self, request, **kwargs):
+        try:
+            return await super().send(request, **kwargs)
+        except BaseException:
+            _report(request, None)  # already reported if the response arrived and its body failed
+            raise
 
 
 def _bound_body(response):
@@ -25,7 +102,7 @@ def _bound_body(response):
     response.aiter_bytes = aiter_bytes
 
 
-class _BoundedResponseClient(httpx.AsyncClient):
+class _BoundedResponseClient(_VendorReportingClient):
     """Client for a customer's endpoint, whose responses are held to MAX_CUSTOM_LLM_RESPONSE_BYTES."""
 
     async def send(self, request, *, stream=False, **kwargs):
@@ -54,7 +131,7 @@ def get_shared_http_client(base_url: str | None = None, http2: bool = True, guar
                     transport = guarded_transport(limits=limits, http2=http2)
                     client = _BoundedResponseClient(timeout=timeout, transport=transport)
                 else:
-                    client = httpx.AsyncClient(limits=limits, timeout=timeout, http2=http2)
+                    client = _VendorReportingClient(limits=limits, timeout=timeout, http2=http2)
                 _pool[key] = client
     return client
 
