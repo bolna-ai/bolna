@@ -3,13 +3,11 @@
 import asyncio
 import audioop
 import base64
-import io
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
-from pydub.generators import Sine
 
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.constants import WEBCALL_TTS_SAMPLE_RATE
@@ -20,9 +18,10 @@ TONE_HZ = 440
 CLIP_SECONDS = 2.0
 
 
-def tone_mp3():
-    tone = Sine(TONE_HZ, sample_rate=44100).to_audio_segment(duration=CLIP_SECONDS * 1000, volume=-12)
-    return tone.export(io.BytesIO(), format="mp3").getvalue()
+def decoded_tone(_mp3, target_sample_rate):
+    """Stands in for the MP3 decode, which needs ffmpeg."""
+    t = np.arange(int(CLIP_SECONDS * target_sample_rate)) / target_sample_rate
+    return (8000 * np.sin(2 * np.pi * TONE_HZ * t)).astype("<i2").tobytes()
 
 
 def dominant_hz(pcm, sample_rate):
@@ -46,7 +45,10 @@ async def queued_clip(output):
     tm.synthesizer_pronunciation_key = None
     tm.buffered_output_queue = asyncio.Queue()
     meta_info = {"type": "audio", "message_category": "static_node", "text": "Thank you, goodbye.", "sequence_id": 1}
-    with patch("bolna.agent_manager.task_manager.get_raw_audio_bytes", AsyncMock(return_value=tone_mp3())):
+    with (
+        patch("bolna.agent_manager.task_manager.get_raw_audio_bytes", AsyncMock(return_value=b"mp3")),
+        patch("bolna.helpers.tts_clips.mp3_bytes_to_pcm", decoded_tone),
+    ):
         await tm._TaskManager__send_preprocessed_audio(meta_info, "unused")
     return tm.buffered_output_queue.get_nowait()
 
