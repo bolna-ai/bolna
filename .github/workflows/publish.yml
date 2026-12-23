@@ -32,8 +32,9 @@ jobs:
       - name: Check if version needs publishing
         id: check
         run: |
-          # Only version tags count; backup tags pushed by hand are not releases.
-          if git tag --points-at HEAD | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          # Skip a commit that a release already contains, so re-running an old run cannot publish older code
+          # as the newest version. Only version tags count; backup tags pushed by hand are not releases.
+          if git tag --contains HEAD | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
