@@ -6,7 +6,14 @@ from collections import OrderedDict, deque
 
 from bolna.constants import WEBCALL_TTS_SAMPLE_RATE
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.utils import audio_to_mulaw8k, audio_to_pcm, get_raw_audio_bytes, store_raw_audio_bytes
+from bolna.helpers.utils import (
+    audio_to_mulaw8k,
+    audio_to_pcm,
+    get_raw_audio_bytes,
+    mp3_bytes_to_pcm,
+    pcm_to_ulaw,
+    store_raw_audio_bytes,
+)
 
 logger = configure_logger(__name__)
 
@@ -84,6 +91,13 @@ def clip_pieces(clip, mulaw_wire):
     """The clip cut into transport-sized pieces on sample boundaries."""
     size = int(CLIP_PIECE_SECONDS * (8000 if mulaw_wire else 2 * WEBCALL_TTS_SAMPLE_RATE))
     return [clip[i : i + size] for i in range(0, len(clip), size)]
+
+
+def mp3_clip_to_wire(mp3, mulaw_wire):
+    """Decode a stored MP3 clip into the wire format; raises when it is not MP3. Blocking, so run it off the event loop."""
+    if mulaw_wire:
+        return pcm_to_ulaw(mp3_bytes_to_pcm(mp3, target_sample_rate=8000))
+    return mp3_bytes_to_pcm(mp3, target_sample_rate=WEBCALL_TTS_SAMPLE_RATE)
 
 
 def convert_clip(synth, audio, mulaw_wire):

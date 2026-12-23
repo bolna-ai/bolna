@@ -1,5 +1,4 @@
 import asyncio
-import audioop
 from collections import defaultdict
 from contextlib import nullcontext
 from functools import lru_cache, partial
@@ -183,7 +182,6 @@ from bolna.helpers.utils import (
     graph_opening_node,
     clean_json_string,
     wav_bytes_to_pcm,
-    mp3_bytes_to_pcm,
     convert_to_request_log,
     yield_chunks_from_memory,
     process_task_cancellation,
@@ -195,7 +193,14 @@ from bolna.helpers.utils import (
 from bolna.helpers.logger_config import configure_logger
 from ..helpers.mark_event_meta_data import MarkEventMetaData, PlaybackChunk
 from ..helpers.tts_audio_monitor import TtsAudioMonitor
-from ..helpers.tts_clips import clip_memory, clip_pieces, load_fixed_line_clip, render_clip, wire_seconds
+from ..helpers.tts_clips import (
+    clip_memory,
+    clip_pieces,
+    load_fixed_line_clip,
+    mp3_clip_to_wire,
+    render_clip,
+    wire_seconds,
+)
 from ..helpers.tts_response_cache import Capture, TtsResponseCache
 from ..helpers import expression_tags
 from ..helpers.observable_variable import ObservableVariable
@@ -8541,7 +8546,7 @@ class TaskManager(BaseManager):
             # Pre-warmed wire-format clip pushed straight to the transport. Both end-flags required
             handoff_meta.update(
                 {
-                    "format": "mulaw" if self.__mulaw_wire() else "pcm",
+                    "format": self.__wire_format(),
                     "end_of_llm_stream": True,
                     "end_of_synthesizer_stream": True,
                     "is_first_chunk": True,
@@ -8585,6 +8590,10 @@ class TaskManager(BaseManager):
     def __mulaw_wire(self) -> bool:
         """True on telephony (mu-law@8k clip), False on web/freeswitch (raw PCM@24k)."""
         return self.tools["output"].get_provider() in SUPPORTED_OUTPUT_TELEPHONY_HANDLERS
+
+    def __wire_format(self) -> str:
+        """The meta_info "format" of a clip rendered for this call's transport."""
+        return "mulaw" if self.__mulaw_wire() else "pcm"
 
     async def __prewarm_handoff_clips(self):
         """Pre-render each language's handoff on its own voice via one-shot synthesize().
@@ -9408,11 +9417,8 @@ class TaskManager(BaseManager):
                             text, self.assistant_name, "mp3", assistant_id=self.assistant_id, local=self.is_local
                         )
                         if audio is not None:
-                            # Telephony wire format is 8k mu-law. Providers key off meta_info["format"]:
-                            # plivo/vobiz send non-wav bytes as audio/x-mulaw without converting, so raw
-                            # linear16 would play as noise. mu-law is correct across plivo/twilio/exotel.
-                            audio_chunk = audioop.lin2ulaw(mp3_bytes_to_pcm(audio, target_sample_rate=8000), 2)
-                            meta_info["format"] = "mulaw"
+                            audio_chunk = await asyncio.to_thread(mp3_clip_to_wire, audio, self.__mulaw_wire())
+                            meta_info["format"] = self.__wire_format()
                     except Exception as static_audio_err:
                         logger.error(f"Failed to prepare static node audio {text}: {static_audio_err}")
                     if audio_chunk is None:
