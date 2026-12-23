@@ -603,6 +603,8 @@ def test_a_node_rekeyed_on_the_agents_provider_is_prewarmed():
     with _agent(nodes=nodes, current_node_id="a", node_llm_credentials={"a": {"llm_key": "customer"}}) as agent:
         assert len(agent._conversation_llm_cache) == 1
         assert agent.current_conversation_llm() is agent.llm
+
+
 def test_with_fallbacks_configured_each_node_model_joins_the_calls_fallback_chain():
     with _agent() as agent:
         assert agent._join_fallback_chain is None
