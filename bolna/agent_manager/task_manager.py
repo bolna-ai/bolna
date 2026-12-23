@@ -77,6 +77,7 @@ from bolna.helpers.function_calling_helpers import (
     declared_parameters,
     outbound_connector,
     record_unresolved_tool_call,
+    redact_urls,
     redacted_url,
     resolve_tool_name,
     trigger_api,
@@ -1320,7 +1321,7 @@ class TaskManager(BaseManager):
                 webhook_url = self.task_config["tools_config"]["api_tools"]["webhookURL"]
             else:
                 webhook_url = self.task_config["tools_config"]["api_tools"]["tools_params"]["webhook"]["url"]
-            logger.info(f"Webhook URL {webhook_url}")
+            logger.info(f"Webhook URL {redacted_url(webhook_url)}")
             self.tools["webhook_agent"] = WebhookAgent(webhook_url=webhook_url)
 
     @staticmethod
@@ -1519,10 +1520,10 @@ class TaskManager(BaseManager):
                         )
             except SSRFError as exc:
                 # The reason names the resolved address; the recorded detail is shown to the customer.
-                logger.warning(f"pre_call_webhook to {target_url} blocked: {exc}")
+                logger.warning(f"pre_call_webhook to {redacted_url(target_url)} blocked: {exc}")
                 self._finalize_api_call_detail(api_call_detail, error="blocked by outbound URL policy")
             except Exception as exc:
-                logger.warning(f"pre_call_webhook to {target_url} failed (ignored): {exc}")
+                logger.warning(f"pre_call_webhook to {redacted_url(target_url)} failed (ignored): {redact_urls(exc)}")
                 self._finalize_api_call_detail(api_call_detail, error=exc)
 
         # Keep a strong reference so the task isn't garbage-collected before the POST
@@ -2810,7 +2811,6 @@ class TaskManager(BaseManager):
             llm_config = self.task_config["tools_config"]["llm_agent"].get("llm_config", {})
             rag_server_url = self.kwargs.get("rag_server_url", os.getenv("RAG_SERVER_URL", "http://localhost:8000"))
 
-            logger.info(f"Graph agent config: {llm_config}")
             logger.info(f"RAG server URL: {rag_server_url}")
 
             # Set RAG server URL in environment for GraphAgent to use
@@ -2881,7 +2881,6 @@ class TaskManager(BaseManager):
             llm_config = self.task_config["tools_config"]["llm_agent"].get("llm_config", {})
             rag_server_url = self.kwargs.get("rag_server_url", os.getenv("RAG_SERVER_URL", "http://localhost:8000"))
 
-            logger.info(f"Knowledge agent config: {llm_config}")
             logger.info(f"RAG server URL: {rag_server_url}")
 
             # Set RAG server URL in environment for KnowledgeAgent to use
@@ -6093,7 +6092,7 @@ class TaskManager(BaseManager):
             timeout_s = CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S.current()
             session_options = {"connector": outbound_connector(url), "timeout": aiohttp.ClientTimeout(total=timeout_s)}
         async with aiohttp.ClientSession(**session_options) as session:
-            logger.info(f"Sending the payload to stop the conversation {payload} url {url}")
+            logger.info(f"Sending the payload to stop the conversation {payload} url {redacted_url(url)}")
             while self.tools["input"].is_audio_being_played_to_user():
                 await asyncio.sleep(1)
             function_call_log = self._start_api_call_detail(
@@ -6171,7 +6170,9 @@ class TaskManager(BaseManager):
                     )
                     _transfer_end_recorded = True
             except Exception as transfer_exc:
-                logger.warning(f"Transfer webhook did not respond (call likely redirected): {transfer_exc}")
+                logger.warning(
+                    f"Transfer webhook did not respond (call likely redirected): {redact_urls(transfer_exc)}"
+                )
                 timed_out = isinstance(transfer_exc, asyncio.TimeoutError)
                 if isinstance(transfer_exc, SSRFError):
                     transfer_error = "blocked by outbound URL policy"
