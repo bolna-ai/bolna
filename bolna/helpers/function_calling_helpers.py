@@ -13,6 +13,7 @@ import httpcore
 import httpx
 from yarl import URL
 from bolna.constants import NO_API_KEY
+from bolna.helpers.json_template import fill_json_template
 from bolna.helpers.limits import MAX_RESPONSE_BYTES, describe_bytes
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
@@ -533,12 +534,7 @@ def prepare_api_request(param, api_token, headers_data, arguments=None, **kwargs
             if isinstance(param, dict):
                 param = json.dumps(param)
 
-            # JSON-serialize complex values (lists, dicts) for proper string substitution
-            # Python's % formatting uses repr() which produces single quotes,
-            # but JSON requires double quotes for valid JSON output
-            json_kwargs = {k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in kwargs.items()}
-
-            request_body = param % json_kwargs
+            request_body = fill_json_template(param, kwargs)
             api_params = json.loads(request_body)
 
     headers = {"Content-Type": "application/json"}

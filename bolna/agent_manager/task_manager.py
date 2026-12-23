@@ -4662,7 +4662,8 @@ class TaskManager(BaseManager):
                 handoff_template = self.switch_handoff_messages.get(self.language, "")
                 if handoff_template:
                     target_agent_name = self._get_voice_name_for_label(language_label)
-                    language_display = LANGUAGE_NAMES.get(language_label, language_label)
+                    # Braces dropped: the label is the model's, and the text is rendered as a template below.
+                    language_display = re.sub(r"[{}]", "", LANGUAGE_NAMES.get(language_label, str(language_label)))
                     handoff_text = handoff_template.replace("{agent_name}", target_agent_name).replace(
                         "{language}", language_display
                     )
