@@ -6,7 +6,7 @@ from typing import AsyncIterable
 from google import genai
 from google.genai import types
 from bolna.constants import default_thinking_level
-from bolna.helpers.function_calling_helpers import resolve_tool_name
+from bolna.helpers.function_calling_helpers import resolve_tool_name, strip_server_owned_ids
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import (
     now_ms,
@@ -16,6 +16,7 @@ from bolna.helpers.utils import (
 )
 from .first_chunk_deadline import gemini_chunk_has_output
 from .llm import BaseLLM
+from .tool_call_accumulator import words_after_tool_call
 from .types import LLMStreamChunk, LatencyData, FunctionCallPayload
 
 logger = configure_logger(__name__)
@@ -62,6 +63,7 @@ class GeminiLLM(BaseLLM):
                     logger.error("Failed to parse tool definitions as JSON")
                     bolna_tools = []
 
+            bolna_tools = strip_server_owned_ids(bolna_tools)
             for tool in bolna_tools:
                 if tool.get("type") == "function":
                     func = tool["function"]
@@ -311,6 +313,9 @@ class GeminiLLM(BaseLLM):
         answer, buffer = "", ""
         self.started_streaming = False
         gave_pre_call_msg = False
+        spoke_before_call = False
+        filler_given = False
+        sent_after_call = False
         accumulated_thought_parts: list[str] = []
         # Gemini 3 streams thought_signature as a standalone Part before the functionCall Part.
         pending_thought_signature: bytes | None = None
@@ -368,6 +373,9 @@ class GeminiLLM(BaseLLM):
                             tool_name = resolve_tool_name(fn_name, self.api_params)
                             raw_id = part.function_call.id
                             call_id = raw_id or ("call_" + str(uuid.uuid4())[:8])
+                            call_started = bool(_pending_fn_args)
+                            if not call_started:
+                                spoke_before_call = bool(answer.strip())
                             chunk_args = dict(part.function_call.args) if part.function_call.args else {}
                             if call_id not in _pending_fn_args:
                                 _pending_fn_args[call_id] = {}
@@ -390,6 +398,7 @@ class GeminiLLM(BaseLLM):
                             # task_manager dispatches on the function-call chunk and abandons this
                             # generator, so the post-loop flush never runs.
                             if synthesize and buffer.strip():
+                                sent_after_call = sent_after_call or call_started
                                 yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                                 buffer = ""
 
@@ -400,6 +409,7 @@ class GeminiLLM(BaseLLM):
                                 active_lang = detected_lang or self.language
                                 pre_msg = compute_function_pre_call_message(active_lang, tool_name, pre_msg_config)
                                 gave_pre_call_msg = True
+                                filler_given = pre_msg is not None
                                 if pre_msg:
                                     yield LLMStreamChunk(
                                         data=pre_msg,
@@ -438,6 +448,7 @@ class GeminiLLM(BaseLLM):
 
                     if synthesize and len(buffer) >= self.buffer_size:
                         split = buffer.rsplit(" ", 1)
+                        sent_after_call = sent_after_call or bool(_pending_fn_args and split[0].strip())
                         yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
                         buffer = split[1] if len(split) > 1 else ""
 
@@ -449,6 +460,12 @@ class GeminiLLM(BaseLLM):
 
         if latency_data and latency_data.total_stream_duration_ms is None:
             latency_data.total_stream_duration_ms = now_ms() - start_time
+
+        if synthesize and _pending_dispatch:
+            words = words_after_tool_call(buffer, spoke_before_call, filler_given, sent_after_call)
+            if words:
+                yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
+                buffer = ""
 
         for call_id, ctx in _pending_dispatch.items():
             fn_name = ctx["fn_name"]
@@ -506,9 +523,8 @@ class GeminiLLM(BaseLLM):
                 model_response=model_resp,
                 tool_call_id=call_id,
                 textual_response=answer.strip() if answer else None,
+                arguments=dict(fn_args),
             )
-            for k, v in fn_args.items():
-                setattr(payload, k, v)
 
             convert_to_request_log(
                 json.dumps(fn_args),

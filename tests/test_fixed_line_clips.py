@@ -9,7 +9,8 @@ import pytest
 
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.constants import IS_USER_ONLINE_MESSAGE
-from bolna.helpers import tts_clips, utils
+from bolna.helpers import utils
+from bolna.helpers.tts_clips import ClipMemory
 from bolna.helpers.utils import fixed_line_clip_key, has_template_variables, tts_voice_identity
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 
@@ -32,6 +33,10 @@ def _synth():
     return synth
 
 
+# The worker process the test runs in.
+_process = SimpleNamespace(memory=None)
+
+
 def _tm(output="plivo", web=False):
     tm = TaskManager.__new__(TaskManager)
     tm.turn_based_conversation = False
@@ -41,10 +46,12 @@ def _tm(output="plivo", web=False):
     tm.is_local = False
     tm.run_id = "run"
     tm.synthesizer_provider = "elevenlabs"
+    tm.expressive_tags = False
     tm.fixed_line_categories = {IS_USER_ONLINE_MESSAGE, "agent_hangup"}
     tm.fixed_line_voices = {None: VOICE}
     tm.tools = {"output": SimpleNamespace(get_provider=lambda: output), "synthesizer": _synth()}
     tm.synthesizer_cached_characters = 0
+    tm.clip_memory = _process.memory
     tm._TaskManager__enqueue_chunk = MagicMock()
     return tm
 
@@ -55,9 +62,7 @@ def _meta(category=IS_USER_ONLINE_MESSAGE):
 
 @pytest.fixture(autouse=True)
 def fresh_process_clips():
-    tts_clips._clips.clear()
-    tts_clips._loading.clear()
-    tts_clips._clip_bytes = 0
+    _process.memory = ClipMemory()
 
 
 @pytest.fixture
@@ -74,8 +79,12 @@ async def _play(tm, text=TEXT, category=IS_USER_ONLINE_MESSAGE):
     return await tm._TaskManager__play_fixed_line_clip(text, _meta(category))
 
 
+def _loads():
+    return [load for load, _ in _process.memory._loads.values()]
+
+
 async def _settle():
-    await asyncio.gather(*list(tts_clips._background))
+    await asyncio.gather(*_loads())
 
 
 def _played(tm):
@@ -214,7 +223,7 @@ async def test_a_slow_store_never_holds_up_the_line(storage):
 
     assert time.perf_counter() - started < 0.1
     tm._TaskManager__enqueue_chunk.assert_not_called()
-    for task in list(tts_clips._background):
+    for task in _loads():
         task.cancel()
 
 

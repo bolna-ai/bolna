@@ -5,6 +5,7 @@ from collections import deque
 from typing import AsyncGenerator, Callable, List, Optional
 
 from bolna.constants import S2S_AUDIO_FRAMES_KEPT_S
+from bolna.helpers.function_calling_helpers import strip_server_owned_ids
 
 from .events import S2SUsage
 
@@ -40,7 +41,7 @@ class BaseS2SProvider(ABC):
         self.voice = voice
         self.model = model
         self.api_key = api_key
-        self.tools = tools or []
+        self.tools = strip_server_owned_ids(tools or [])
         self.connection_time: Optional[float] = None
         self.turn_latencies: list = []
         self.first_audio_latencies: list = []

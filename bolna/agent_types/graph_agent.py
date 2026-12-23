@@ -23,6 +23,7 @@ from bolna.helpers.utils import (
     select_message_by_language,
     static_node_ends_call,
 )
+from bolna.helpers import expression_tags
 from bolna.helpers.expression_evaluator import evaluate_edge_expression, describe_edge_expression
 from bolna.enums import (
     ChatRole,
@@ -111,6 +112,7 @@ class GraphAgent(BaseAgent):
     def __init__(self, config: GraphAgentConfig, wrap_llm=None):
         super().__init__()
         self.config = config
+        self.expression_guide = ""  # the voice's tag guide, set by the task manager when expressive tags are on
         self.agent_information = self.config.get("agent_information")
         self.current_node_id = self.config.get("current_node_id")
         self.context_data = self.config.get("context_data") or {}
@@ -122,8 +124,8 @@ class GraphAgent(BaseAgent):
         self.variable_types = self.config.get("variable_types") or {}
         self.llm_model = self.config.get("model")
 
-        # Get credentials from config (injected by task_manager) or fall back to env vars
-        self.llm_key = self.config.get("llm_key") or os.getenv("OPENAI_API_KEY")
+        # From task_manager only; an env key here would reach a custom provider's endpoint.
+        self.llm_key = self.config.get("llm_key")
         self.base_url = self.config.get("base_url")
         self._base_url_validated = False
 
@@ -140,7 +142,7 @@ class GraphAgent(BaseAgent):
         self._frozen_time_vars: Optional[Dict[str, Any]] = None
         self.rag_configs = self.initialize_rag_configs()
         self.global_rag_config = self._initialize_global_rag_config()
-        self.rag_server_url = os.getenv("RAG_SERVER_URL", "http://localhost:8000")
+        self.rag_server_url = self.config.get("rag_server_url") or os.getenv("RAG_SERVER_URL", "http://localhost:8000")
 
         # Cache transition tools per node for faster routing (bounded to prevent unbounded growth)
         self._transition_tools_cache: Dict[str, List[dict]] = {}
@@ -704,6 +706,15 @@ class GraphAgent(BaseAgent):
         if spec.get("allowed_values"):
             schema["enum"] = list(spec["allowed_values"])
         return schema
+
+    @staticmethod
+    def _declared_edge_params(edge: dict, arguments: dict) -> dict:
+        """The routing call's arguments that the edge declares; the call's variables take no others."""
+        declared = edge.get("parameters") or {}
+        undeclared = sorted(name for name in arguments if name not in declared)
+        if undeclared:
+            logger.warning(f"Dropping routing arguments the edge does not declare: {undeclared}")
+        return {name: value for name, value in arguments.items() if name in declared}
 
     def _build_transition_tools_for_edges(self, edges: list, allow_stay: bool = True) -> list:
         """allow_stay=False omits stay_on_current_node so the model must pick a real edge."""
@@ -1315,7 +1326,7 @@ class GraphAgent(BaseAgent):
                     if msg.get("tool_calls"):
                         messages.append({"role": "assistant", "content": None, "tool_calls": msg["tool_calls"]})
                     elif msg.get("content"):
-                        messages.append({"role": "assistant", "content": msg["content"]})
+                        messages.append({"role": "assistant", "content": self._without_tags(msg["content"])})
                 elif role == "tool":
                     content = msg.get("content", "")
                     messages.append({"role": "tool", "tool_call_id": msg.get("tool_call_id", ""), "content": content})
@@ -1326,7 +1337,9 @@ class GraphAgent(BaseAgent):
                 role = msg.get("role")
                 content = msg.get("content")
                 if role in ("user", "assistant") and content:
-                    messages.append({"role": role, "content": content})
+                    messages.append(
+                        {"role": role, "content": self._without_tags(content) if role == "assistant" else content}
+                    )
 
         if len(messages) == 1:
             user_message = history[-1].get("content", "") if history else ""
@@ -1374,7 +1387,7 @@ class GraphAgent(BaseAgent):
             if edge:
                 return (
                     edge["to_node_id"],
-                    function_args,
+                    self._declared_edge_params(edge, function_args),
                     latency_ms,
                     messages,
                     tools,
@@ -1681,6 +1694,10 @@ class GraphAgent(BaseAgent):
         context = self._with_extracted_values(self.context_data)
         return update_prompt_with_context(text, context) if context else text
 
+    def _without_tags(self, text):
+        """An agent line as the router should read it: the words, without the expressive tags the guide asked for."""
+        return expression_tags.remove_tags(text) if self.expression_guide else text
+
     async def _build_messages(self, history: List[dict], meta_info: Optional[dict] = None) -> List[dict]:
         """Build messages array: system prompt + conversation history (+ optional trailing RAG)."""
         current_node = self.get_node_by_id(self.current_node_id)
@@ -1705,6 +1722,8 @@ class GraphAgent(BaseAgent):
             prompt = f"{agent_info}\n\n{node_prompt}"
         else:
             prompt = node_prompt
+        if self.expression_guide:
+            prompt = f"{prompt}\n\n{self.expression_guide}"
 
         # Labels the turns that follow as messages, so they read as the call so far and not
         # as more instructions.

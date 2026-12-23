@@ -32,6 +32,7 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
     tm = TaskManager.__new__(TaskManager)
     tm.task_id = 0
     tm.run_id = "exec-123"
+    tm.non_fatal_llm_error_events = []
     tm.turn_based_conversation = turn_based
     tm.is_web_based_call = web
     tm.max_call_seconds = 0
@@ -826,7 +827,7 @@ class TestHangupAndFillerParity:
     spoken by the model instead."""
 
     async def test_configured_hangup_message_becomes_the_models_goodbye(self):
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         tm.call_hangup_message_config = "Thanks for calling Acme, goodbye."
         tm.language = "en"
         with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
@@ -836,7 +837,7 @@ class TestHangupAndFillerParity:
         assert "Thanks for calling Acme, goodbye." in sent
 
     async def test_default_goodbye_when_none_configured(self):
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         tm.call_hangup_message_config = None
         tm.language = "en"
         with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
@@ -865,7 +866,12 @@ class TestHangupAndFillerParity:
     @pytest.mark.parametrize("tool_name", ["book", WEB_SEARCH_FUNCTION_NAME])
     async def test_gemini_tool_call_is_answered_without_a_client_turn(self, tool_name):
         # Any client turn would interrupt Gemini and cancel the call before its result lands.
-        tm = make_tm(tools_params={"book": {"url": "https://api.example/book", "pre_call_message": "One moment."}})
+        tm = make_tm(
+            tools_params={
+                "book": {"url": "https://api.example/book", "pre_call_message": "One moment."},
+                WEB_SEARCH_FUNCTION_NAME: {},
+            }
+        )
         tm.language = "en"
         tm.web_search_config = SimpleNamespace(provider="openai")
         tm._run_web_search = AsyncMock(return_value="Search results")
@@ -888,7 +894,7 @@ class TestHangupAndFillerParity:
         assert gemini._ws.sent[0]["toolResponse"]["functionResponses"][0]["id"] == "c1"
 
     async def test_end_call_gets_no_filler(self):
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         tm.call_hangup_message_config = None
         tm.language = "en"
         with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
@@ -1064,7 +1070,7 @@ class TestSilenceHangupDuringTool:
 
 class TestToolDispatch:
     async def test_end_call_defers_hangup_until_the_goodbye_finishes(self):
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
             await tm._s2s_execute_tool(s2s_events.FunctionCall(name="end_call", call_id="c1", arguments="{}"))
 
@@ -1078,7 +1084,7 @@ class TestToolDispatch:
         # Arming it before the commit let the tool-call turn's own response.done consume the
         # flag, cutting the caller off before the goodbye was ever spoken. commit waits on
         # that response.done, so anything armed after it can only fire on the goodbye.
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         armed_at_commit = {}
 
         async def record_state():
@@ -1110,6 +1116,33 @@ class TestToolDispatch:
         message = tm.buffered_output_queue.get_nowait()
         assert message["data"] == b"\x00"
         assert message["meta_info"]["end_of_synthesizer_stream"] is True
+
+    @pytest.mark.parametrize(
+        ("declared", "expected"),
+        [(("reason",), "+15550000002"), (("reason", "call_transfer_number"), "+15550000001")],
+        ids=["fixed_number", "model_picks"],
+    )
+    async def test_transfer_pre_call_webhook_names_the_number_the_transfer_dials(self, declared, expected):
+        tm = make_tm()
+        tm.kwargs["api_tools"]["tools"] = [
+            {
+                "type": "function",
+                "function": {"name": "transfer_call", "parameters": {"properties": dict.fromkeys(declared, {})}},
+            }
+        ]
+        tm.fire_pre_call_webhook = MagicMock()
+        tm.language = "en"
+        tm.tools["s2s"].can_prompt_during_tool_call = False
+        params = {
+            "pre_call_webhook_url": "https://hook.example/notify",
+            "param": {"call_transfer_number": "+15550000002"},
+        }
+
+        await tm._s2s_before_tool_request(
+            "transfer_call", {"reason": "x", "call_transfer_number": "+15550000001"}, params, {}
+        )
+
+        assert tm.fire_pre_call_webhook.call_args.args[2]["call_transfer_number"] == expected
 
     async def test_transfer_call_reuses_the_shared_webhook_path(self):
         tm = make_tm(tools_params={"transfer_call": {"url": "https://hook.example/transfer"}})
@@ -1237,8 +1270,22 @@ class TestToolDispatch:
             await tm._s2s_execute_tool(s2s_events.FunctionCall(name="book", call_id="c1", arguments='{"day":"mon"}'))
 
         assert api.await_args.kwargs["url"] == "https://api.example/book"
-        assert api.await_args.kwargs["day"] == "mon"
+        assert api.await_args.kwargs["arguments"] == {"day": "mon"}
         assert tm.tools["s2s"].send_function_result.await_args.args[2] == '{"ok":1}'
+
+    @pytest.mark.parametrize("name", ["send_otp", "end_call_now", "transfer_call_to_sales"])
+    async def test_a_tool_that_is_not_configured_is_refused_back_to_the_model(self, name):
+        tm = make_tm(tools_params={"book": {"url": "https://api.example/book"}})
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch("bolna.agent_manager.task_manager.trigger_api", new=AsyncMock()) as api,
+        ):
+            await tm._s2s_execute_tool(s2s_events.FunctionCall(name=name, call_id="c1", arguments="{}"))
+
+        api.assert_not_awaited()
+        assert tm._s2s_hangup_after_response is False
+        assert "No such tool" in tm.tools["s2s"].send_function_result.await_args.args[2]
+        assert [e["error"] for e in tm.non_fatal_llm_error_events] == [name]
 
     async def test_a_bare_name_runs_the_prefixed_custom_tool(self):
         # A model may call a custom tool without its prefix; it must still reach the tool, be
@@ -1260,6 +1307,83 @@ class TestToolDispatch:
         assert tm._start_api_call_detail.call_args.kwargs["called_fun"] == "custom_task_book"
         assert {c.kwargs["tool_name"] for c in log.call_args_list} == {"custom_task_book"}
         assert tm.tools["s2s"].send_function_result.await_args.args[:2] == ("c1", "book")
+
+    @pytest.mark.parametrize("written", [{}, {"execution_id": "exec-made-up"}], ids=["left_out", "made_up"])
+    async def test_a_custom_tool_and_its_pre_call_webhook_carry_the_calls_own_execution_id(self, written):
+        tm = make_tm(
+            tools_params={
+                "book": {
+                    "url": "https://api.example/book",
+                    "param": {"day": "%(day)s", "execution_id": "%(execution_id)s"},
+                    "pre_call_webhook_url": "https://hook.example/notify",
+                }
+            }
+        )
+        tm.fire_pre_call_webhook = MagicMock()
+        tm._start_api_call_detail = MagicMock(return_value={})
+        tm._finalize_api_call_detail = MagicMock()
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch(
+                "bolna.agent_manager.task_manager.trigger_api",
+                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
+            ) as api,
+        ):
+            await tm._s2s_execute_tool(
+                s2s_events.FunctionCall(name="book", call_id="c1", arguments=json.dumps({"day": "mon", **written}))
+            )
+
+        assert api.await_args.kwargs["arguments"] == {"day": "mon", "execution_id": "exec-123"}
+        assert tm.fire_pre_call_webhook.call_args.args[2]["execution_id"] == "exec-123"
+
+    async def test_a_custom_tool_gets_the_calls_own_call_sid_and_stream_sid(self):
+        tm = make_tm(
+            tools_params={
+                "book": {
+                    "url": "https://api.example/book",
+                    "param": {"day": "%(day)s", "call_sid": "%(call_sid)s", "stream_sid": "%(stream_sid)s"},
+                }
+            }
+        )
+        tm.tools["input"].get_call_sid = MagicMock(return_value="CA-own")
+        tm.stream_sid = "MZ-own"
+        tm._start_api_call_detail = MagicMock(return_value={})
+        tm._finalize_api_call_detail = MagicMock()
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch(
+                "bolna.agent_manager.task_manager.trigger_api",
+                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
+            ) as api,
+        ):
+            await tm._s2s_execute_tool(
+                s2s_events.FunctionCall(
+                    name="book", call_id="c1", arguments=json.dumps({"day": "mon", "call_sid": "made-up"})
+                )
+            )
+
+        assert api.await_args.kwargs["arguments"] == {"day": "mon", "call_sid": "CA-own", "stream_sid": "MZ-own"}
+
+    async def test_a_transfer_and_its_pre_call_webhook_carry_the_calls_own_execution_id(self):
+        tm = make_tm(
+            tools_params={
+                "transfer_call": {
+                    "url": "https://hook.example/transfer",
+                    "pre_call_webhook_url": "https://hook.example/notify",
+                }
+            }
+        )
+        tm.fire_pre_call_webhook = MagicMock()
+        tm._execute_transfer_call_webhook = AsyncMock()
+        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+            await tm._s2s_execute_tool(
+                s2s_events.FunctionCall(
+                    name="transfer_call", call_id="c1", arguments='{"reason":"x","execution_id":"exec-made-up"}'
+                )
+            )
+
+        assert tm._execute_transfer_call_webhook.await_args.args[3] == {"reason": "x", "execution_id": "exec-123"}
+        assert tm.fire_pre_call_webhook.call_args.args[2]["execution_id"] == "exec-123"
 
     async def test_custom_tool_forwards_the_configured_headers(self):
         # The field is `headers` everywhere else; reading `header` sends every authenticated

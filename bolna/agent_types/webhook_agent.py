@@ -1,6 +1,12 @@
 import aiohttp
 from .base_agent import BaseAgent
-from bolna.helpers.function_calling_helpers import outbound_connector, validate_outbound_url
+from bolna.helpers.function_calling_helpers import (
+    outbound_connector,
+    read_response_text,
+    redact_urls,
+    redacted_url,
+    validate_outbound_url,
+)
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -24,13 +30,15 @@ class WebhookAgent(BaseAgent):
                             # data = await response.json()
                             return True
                         else:
-                            logger.error(f"Error: {response.status} - {await response.text()}")
+                            logger.error(f"Error: {response.status} - {await read_response_text(response)}")
                             return None
                 else:
                     logger.info("Payload was null")
             return None
         except Exception as e:
-            logger.error(f"Something went wrong with webhook {self.webhook_url}, {payload}, {str(e)}")
+            logger.error(
+                f"Something went wrong with webhook {redacted_url(self.webhook_url)}, {payload}, {redact_urls(e)}"
+            )
 
     async def execute(self, payload):
         if not self.webhook_url:

@@ -33,7 +33,7 @@ from .openai_base import OpenAICompatibleLLM
 from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
 from .message_models import strip_internal_keys
-from bolna.helpers.function_calling_helpers import tool_names
+from bolna.helpers.function_calling_helpers import environment_key, tool_names
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -142,7 +142,12 @@ class AzureLLM(OpenAICompatibleLLM):
                 f"Azure OpenAI endpoint must be an https URL on {', '.join(azure_openai_allowed_domains())}; "
                 "set AZURE_OPENAI_ALLOWED_DOMAINS to allow others"
             )
-        api_key = kwargs.get("llm_key", os.getenv("AZURE_OPENAI_API_KEY"))
+        api_key = kwargs.get("llm_key") or environment_key(
+            os.getenv("AZURE_OPENAI_API_KEY"),
+            azure_endpoint,
+            os.getenv("AZURE_OPENAI_ENDPOINT"),
+            os.getenv("AZURE_OPENAI_BASE_URL"),
+        )
         api_version = kwargs.get("api_version", os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"))
 
         http_client = get_shared_http_client(base_url=azure_endpoint, http2=False)
@@ -406,6 +411,7 @@ class AzureLLM(OpenAICompatibleLLM):
             if hasattr(delta, "tool_calls") and delta.tool_calls and accumulator:
                 if buffer:
                     delivered = delivered or bool(buffer.strip())
+                    accumulator.note_sent(buffer)
                     yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                     buffer = ""
 
@@ -469,6 +475,8 @@ class AzureLLM(OpenAICompatibleLLM):
                     if synthesize and len(buffer) >= self.buffer_size:
                         split = buffer.rsplit(" ", 1)
                         delivered = delivered or bool(split[0].strip())
+                        if accumulator:
+                            accumulator.note_sent(split[0])
                         yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
                         buffer = split[1] if len(split) > 1 else ""
 
@@ -494,6 +502,10 @@ class AzureLLM(OpenAICompatibleLLM):
         if accumulator and accumulator.final_tool_calls:
             api_call_payload = accumulator.build_api_payload(model_args, meta_info, answer)
             if api_call_payload:
+                words = accumulator.words_after_call(buffer) if synthesize else None
+                if words:
+                    yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
+                    buffer = ""
                 fc_chunk = LLMStreamChunk(
                     data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True
                 )

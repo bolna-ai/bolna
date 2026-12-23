@@ -1,4 +1,3 @@
-import copy
 import json
 import re
 from typing import Optional
@@ -11,15 +10,21 @@ from bolna.helpers.utils import (
     convert_to_request_log,
     compute_function_pre_call_message,
     now_ms,
-    SERVER_OWNED_CALL_IDENTIFIERS,
 )
 from .first_chunk_deadline import responses_event_has_output
 from .llm import BaseLLM
 from .message_models import MessageFormatAdapter, strip_internal_keys
 from .routing_stream import read_routing_stream, responses_as_chat_chunks
 from .schema_forced_tool_call import force_tools_by_schema
+from .tool_call_accumulator import words_after_tool_call
 from .types import APIParams, LLMStreamChunk, LatencyData, FunctionCallPayload
-from bolna.helpers.function_calling_helpers import record_unresolved_tool_call, redacted_url, resolve_tool_name
+from bolna.helpers.function_calling_helpers import (
+    dispatchable_tool_names,
+    record_unresolved_tool_call,
+    redacted_url,
+    resolve_tool_name,
+    strip_server_owned_ids,
+)
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -29,25 +34,6 @@ def _clean_rescue_answer(answer: str) -> str | None:
     """Strip leftover 'functions' / 'functions.xxx' tokens from a rescue textual_response."""
     cleaned = re.sub(r"\bfunctions(\.\w+)?\b", "", answer).strip()
     return cleaned if cleaned else None
-
-
-def _strip_server_injected_params(tools):
-    """Drop server-owned ids (call_sid/stream_sid) from each tool schema so the model can't echo them."""
-    cleaned = []
-    for tool in tools:
-        params = tool.get("function", {}).get("parameters")
-        props = params.get("properties") if isinstance(params, dict) else None
-        if not props or not any(k in props for k in SERVER_OWNED_CALL_IDENTIFIERS):
-            cleaned.append(tool)
-            continue
-        tool = copy.deepcopy(tool)
-        params = tool["function"]["parameters"]
-        for key in SERVER_OWNED_CALL_IDENTIFIERS:
-            params["properties"].pop(key, None)
-            if isinstance(params.get("required"), list) and key in params["required"]:
-                params["required"].remove(key)
-        cleaned.append(tool)
-    return cleaned
 
 
 def _new_items_start(messages):
@@ -338,8 +324,7 @@ class OpenAICompatibleLLM(BaseLLM):
                     return LLMStreamChunk(
                         data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True
                     )
-            for k, v in parsed_args.items():
-                setattr(api_call_payload, k, v)
+            api_call_payload.arguments = dict(parsed_args)
             logger.info(f"Text tool call rescue succeeded: {func_name}")
         except Exception as e:
             logger.error(f"Text tool call rescue: failed to apply args for {func_name}: {e}")
@@ -452,7 +437,7 @@ class OpenAICompatibleLLM(BaseLLM):
             return []
         src = tools if tools is not None else self.tools
         parsed = json.loads(src) if isinstance(src, str) else src
-        return _strip_server_injected_params(parsed)
+        return strip_server_owned_ids(parsed)
 
     async def _route_completion(self, model_args):
         """Issue the routing completion. Returns (completion, overflowed). Azure overrides for PTU overflow."""
@@ -542,7 +527,7 @@ class OpenAICompatibleLLM(BaseLLM):
         call_id = func_call_ids[first_item_id]
         arguments_str = func_call_args[first_item_id]
 
-        if func_name not in self.api_params:
+        if func_name not in dispatchable_tool_names(responses_tools, self.api_params):
             record_unresolved_tool_call(func_name, meta_info, self.model)
             return None
 
@@ -576,29 +561,25 @@ class OpenAICompatibleLLM(BaseLLM):
             textual_response=answer.strip() if received_textual else None,
         )
 
-        tool_spec = next((t for t in responses_tools if t["name"] == func_name), None)
-        if tool_spec:
-            try:
-                parsed_args = json.loads(arguments_str)
-                required_keys = tool_spec.get("parameters", {}).get("required", [])
-                if tool_spec.get("parameters") is not None and all(k in parsed_args for k in required_keys):
-                    convert_to_request_log(
-                        arguments_str,
-                        meta_info,
-                        self.request_log_model,
-                        LogComponent.LLM,
-                        direction=LogDirection.RESPONSE,
-                        is_cached=False,
-                        run_id=self.run_id,
-                    )
-                    for k, v in parsed_args.items():
-                        setattr(api_call_payload, k, v)
-                else:
-                    api_call_payload.resp = None
-            except (json.JSONDecodeError, KeyError) as e:
-                logger.error(f"Error parsing function arguments: {e}")
+        tool_spec = next(t for t in responses_tools if resolve_tool_name(t["name"], self.api_params) == func_name)
+        try:
+            parsed_args = json.loads(arguments_str)
+            required_keys = tool_spec.get("parameters", {}).get("required", [])
+            if tool_spec.get("parameters") is not None and all(k in parsed_args for k in required_keys):
+                convert_to_request_log(
+                    arguments_str,
+                    meta_info,
+                    self.request_log_model,
+                    LogComponent.LLM,
+                    direction=LogDirection.RESPONSE,
+                    is_cached=False,
+                    run_id=self.run_id,
+                )
+                api_call_payload.arguments = dict(parsed_args)
+            else:
                 api_call_payload.resp = None
-        else:
+        except (json.JSONDecodeError, KeyError) as e:
+            logger.error(f"Error parsing function arguments: {e}")
             api_call_payload.resp = None
 
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
@@ -682,6 +663,9 @@ class OpenAICompatibleLLM(BaseLLM):
         func_call_ids = {}
         gave_pre_call_msg = False
         received_textual = False
+        spoke_before_call = False
+        filler_given = False
+        sent_after_call = False
         reasoning_summary_parts = []
 
         start_time = started_at if started_at is not None else now_ms()
@@ -777,6 +761,7 @@ class OpenAICompatibleLLM(BaseLLM):
                 buffer += event.delta
                 if synthesize and len(buffer) >= self.buffer_size:
                     split = buffer.rsplit(" ", 1)
+                    sent_after_call = sent_after_call or bool(func_call_args and split[0].strip())
                     yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
                     buffer = split[1] if len(split) > 1 else ""
 
@@ -784,19 +769,22 @@ class OpenAICompatibleLLM(BaseLLM):
                 item = event.item
                 if item.type == ResponseItemType.FUNCTION_CALL:
                     if buffer:
+                        sent_after_call = sent_after_call or bool(func_call_args and buffer.strip())
                         yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                         buffer = ""
+                    if not func_call_args:
+                        spoke_before_call = bool(answer.strip())
                     func_call_args[item.id] = ""
                     func_name = resolve_tool_name(item.name, self.api_params)
                     func_call_names[item.id] = func_name
                     func_call_ids[item.id] = item.call_id
 
-                    # An unconfigured tool is dropped later, so a filler would promise a reply that never comes.
+                    # A tool not offered this turn is dropped later, so a filler would promise a reply that never comes.
                     if (
                         not gave_pre_call_msg
                         and not received_textual
                         and self.trigger_function_call
-                        and func_name in self.api_params
+                        and func_name in dispatchable_tool_names(responses_tools, self.api_params)
                     ):
                         gave_pre_call_msg = True
                         func_params = self.api_params.get(func_name)
@@ -808,6 +796,7 @@ class OpenAICompatibleLLM(BaseLLM):
                         pre_msg = compute_function_pre_call_message(
                             active_language, func_name, api_tool_pre_call_message
                         )
+                        filler_given = pre_msg is not None
                         if pre_msg:
                             yield LLMStreamChunk(
                                 data=pre_msg,
@@ -867,6 +856,12 @@ class OpenAICompatibleLLM(BaseLLM):
             latency_data,
         )
         if fc_chunk:
+            words = (
+                words_after_tool_call(buffer, spoke_before_call, filler_given, sent_after_call) if synthesize else None
+            )
+            if words:
+                yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
+                buffer = ""
             if response_usage:
                 fc_chunk.input_tokens = getattr(response_usage, "input_tokens", None)
                 fc_chunk.output_tokens = getattr(response_usage, "output_tokens", None)

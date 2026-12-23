@@ -53,6 +53,9 @@ CALLER_VOICED_RUNS_KEPT = 64
 # ElevenLabs realtime (scribe_v2_realtime) accepts up to 50 keyterms for biasing.
 ELEVENLABS_REALTIME_MAX_KEYTERMS = 50
 
+# Zoom Scribe Live inline vocabulary limit.
+ZOOM_SCRIBE_MAX_PHRASES = 100
+
 # Past these the engine rejects the session rather than truncating.
 ASSEMBLYAI_MAX_KEYTERMS = 100
 ASSEMBLYAI_MAX_PROMPT_CHARACTERS = 1750
@@ -378,6 +381,25 @@ LANGUAGE_NAMES = {
 RESERVED_LLM_REQUEST_KEYS = frozenset(
     {"model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls", "response_format"}
 )
+# Key for an endpoint whose key was not given and may not come from the environment, so no SDK fills one in itself.
+NO_API_KEY = "none"
+# OpenAI's own APIs, regional ones included.
+OPENAI_API_URLS = (
+    "https://api.openai.com",
+    "https://us.api.openai.com",
+    "https://eu.api.openai.com",
+    "https://in.api.openai.com",
+)
+# Each provider's own API: with the endpoint the environment names, the only place its environment key goes.
+LLM_PROVIDER_API_URLS = {
+    LLMProvider.OPENAI.value: "https://api.openai.com/v1",
+    LLMProvider.ANTHROPIC.value: "https://api.anthropic.com",
+    LLMProvider.DEEPSEEK.value: "https://api.deepseek.com",
+    LLMProvider.OPENROUTER.value: "https://openrouter.ai/api/v1",
+    LLMProvider.GROQ.value: "https://api.groq.com/openai/v1",
+    LLMProvider.DEEPINFRA.value: "https://api.deepinfra.com/v1/openai",
+    LLMProvider.FIREWORKS.value: "https://api.fireworks.ai/inference/v1",
+}
 # OpenAI-compatible LLM vendors: (base URL, env var holding the platform key).
 LLM_VENDOR_ENDPOINTS = {
     LLMProvider.SARVAM.value: ("https://api.sarvam.ai/v1", "SARVAM_API_KEY"),
@@ -426,6 +448,7 @@ UNCOMPRESSED_AUDIO_FORMATS = ("pcm", "wav", "mulaw", "ulaw")
 AUDIO_STREAM_END_SENTINELS = (b"\x00", b"\x00\x00")
 
 END_CALL_FUNCTION_PREFIX = "end_call"
+TRANSFER_CALL_FUNCTION_PREFIX = "transfer_call"
 # meta_info flag a graph end node sets so the task manager hangs up once its reply has played.
 HANGUP_AFTER_REPLY = "hangup_after_reply"
 # meta_info key: the model a graph node's own LLM served the turn on; None when the agent's LLM did.

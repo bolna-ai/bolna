@@ -15,7 +15,7 @@ from .base_synthesizer import BaseSynthesizer
 from bolna.constants import GEMINI_TTS_DEFAULT_MODEL, GEMINI_TTS_LOCATION, GEMINI_TTS_NATIVE_SAMPLE_RATE
 from bolna.helpers.gcp_auth import get_gcp_credentials
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.utils import pcm_to_ulaw, pcm_to_wav_bytes, resample
+from bolna.helpers.utils import pcm_to_ulaw, pcm_to_wav_bytes, resample, url_part
 from bolna.memory.cache.inmemory_scalar_cache import InmemoryScalarCache
 
 logger = configure_logger(__name__)
@@ -61,8 +61,8 @@ class GeminiSynthesizer(BaseSynthesizer):
 
     def _endpoint(self, project):
         return (
-            f"{_VERTEX_HOST}/v1beta1/projects/{project}/locations/{GEMINI_TTS_LOCATION}"
-            f"/publishers/google/models/{self.model}:generateContent"
+            f"{_VERTEX_HOST}/v1beta1/projects/{url_part(project)}/locations/{GEMINI_TTS_LOCATION}"
+            f"/publishers/google/models/{url_part(self.model)}:generateContent"
         )
 
     def _build_payload(self, text):

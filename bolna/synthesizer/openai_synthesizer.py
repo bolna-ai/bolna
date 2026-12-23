@@ -1,5 +1,4 @@
 import asyncio
-import io
 import os
 import re
 import time
@@ -13,8 +12,9 @@ from openai import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, AsyncOpenAI, DefaultAsy
 
 from .base_synthesizer import BaseSynthesizer
 from .pcm_shaping import FINAL_TAIL_MS, PcmEdgeTrimmer, split_speakable
-from bolna.constants import OPENAI_TTS_SPEED_MAX, OPENAI_TTS_SPEED_MIN
+from bolna.constants import NO_API_KEY, OPENAI_TTS_SPEED_MAX, OPENAI_TTS_SPEED_MIN
 from bolna.helpers.function_calling_helpers import SSRFError, guarded_transport, validate_outbound_url
+from bolna.helpers.limits import CUSTOM_TTS_DEADLINE_SECONDS, CUSTOM_TTS_MAX_AUDIO_BYTES
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import (
     StreamingPcmResampler,
@@ -45,6 +45,30 @@ class _PcmChunk(NamedTuple):
     audio: bytes
     # Set on a request's closing chunk only: how much of its closing pause already went out with the speech.
     closing_pause_ms: Optional[int] = None
+
+
+class SpeechRequestRefused(Exception):
+    """Raised when a customer's speech server sends a request more audio than it may hold, or for too long."""
+
+
+class _RequestBound:
+    """Fails a customer's speech request once its audio passes the byte cap or the request passes its deadline."""
+
+    def __init__(self):
+        self.max_audio_bytes = CUSTOM_TTS_MAX_AUDIO_BYTES.current()
+        self.deadline_seconds = CUSTOM_TTS_DEADLINE_SECONDS.current()
+        self.started = time.monotonic()
+        self.received = 0
+
+    def check(self, chunk):
+        self.received += len(chunk)
+        if self.received > self.max_audio_bytes:
+            CUSTOM_TTS_MAX_AUDIO_BYTES.exceeded(self.received)
+            raise SpeechRequestRefused("the speech server sent more audio than one request may hold")
+        elapsed = time.monotonic() - self.started
+        if elapsed > self.deadline_seconds:
+            CUSTOM_TTS_DEADLINE_SECONDS.exceeded(round(elapsed, 1))
+            raise SpeechRequestRefused(f"the speech server was still sending after {self.deadline_seconds:g} seconds")
 
 
 class _StreamStop(Enum):
@@ -90,7 +114,11 @@ class OPENAISynthesizer(BaseSynthesizer):
         if not OPENAI_TTS_SPEED_MIN <= self.speed <= OPENAI_TTS_SPEED_MAX:
             raise ValueError(f"OpenAI speed must be between {OPENAI_TTS_SPEED_MIN} and {OPENAI_TTS_SPEED_MAX}")
         self.stream = False
-        api_key = kwargs.get("synthesizer_key", os.getenv("OPENAI_API_KEY"))
+        # Only OpenAI's own API takes the OpenAI key from the environment.
+        if endpoint:
+            api_key = kwargs.get("synthesizer_key") or NO_API_KEY
+        else:
+            api_key = kwargs.get("synthesizer_key", os.getenv("OPENAI_API_KEY"))
         self.endpoint = endpoint
         # Only a customer's endpoint takes extra params; OpenAI's own API never gets them.
         self.extra_body = extra_body if endpoint else None
@@ -99,6 +127,7 @@ class OPENAISynthesizer(BaseSynthesizer):
         self.pcm_sample_rate = int(pcm_sample_rate)
         self.language = _primary_language(language) if platform_endpoint else None
         self._endpoint_checked = endpoint is None or platform_endpoint
+        self._customer_endpoint = bool(endpoint) and not platform_endpoint
         # Our own endpoint comes from the server's environment and may be private; only a customer's is guarded.
         if platform_endpoint:
             http_client = DefaultAsyncHttpxClient(follow_redirects=False, limits=_PLATFORM_CONNECTION_LIMITS)
@@ -174,12 +203,17 @@ class OPENAISynthesizer(BaseSynthesizer):
 
     async def _generate_http(self, text, response_format="mp3"):
         await self._check_endpoint()
-        spoken_response = await self.async_client.audio.speech.create(**self._speech_request(text, response_format))
-        buffer = io.BytesIO()
-        for chunk in spoken_response.iter_bytes(chunk_size=4096):
-            buffer.write(chunk)
-        buffer.seek(0)
-        return buffer.getvalue()
+        request = self._speech_request(text, response_format)
+        if not self._customer_endpoint:
+            spoken_response = await self.async_client.audio.speech.create(**request)
+            return b"".join(spoken_response.iter_bytes(chunk_size=4096))
+        bound = _RequestBound()
+        audio = bytearray()
+        async with self.async_client.audio.speech.with_streaming_response.create(**request) as response:
+            async for chunk in response.iter_bytes():
+                bound.check(chunk)
+                audio += chunk
+        return bytes(audio)
 
     async def synthesize(self, text):
         if not self.streams_pcm:
@@ -242,10 +276,13 @@ class OPENAISynthesizer(BaseSynthesizer):
         await self._check_endpoint()
         # Silence inside the speech passes on as it arrives, up to the tail's length; only the excess waits.
         trimmer = PcmEdgeTrimmer(self.pcm_sample_rate, pass_ms=tail_ms)
+        bound = _RequestBound() if self._customer_endpoint else None
         async with self.async_client.audio.speech.with_streaming_response.create(
             **self._speech_request(text, "pcm")
         ) as response:
             async for chunk in response.iter_bytes():
+                if bound:
+                    bound.check(chunk)
                 audio = self._convert_pcm_chunk(trimmer.feed(chunk))
                 if audio:
                     yield _PcmChunk(audio)

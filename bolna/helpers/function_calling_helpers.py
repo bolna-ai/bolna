@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import errno
 import ipaddress
 import json
@@ -11,12 +12,18 @@ import aiohttp
 import httpcore
 import httpx
 from yarl import URL
+from bolna.constants import NO_API_KEY
+from bolna.helpers.json_template import fill_json_template
+from bolna.helpers.limits import MAX_RESPONSE_BYTES, describe_bytes
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.enums import LogComponent, LogDirection
-from bolna.helpers.utils import convert_to_request_log, format_error_message
+from bolna.helpers.utils import SERVER_OWNED_CALL_IDENTIFIERS, convert_to_request_log, format_error_message
 
 logger = configure_logger(__name__)
+
+# Ids the server holds for every call; a tool request gets the call's own, never the model's.
+CALL_ID_ARGUMENTS = ("execution_id", *sorted(SERVER_OWNED_CALL_IDENTIFIERS))
 
 ALLOWED_URL_SCHEMES = ("http", "https")
 
@@ -45,13 +52,49 @@ class SSRFError(ValueError):
     """Raised when an outbound request targets a non-public address."""
 
 
+_URL_CREDENTIALS = re.compile(r"//[^/?#@]*@")
+
+
 def redacted_url(url):
-    """URL with query-parameter values dropped: a tool's key is often configured in the query string."""
-    parts = urlsplit(str(url or ""))
-    if not parts.query:
+    """URL with query-parameter values and any user:password dropped: a tool's key is often configured in either."""
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return _URL_CREDENTIALS.sub("//", str(url).partition("?")[0])
+    if not parts.query and "@" not in parts.netloc:
         return url
     names = ",".join(sorted({k for k, _ in parse_qsl(parts.query, keep_blank_values=True)}))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, f"redacted={names}", ""))
+    query = f"redacted={names}" if parts.query else ""
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, query, ""))
+
+
+_URL_IN_TEXT = re.compile(r"\b(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def redact_urls(text):
+    """Text with every URL in it passed through redacted_url: an HTTP client's error often quotes the request URL."""
+    return _URL_IN_TEXT.sub(lambda match: redacted_url(match.group(0)), str(text))
+
+
+class ResponseTooLarge(Exception):
+    """Raised when a response body passes its size limit."""
+
+
+async def read_response_text(response):
+    """The body as response.text() decodes it, refused once it passes MAX_RESPONSE_BYTES decompressed."""
+    max_bytes = MAX_RESPONSE_BYTES.current()
+    body = bytearray()
+    async for chunk in response.content.iter_any():
+        body += chunk
+        if len(body) > max_bytes:
+            MAX_RESPONSE_BYTES.exceeded(len(body), redacted_url(response.url))
+            raise ResponseTooLarge(f"the response is larger than {describe_bytes(max_bytes)}")
+    try:
+        encoding = response.get_encoding()
+    except RuntimeError:
+        # No charset was declared and the body is not JSON: aiohttp's own fallback is UTF-8.
+        encoding = "utf-8"
+    return body.decode(encoding)
 
 
 def header_names(headers):
@@ -90,9 +133,58 @@ def resolve_tool_name(name, tools_params):
     return resolved
 
 
+def declared_parameters(tools, name):
+    """The argument names the named tool's schema offers the model."""
+    for tool in json.loads(tools) if isinstance(tools, str) else tools or []:
+        spec = tool.get("function", tool) if isinstance(tool, dict) else {}
+        if spec.get("name") == name:
+            return set((spec.get("parameters") or {}).get("properties") or {})
+    return set()
+
+
+def dispatchable_tool_names(tools, tools_params):
+    """The configured tools a turn's tool list offers, whether its entries are nested under "function" or flat."""
+    specs = (tool.get("function", tool) for tool in tools or [] if isinstance(tool, dict))
+    offered = {resolve_tool_name(spec.get("name"), tools_params) for spec in specs if isinstance(spec, dict)}
+    return offered & (tools_params or {}).keys()
+
+
+def with_own_call_ids(arguments, param, own_id):
+    """The model's arguments with each call id they or the tool's request name set to `own_id(name)`, or ""."""
+    request = str(param)
+    named = [name for name in CALL_ID_ARGUMENTS if name in arguments or name in request]
+    if not named:
+        return arguments
+    own = {name: own_id(name) or "" for name in named}
+    replaced = sorted(name for name in named if name in arguments and arguments[name] != own[name])
+    if replaced:
+        logger.warning(f"Replacing call ids the model wrote with the call's own: {replaced}")
+    return {**arguments, **own}
+
+
+def strip_server_owned_ids(tools):
+    """Drop server-owned ids (call_sid/stream_sid) from each tool schema so the model can't echo them."""
+    cleaned = []
+    for tool in tools:
+        spec = tool.get("function", tool) if isinstance(tool, dict) else None
+        params = spec.get("parameters") if isinstance(spec, dict) else None
+        props = params.get("properties") if isinstance(params, dict) else None
+        if not isinstance(props, dict) or not SERVER_OWNED_CALL_IDENTIFIERS & props.keys():
+            cleaned.append(tool)
+            continue
+        tool = copy.deepcopy(tool)
+        params = tool.get("function", tool)["parameters"]
+        for key in SERVER_OWNED_CALL_IDENTIFIERS:
+            params["properties"].pop(key, None)
+            if isinstance(params.get("required"), list) and key in params["required"]:
+                params["required"].remove(key)
+        cleaned.append(tool)
+    return cleaned
+
+
 def record_unresolved_tool_call(name, meta_info, model):
-    """Log a dropped tool call that names no configured tool and record it as a non-fatal LLM error."""
-    logger.warning(f"Model called tool {name!r}, which matches no configured tool; dropping the call")
+    """Log a dropped tool call that names no tool offered this turn and record it as a non-fatal LLM error."""
+    logger.warning(f"Model called tool {name!r}, which is not a tool offered this turn; dropping the call")
     if isinstance(meta_info, dict):
         meta_info.setdefault("_non_fatal_errors", []).append(
             {"error_type": "unresolved_tool_call", "error": name, "model": model}
@@ -339,6 +431,27 @@ async def validate_outbound_url(url):
             raise SSRFError(f"Blocked request to non-public address {addr} (resolved from {host})")
 
 
+def _origin(url):
+    """(scheme, host, port) an HTTP client dials for a URL, or None when it names no host."""
+    try:
+        parsed = httpx.URL(url.strip())
+    except (httpx.InvalidURL, AttributeError, TypeError):
+        return None
+    if not parsed.host:
+        return None
+    return parsed.scheme, parsed.host, parsed.port or {"https": 443, "http": 80}.get(parsed.scheme)
+
+
+def environment_key(key, url, *own_urls):
+    """``key`` from the environment when ``url`` is unset or on the origin of one of ``own_urls``, else the placeholder."""
+    if not url:
+        return key
+    origin = _origin(url)
+    if origin is not None and origin in {_origin(own) for own in own_urls if own}:
+        return key
+    return NO_API_KEY
+
+
 async def guard_llm_base_url(base_url):
     """Validate a customer-supplied LLM base_url, raising with the resolved address scrubbed."""
     if not base_url:
@@ -406,7 +519,9 @@ def substitute_var_markers(obj, values):
         return obj  # Primitives returned as-is
 
 
-def prepare_api_request(param, api_token, headers_data, **kwargs):
+def prepare_api_request(param, api_token, headers_data, arguments=None, **kwargs):
+    """The request a tool sends: `param` filled from `arguments`, a dict so that an argument may carry any name."""
+    kwargs = {**kwargs, **(arguments or {})}
     request_body, api_params = None, None
     if param:
         # NEW FORMAT: Check for $var markers (type-safe JSON substitution)
@@ -419,12 +534,7 @@ def prepare_api_request(param, api_token, headers_data, **kwargs):
             if isinstance(param, dict):
                 param = json.dumps(param)
 
-            # JSON-serialize complex values (lists, dicts) for proper string substitution
-            # Python's % formatting uses repr() which produces single quotes,
-            # but JSON requires double quotes for valid JSON output
-            json_kwargs = {k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in kwargs.items()}
-
-            request_body = param % json_kwargs
+            request_body = fill_json_template(param, kwargs)
             api_params = json.loads(request_body)
 
     headers = {"Content-Type": "application/json"}
@@ -475,12 +585,15 @@ async def trigger_api(
     run_id,
     return_response_metadata=False,
     called_fun=None,
+    arguments=None,
     **kwargs,
 ):
     timeout_seconds = 10
     try:
         await validate_outbound_url(url)
-        prepared_request = prepare_api_request(param, api_token, headers_data, **kwargs)
+        prepared_request = prepare_api_request(
+            param, api_token, headers_data, arguments={**kwargs, **(arguments or {})}
+        )
         request_body = prepared_request["request_body"]
         api_params = prepared_request["api_params"]
         headers = prepared_request["headers"]
@@ -508,20 +621,20 @@ async def trigger_api(
                 # allow_redirects=False: the URL is validated pre-flight, but a redirect
                 # hop is not re-validated and would reopen the SSRF path (e.g. 302 -> IMDS).
                 async with session.get(get_url, headers=headers, allow_redirects=False) as response:
-                    response_text = await response.text()
+                    response_text = await read_response_text(response)
             elif method.lower() == "post":
                 logger.info(
                     "Sending request %s, %s, header_keys=%s", api_params, redacted_url(url), header_names(headers)
                 )
                 if content_type == "json":
                     async with session.post(url, json=api_params, headers=headers, allow_redirects=False) as response:
-                        response_text = await response.text()
+                        response_text = await read_response_text(response)
                 elif content_type == "form":
                     normalized_api_params = normalize_for_form(api_params)
                     async with session.post(
                         url, data=normalized_api_params, headers=headers, allow_redirects=False
                     ) as response:
-                        response_text = await response.text()
+                        response_text = await read_response_text(response)
                 else:
                     raise ValueError(
                         f"Unsupported Content-Type for POST: {headers.get('Content-Type')!r}. "
@@ -545,11 +658,11 @@ async def trigger_api(
         # Log the full reason server-side, but return a generic message: the resolved
         # IP/host in the SSRFError text would otherwise flow back to the LLM and hand a
         # non-blind SSRF probe the exact internal address it was trying to discover.
-        logger.warning(f"Blocked outbound request to {url}: {e}")
+        logger.warning(f"Blocked outbound request to {redacted_url(url)}: {e}")
         message = "ERROR CALLING API: request blocked by outbound URL policy"
         if run_id:
             convert_to_request_log(
-                format_error_message("function_call", url, "blocked by outbound URL policy"),
+                format_error_message("function_call", redacted_url(url), "blocked by outbound URL policy"),
                 meta_info,
                 model=None,
                 component=LogComponent.WARNING,
@@ -567,11 +680,11 @@ async def trigger_api(
             }
         return message
     except asyncio.TimeoutError:
-        message = f"ERROR CALLING API: Request to {url} timed out after {timeout_seconds} seconds"
-        logger.debug(message)
+        message = f"ERROR CALLING API: Request timed out after {timeout_seconds} seconds"
+        logger.debug(f"Request to {redacted_url(url)} timed out after {timeout_seconds} seconds")
         if run_id:
             convert_to_request_log(
-                format_error_message("function_call", url, f"Timed out after {timeout_seconds} seconds"),
+                format_error_message("function_call", redacted_url(url), f"Timed out after {timeout_seconds} seconds"),
                 meta_info,
                 model=None,
                 component=LogComponent.WARNING,
@@ -589,11 +702,12 @@ async def trigger_api(
             }
         return message
     except Exception as e:
-        message = f"ERROR CALLING API: Please check your API: {e}"
+        error = redact_urls(e)
+        message = f"ERROR CALLING API: Please check your API: {error}"
         logger.debug(message)
         if run_id:
             convert_to_request_log(
-                format_error_message("function_call", url, str(e)),
+                format_error_message("function_call", redacted_url(url), error),
                 meta_info,
                 model=None,
                 component=LogComponent.WARNING,
@@ -607,7 +721,7 @@ async def trigger_api(
                 "status_code": None,
                 "body": message,
                 "content_type": None,
-                "error": str(e),
+                "error": error,
             }
         return message
 

@@ -3,16 +3,30 @@ import base64
 import time
 import uuid
 from typing import Optional
+from starlette.status import WS_1009_MESSAGE_TOO_BIG
 from starlette.websockets import WebSocketDisconnect
 
 from dotenv import load_dotenv
 from bolna.constants import IS_USER_ONLINE_MESSAGE
 from bolna.enums import AudioPlaybackReason
+from bolna.helpers.limits import (
+    INPUT_AUDIO_BURST_BYTES,
+    MAX_CHAT_MESSAGE_CHARS,
+    MAX_INPUT_AUDIO_BYTES_PER_SECOND,
+    MAX_INPUT_AUDIO_FRAME_BYTES,
+)
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
 logger = configure_logger(__name__)
 load_dotenv()
+
+LOGGED_TEXT_CHARS = 200
+
+
+def _base64_length(size):
+    """How many characters base64 spends on this many bytes."""
+    return (size + 2) // 3 * 4
 
 
 class DefaultInputHandler:
@@ -64,6 +78,10 @@ class DefaultInputHandler:
         # agent_end_ms in user_bot_latencies.
         self.last_final_chunk_sequence_id: Optional[int] = None
         self.last_final_chunk_played_ts: Optional[float] = None
+        self._audio_allowance = INPUT_AUDIO_BURST_BYTES.current()
+        self._audio_allowance_ts = time.monotonic()
+        self._audio_dropped = False
+        self._socket_closed = False
 
     def _end_input_stream(self, io, **meta_info):
         """Mark the caller's audio as over, tell the transcriber to close and wake mark waiters."""
@@ -74,6 +92,30 @@ class DefaultInputHandler:
         # No mark will be acknowledged on a closed stream, so playout waits must re-check now.
         if self.mark_event_meta_data is not None:
             self.mark_event_meta_data.mark_changed.set()
+
+    def _drop_audio(self, limit, measured):
+        """Record a dropped frame of caller audio, logging the first of a call."""
+        if not self._audio_dropped:
+            limit.exceeded(measured)
+            self._audio_dropped = True
+
+    def _admit_audio(self, data):
+        """Whether a frame of caller audio may go on: within the frame cap and the per-second budget."""
+        now = time.monotonic()
+        refill = (now - self._audio_allowance_ts) * MAX_INPUT_AUDIO_BYTES_PER_SECOND.current()
+        self._audio_allowance = min(INPUT_AUDIO_BURST_BYTES.current(), self._audio_allowance + refill)
+        self._audio_allowance_ts = now
+        if len(data) > MAX_INPUT_AUDIO_FRAME_BYTES.current():
+            self._drop_audio(MAX_INPUT_AUDIO_FRAME_BYTES, len(data))
+            return False
+        if len(data) > self._audio_allowance:
+            budget_left = int(self._audio_allowance)
+            self._drop_audio(
+                MAX_INPUT_AUDIO_BYTES_PER_SECOND, f"a {len(data)}-byte frame, {budget_left} bytes of budget left"
+            )
+            return False
+        self._audio_allowance -= len(data)
+        return True
 
     def get_calculated_plivo_latency(self):
         return self.calculated_plivo_latency
@@ -140,7 +182,7 @@ class DefaultInputHandler:
     async def stop_handler(self):
         self.running = False
         try:
-            if not self.queue:
+            if not self.queue and not self._socket_closed:
                 await self.websocket.close()
         except Exception as e:
             logger.error(f"Error closing WebSocket: {e}")
@@ -253,7 +295,13 @@ class DefaultInputHandler:
         if self.turn_based_conversation:
             # A text chat has no transcriber consuming this queue; an audio frame here would only accumulate.
             return
+        if len(audio) > 2 * _base64_length(MAX_INPUT_AUDIO_FRAME_BYTES.current()):
+            # Past any frame within the cap, line breaks included; _admit_audio checks the decoded size exactly.
+            self._drop_audio(MAX_INPUT_AUDIO_FRAME_BYTES, len(audio) * 3 // 4)
+            return
         data = base64.b64decode(audio)
+        if not self._admit_audio(data):
+            return
         ws_data_packet = create_ws_data_packet(
             data=data, meta_info={"io": "default", "type": "audio", "sequence": self.input_types["audio"]}
         )
@@ -263,6 +311,18 @@ class DefaultInputHandler:
             self.conversation_recording["input"]["data"] += data
 
         self.queues["transcriber"].put_nowait(ws_data_packet)
+
+    async def _refuse_text(self, text):
+        """End the chat on a typed message past the length limit, closing its socket, if any, as too big."""
+        max_chars = MAX_CHAT_MESSAGE_CHARS.current()
+        if not isinstance(text, str) or len(text) <= max_chars:
+            return
+        MAX_CHAT_MESSAGE_CHARS.exceeded(len(text))
+        reason = f"message longer than {max_chars} characters"
+        if self.queue is None:
+            self._socket_closed = True
+            await self.websocket.close(code=WS_1009_MESSAGE_TOO_BIG, reason=reason)
+        raise WebSocketDisconnect(code=WS_1009_MESSAGE_TOO_BIG, reason=reason)
 
     def __process_text(self, text):
         logger.info(f"Sequences {self.input_types}")
@@ -315,8 +375,10 @@ class DefaultInputHandler:
             self.__process_audio(message["data"])
 
         elif message["type"] == "text":
-            logger.info(f"Received text: {message['data']}")
-            self.__process_text(message["data"])
+            text = message["data"]
+            await self._refuse_text(text)
+            logger.info(f"Received text of {len(str(text))} characters: {str(text)[:LOGGED_TEXT_CHARS]}")
+            self.__process_text(text)
 
         elif message["type"] == "mark":
             logger.info(f"Received mark event")
@@ -324,8 +386,14 @@ class DefaultInputHandler:
 
         elif message["type"] == "init":
             logger.info(f"Received init event")
-            if self.observable_variables.get("init_event_observable") is not None:
-                self.observable_variables.get("init_event_observable").value = message.get("meta_data", None)
+            init_event = self.observable_variables.get("init_event_observable")
+            if init_event is not None and init_event.value is not None:
+                # One init per call: a later one would render its values into the already rendered prompt.
+                logger.info("Ignoring a repeated init event")
+            elif init_event is not None:
+                # The observable starts at None and only notifies on a change, so an init without
+                # meta_data would never reach the task manager and the welcome would never play.
+                init_event.value = message.get("meta_data") or {}
 
         else:
             return {"message": "Other modalities not implemented yet"}

@@ -10,6 +10,7 @@ def task_manager(welcome_text, preloaded_audio):
     tm.welcome_message_delay = 0
     tm.kwargs = {"agent_welcome_message": welcome_text}
     tm.preloaded_welcome_audio = preloaded_audio
+    tm.expressive_tags = False
     tm.task_config = {"tools_config": {"output": {"format": "wav"}}}
     tm.tools = {"input": MagicMock(), "output": MagicMock(), "synthesizer": MagicMock()}
     tm.tools["input"].is_welcome_message_played = False
@@ -83,3 +84,17 @@ async def test_preloaded_welcome_audio_is_sent_as_before():
     sent = tm.tools["output"].handle.await_args.args[0]
     assert sent["data"] == b"\x01\x02" * 400
     tm.conversation_history.append_welcome_message.assert_called_once_with("Hi Asha, this is Sonia.")
+
+
+async def test_a_welcome_with_tags_is_spoken_live_when_expressive_voice_is_on():
+    # The audio rendered before the call never went through the tag step, so it would play the tags as written.
+    welcome = "<<warm>> Hi Asha, this is Sonia. [[pause 400]] How can I help?"
+    tm = task_manager(welcome, b"\x01\x02" * 400)
+    tm.expressive_tags = True
+    tm.tools["output"].get_welcome_message_sent_ts = MagicMock(return_value=1700000000000)
+
+    await run_forced_first_message(tm)
+
+    tm.tools["output"].handle.assert_not_awaited()
+    tm._synthesize.assert_awaited_once()
+    assert tm._synthesize.await_args.args[0]["data"] == welcome

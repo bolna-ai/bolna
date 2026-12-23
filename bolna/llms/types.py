@@ -31,7 +31,7 @@ class LatencyData(BaseModel):
 
 
 class FunctionCallPayload(BaseModel):
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
+    model_config = ConfigDict(protected_namespaces=())
 
     url: Optional[str] = None
     method: Optional[str] = None
@@ -45,6 +45,9 @@ class FunctionCallPayload(BaseModel):
     tool_call_id: str = ""
     textual_response: Optional[str] = None
     resp: Any = None
+    # What the model passed the tool. Kept apart from the fields above, which are the tool's own
+    # settings and the call's bookkeeping, so an argument of the same name never replaces one.
+    arguments: dict = {}
 
 
 class LLMStreamChunk(BaseModel):

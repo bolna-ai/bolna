@@ -78,6 +78,8 @@ The setup consists of four containers:
 3. `ngrok`: for tunneling. One will need to add the `authtoken` to `ngrok-config.yml`
 4. `redis`: for persisting agents & prompt data
 
+The example is for local use. Every request needs the `LOCAL_SETUP_API_KEY` from `.env`; see [local_setup/README.md](local_setup/README.md#for-local-use-only) for what the ngrok tunnel exposes.
+
 ### Quick Start
 
 The easiest way to get started is to use the provided script:
@@ -257,10 +259,46 @@ You can populate the `.env` file to use your own keys for providers.
 <summary>ASR Providers</summary><br>
 These are the current supported ASRs Providers:
 
-| Provider     | Environment variable to be added in `.env` file |
-|--------------|-------------------------------------------------|
-| Deepgram     | `DEEPGRAM_AUTH_TOKEN`                           |
+| Provider | Environment variable to be added in `.env` |
+| --- | --- |
+| Deepgram | `DEEPGRAM_AUTH_TOKEN` |
+| Zoom Scribe Live | `ZOOM_AI_API_KEY` |
 | Bolna (self-hosted, OpenAI Realtime transcription protocol) | `REALTIME_TRANSCRIBER_URL` (`{model}` is replaced by the model), `REALTIME_TRANSCRIBER_KEY` |
+
+### Zoom Scribe Live
+
+Set `ZOOM_AI_API_KEY` on the Bolna server and configure `tools_config.transcriber`.
+[Try the microphone or WAV example](examples/zoom_scribe_live.md).
+
+```json
+{
+  "provider": "zoom_scribe",
+  "model": "zoom-scribe-multilingual",
+  "language": "auto",
+  "language_hints": ["en", "es"],
+  "keywords": "Bolna, Project Atlas",
+  "zoom_scribe_config": {"silence_duration_ms": 350}
+}
+```
+
+| Setting | Behavior |
+| --- | --- |
+| `zoom_scribe_config.silence_duration_ms` | Scribe ends a turn after 350 ms of silence by default. Bolna accepts 200–2000 ms for this option. The agent’s `endpointing` still controls reply timing independently. |
+| `language` | With `zoom-scribe-multilingual`, continuous detection runs throughout the call. Omit the language or use `auto`, `multi`, `multilingual`, `unknown` or an empty string for no initial preference. A specific language sets the starting preference and still allows switching. |
+| `language_hints` | Optional list restricting multilingual detection. The adapter includes the starting language if specified. Omit the list to allow all ten languages. |
+| `keywords` | The first 100 comma-separated phrases go to Scribe as inline vocabulary. Numeric weights are stripped. Free-form `context` is not sent. |
+
+If you omit `model`, Zoom Scribe defaults to `zoom-scribe-multilingual`. Bolna validates the model, language and hints when saving the agent.
+
+For single-language recognition use `zoom-scribe-en`, `zoom-scribe-zh`, `zoom-scribe-fr`, `zoom-scribe-it`,
+`zoom-scribe-pt`, `zoom-scribe-ja`, `zoom-scribe-ar`, `zoom-scribe-ko`, `zoom-scribe-de` or `zoom-scribe-es`.
+English Pro uses `zoom-scribe-en-pro` and requires premium access.
+
+Bolna streams audio, vocabulary, language settings and the run ID (when provided as `reference_id`)
+to `api.zoom.us`. Each connection uses a fresh `x-zm-trackingid` of the form
+`zoom_ai_community_bolna_<UUID>`. Bolna logs this ID for support.
+When audio stops arriving, Bolna sends 100 ms of silence every five seconds to keep the session open.
+This silence counts towards sent audio duration. It does not extend the 120-minute session limit.
 
 </details>
 &nbsp;<br>
