@@ -4,6 +4,7 @@ The offending objects (FunctionCallPayload, APIParams, a tools_params entry, lit
 all carry an api_token, auth headers or a BYOK api_key next to the fields worth logging.
 """
 
+import ast
 import asyncio
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from bolna.helpers import function_calling_helpers as fch
-from bolna.helpers.function_calling_helpers import header_names, redact_urls, redacted_url, tool_names
+from bolna.helpers.function_calling_helpers import field_names, header_names, redact_urls, redacted_url, tool_names
 from bolna.llms.types import FunctionCallPayload
 
 TOKEN = "super-secret-tool-token"
@@ -32,6 +33,25 @@ FORBIDDEN = (
     "{url}, {headers}",
     # The built GET url appends the query string, so a query-param-auth tool writes its key.
     ", get_url",
+    # Each of these interpolated what a caller said, a customer's variables or a customer server's reply.
+    'header_keys=%s", request_body',
+    'header_keys=%s", api_params',
+    "webhook post request {payload}",
+    "{await read_response_text(response)}",
+    ", {payload}, ",
+    "): {response_text}",
+    "transfer: {response_text}",
+    "{self.prompt_map}",
+    "{self.system_prompt}",
+    "{self.input_parameters}",
+    "WEBHOOK {extraction_details}",
+    "Starting LLM Agent {messages}",
+    "conversation {payload}",
+    "metadata = {init_meta_data}",
+    "{self.context_data}",
+    "args={args}",
+    "LLM task {messages}",
+    "Gotten response {resp}",
 )
 
 
@@ -48,14 +68,22 @@ def _payload():
     )
 
 
+def _logger_calls(source):
+    """Each logger call in a file as (line, text), however many lines the call spans."""
+    lines = source.splitlines()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            logger = node.func.value
+            if "logger" in (getattr(logger, "id", None), getattr(logger, "attr", None)):
+                yield node.lineno, "\n".join(lines[node.lineno - 1 : node.end_lineno])
+
+
 def test_no_log_line_interpolates_a_whole_tool_or_llm_config():
     offenders = []
     for path in sorted(BOLNA.rglob("*.py")):
-        for lineno, line in enumerate(path.read_text().splitlines(), 1):
-            if "logger." not in line:
-                continue
+        for lineno, call in _logger_calls(path.read_text()):
             offenders += [
-                "%s:%d %s" % (path.relative_to(BOLNA.parent), lineno, bad) for bad in FORBIDDEN if bad in line
+                "%s:%d %s" % (path.relative_to(BOLNA.parent), lineno, bad) for bad in FORBIDDEN if bad in call
             ]
     assert offenders == []
 
@@ -68,6 +96,12 @@ def test_arguments_hold_only_what_the_model_passed():
 def test_header_names_keeps_the_keys_and_drops_the_values():
     assert header_names({"Authorization": AUTH_HEADER, "X-Api-Key": TOKEN}) == ["Authorization", "X-Api-Key"]
     assert header_names(None) == []
+
+
+def test_field_names_keeps_the_keys_and_drops_the_values():
+    assert field_names({"phone": "+910000000000", "amount": 4}) == ["amount", "phone"]
+    assert field_names(None) == "NoneType"
+    assert field_names("a caller's words") == "str"
 
 
 def test_tool_names_keeps_the_names_and_drops_each_tool_config():
