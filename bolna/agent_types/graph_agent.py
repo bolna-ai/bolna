@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import time
+import uuid
 from dotenv import load_dotenv
 import json
 import math
@@ -49,6 +50,7 @@ from bolna.constants import (
     LLM_VENDOR_ENDPOINTS,
     NODE_LLM_MODEL,
     RESPONSES_API_MODEL_PREFIXES,
+    ROUTING_CANCEL_WARN_AFTER_S,
     canonical_model,
     default_routing_reasoning_effort,
     is_reasoning_model,
@@ -1336,10 +1338,17 @@ class GraphAgent(BaseAgent):
             if user_message:
                 messages.append({"role": "user", "content": user_message})
 
+        client_request_id = str(uuid.uuid4())
         try:
             routing_llm, self._last_routing_model, self._last_routing_effort = self._routing_llm_for(node)
             self._last_routing_provider = self.routing_provider
-            result = await routing_llm.route(messages, tools)
+            request = (
+                f"provider={self._last_routing_provider} model={self._last_routing_model} "
+                f"node={node.get('id')} client_request_id={client_request_id}"
+            )
+            logger.info(f"Routing request sent {request}")
+            sent_at = time.perf_counter()
+            result = await routing_llm.route(messages, tools, meta_info={"client_request_id": client_request_id})
             latency_ms = (time.perf_counter() - start_time) * 1000
 
             if result is None:
@@ -1388,9 +1397,14 @@ class GraphAgent(BaseAgent):
             logger.warning(f"Function {function_name} not found in edges")
             return None, None, latency_ms, messages, tools, reasoning, confidence, usage_info
 
+        except asyncio.CancelledError:
+            waited = time.perf_counter() - sent_at
+            log = logger.warning if waited > ROUTING_CANCEL_WARN_AFTER_S else logger.info
+            log(f"Routing cancelled before a decision after {waited:.1f}s {request}")
+            raise
         except Exception as e:
             latency_ms = (time.perf_counter() - start_time) * 1000
-            logger.error(f"Routing error: {e} (latency: {latency_ms:.1f}ms)")
+            logger.error(f"Routing error: {e} (latency: {latency_ms:.1f}ms) client_request_id={client_request_id}")
             return None, None, latency_ms, messages, tools, None, None, None
 
     async def decide_next_node_with_functions(
@@ -1642,7 +1656,7 @@ class GraphAgent(BaseAgent):
                 if chunk.is_function_call:
                     ends_call = False  # another tool ran first; the follow-up turn on this node closes
                     if str(getattr(chunk.data, "called_fun", "")).startswith(END_CALL_FUNCTION_PREFIX):
-                        # The model ended the call itself (Gemini ignores tool_choice); never close a second time.
+                        # The model ended the call itself; never close a second time.
                         self._end_node_closed = True
                 elif isinstance(chunk.data, str) and chunk.data.strip():
                     spoke = True

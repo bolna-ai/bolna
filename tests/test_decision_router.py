@@ -120,6 +120,23 @@ async def test_a_hop_the_decision_model_cannot_answer_is_routed_and_reported_by_
     assert decision_model.choose.await_count == 2
 
 
+@pytest.mark.parametrize(
+    "choose, call",
+    [
+        (fails(DecisionError("not an edge")), "Routing this hop"),
+        (decided("transition_to_book"), "Filling the parameters of transition_to_book"),
+    ],
+)
+async def test_a_request_to_the_llm_router_is_logged_under_it_with_the_hops_request_id(choose, call, caplog):
+    r, _, llm_router = router(choose)
+
+    with caplog.at_level("INFO"):
+        await r.route(MESSAGES, TOOLS, meta_info={"client_request_id": "req-1"})
+
+    assert f"{call} on the LLM router provider=openai model=gpt-4.1-mini client_request_id=req-1" in caplog.text
+    assert llm_router.route.call_args.args[3] == {"client_request_id": "req-1"}
+
+
 async def test_a_timed_out_decision_api_is_not_asked_again_in_the_call():
     r, decision_model, _ = router(fails(asyncio.TimeoutError()), llm_route=STAY)
 
@@ -149,6 +166,18 @@ async def test_a_move_whose_parameters_cannot_be_filled_stays_on_the_node(fill):
 
     assert (hop["function_name"], hop["arguments"]) == ("stay_on_current_node", {})
     assert hop["usage"]["input_tokens"] == 120 and hop["routing_tail"] is None
+
+
+async def test_a_fill_that_fails_logs_its_error_with_the_hops_request_id(caplog):
+    r, _, llm_router = router(decided("transition_to_book"))
+    llm_router.route = AsyncMock(side_effect=RuntimeError("429"))
+
+    await r.route(MESSAGES, TOOLS, meta_info={"client_request_id": "req-1"})
+
+    assert (
+        "Filling the parameters of transition_to_book failed: RuntimeError('429') client_request_id=req-1"
+        in caplog.text
+    )
 
 
 async def test_a_fill_on_another_edge_stays_and_still_reports_its_tokens():

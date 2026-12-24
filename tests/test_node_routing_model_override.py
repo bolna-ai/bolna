@@ -3,10 +3,13 @@ credentials. Nodes without one keep using the single agent-level routing LLM, so
 path is unchanged.
 """
 
+import asyncio
 import os
 import time
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from bolna.agent_types.graph_agent import GraphAgent
 from bolna.constants import default_reasoning_effort
@@ -165,6 +168,58 @@ async def test_a_node_without_an_override_still_routes_on_the_agent_llm():
         assert agent.routing_llm.route.await_count == 1
         assert agent._routing_llm_cache == {}
         assert agent._last_routing_model == agent.routing_model
+
+
+async def test_a_routing_call_logs_its_request_and_passes_its_id_down(caplog):
+    with _agent() as agent, caplog.at_level("INFO"):
+        node = _intent_node("verify")
+        await agent._decide_next_node_llm(
+            node, node["edges"], [{"role": "user", "content": "yes"}], time.perf_counter()
+        )
+
+        request_id = agent.routing_llm.route.call_args.kwargs["meta_info"]["client_request_id"]
+        assert (
+            f"Routing request sent provider={agent.routing_provider} model={agent.routing_model} node=verify "
+            f"client_request_id={request_id}"
+        ) in caplog.text
+
+
+async def test_a_routing_call_that_fails_logs_the_error_with_its_request_id(caplog):
+    with _agent() as agent, caplog.at_level("INFO"):
+        node = _intent_node("verify")
+        agent.routing_llm.route.side_effect = TimeoutError("Request timed out.")
+        await agent._decide_next_node_llm(
+            node, node["edges"], [{"role": "user", "content": "yes"}], time.perf_counter()
+        )
+
+        request_id = agent.routing_llm.route.call_args.kwargs["meta_info"]["client_request_id"]
+        error = next(r.message for r in caplog.records if r.message.startswith("Routing error: Request timed out."))
+        assert error.endswith(f"client_request_id={request_id}")
+
+
+@pytest.mark.parametrize("warn_after_s, level", [(60.0, "INFO"), (0.0, "WARNING")])
+async def test_a_routing_call_cancelled_before_a_decision_warns_only_after_a_long_wait(
+    caplog, monkeypatch, warn_after_s, level
+):
+    async def never_answers(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("bolna.agent_types.graph_agent.ROUTING_CANCEL_WARN_AFTER_S", warn_after_s)
+    with _agent() as agent, caplog.at_level("INFO"):
+        node = _intent_node("verify")
+        agent.routing_llm.route = never_answers
+        routing = asyncio.create_task(
+            agent._decide_next_node_llm(node, node["edges"], [{"role": "user", "content": "yes"}], time.perf_counter())
+        )
+        await asyncio.sleep(0.01)
+        routing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await routing
+
+        sent, cancelled = [r for r in caplog.records if "client_request_id=" in r.message]
+        assert cancelled.message.startswith("Routing cancelled before a decision after ")
+        assert cancelled.levelname == level
+        assert sent.message.split("client_request_id=")[1] == cancelled.message.split("client_request_id=")[1]
 
 
 def test_a_turn_that_makes_no_routing_call_reports_the_agent_model():

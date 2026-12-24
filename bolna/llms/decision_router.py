@@ -57,6 +57,7 @@ class DecisionRouter:
         tools = json.loads(tools) if isinstance(tools, str) else tools
         decision = await self._decide(messages, tools) if self._decides else None
         if decision is None:
+            self._log_llm_router_request("Routing this hop", meta_info)
             routed = await self.llm_router.route(messages, tools, tool_choice, meta_info)
             # Marked so the hop is reported under the router that answered it.
             return routed and {**routed, "routed_by": self.llm_router_identity}
@@ -102,12 +103,14 @@ class DecisionRouter:
             return {}, None
         # Forced on the whole routing request: offered the edge alone, the LLM copies the caller's words into it.
         forced = {"type": "function", "function": {"name": name}}
+        self._log_llm_router_request(f"Filling the parameters of {name}", meta_info)
         started = time.perf_counter()
         try:
             filled = await self.llm_router.route(messages, tools, forced, meta_info)
         except Exception as e:
             filled = None
-            logger.error(f"Filling the parameters of {name} failed: {e!r}")
+            request_id = (meta_info or {}).get("client_request_id")
+            logger.error(f"Filling the parameters of {name} failed: {e!r} client_request_id={request_id}")
         latency_ms = round((time.perf_counter() - started) * 1000, 1)
         # A call that answered spent tokens, so its tail is reported whether or not it filled the edge.
         tail = asyncio.create_task(self._hop_tail(decision, filled, latency_ms)) if filled else None
@@ -127,3 +130,9 @@ class DecisionRouter:
             "usage": fill_tail.get("usage") or filled.get("usage") or {},
         }
         return {"usage": decision.usage, "parameter_fill": fill}
+
+    def _log_llm_router_request(self, call: str, meta_info) -> None:
+        # The graph agent's routing lines name the decision model; only the LLM router receives the request id.
+        provider, model, _ = self.llm_router_identity
+        client_request_id = (meta_info or {}).get("client_request_id")
+        logger.info(f"{call} on the LLM router provider={provider} model={model} client_request_id={client_request_id}")
