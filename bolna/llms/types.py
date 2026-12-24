@@ -1,8 +1,11 @@
-from typing import Any, List, Optional, Union
+from typing import Annotated, Any, List, Optional, Union
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, BeforeValidator, ConfigDict
 
 from bolna.enums import ToolScope
+from bolna.helpers.utils import token_count
+
+TokenCount = Annotated[Optional[int], BeforeValidator(token_count)]
 
 
 class APIParams(BaseModel):
@@ -53,15 +56,18 @@ class FunctionCallPayload(BaseModel):
 class LLMStreamChunk(BaseModel):
     """Single chunk yielded from LLM generate_stream methods."""
 
+    # A tool-call chunk gets its token counts after it is built.
+    model_config = ConfigDict(validate_assignment=True)
+
     data: Any = None
     end_of_stream: bool = False
     latency: Optional[LatencyData] = None
     is_function_call: bool = False
     function_name: Optional[str] = None
     function_message: Optional[Union[str, dict]] = None
-    input_tokens: Optional[int] = None
-    output_tokens: Optional[int] = None
-    reasoning_tokens: Optional[int] = None
-    cached_tokens: Optional[int] = None
+    input_tokens: TokenCount = None
+    output_tokens: TokenCount = None
+    reasoning_tokens: TokenCount = None
+    cached_tokens: TokenCount = None
     overflowed: bool = False
     reasoning_content: Optional[str] = None
