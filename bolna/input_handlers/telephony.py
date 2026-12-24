@@ -3,6 +3,7 @@ from .default import DefaultInputHandler
 import asyncio
 import base64
 import json
+import re
 from starlette.websockets import WebSocketDisconnect
 from dotenv import load_dotenv
 from bolna.helpers.utils import create_ws_data_packet
@@ -10,6 +11,16 @@ from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
 load_dotenv()
+
+_CALL_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def plain_call_id(value):
+    """A media stream's call id, or None when it is not one: the id goes into the carrier's REST paths."""
+    if isinstance(value, str) and _CALL_ID.fullmatch(value):
+        return value
+    logger.warning("Ignoring a start event's call id that is not one")
+    return None
 
 
 class TelephonyInputHandler(DefaultInputHandler):
@@ -129,7 +140,7 @@ class TelephonyInputHandler(DefaultInputHandler):
                     ):
                         meta_info = {
                             "io": self.io_provider,
-                            "call_sid": self.call_sid,
+                            "call_sid": self.get_call_sid(),
                             "stream_sid": self.stream_sid,
                             "sequence": self.input_types["audio"],
                         }

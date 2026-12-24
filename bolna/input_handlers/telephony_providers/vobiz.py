@@ -5,7 +5,7 @@ from urllib.parse import quote
 import requests
 from requests.auth import HTTPBasicAuth
 from dotenv import load_dotenv
-from bolna.input_handlers.telephony import TelephonyInputHandler
+from bolna.input_handlers.telephony import TelephonyInputHandler, plain_call_id
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -39,7 +39,7 @@ class VobizInputHandler(TelephonyInputHandler):
     async def call_start(self, packet):
         logger.info("Vobiz call started: {}".format(packet))
         start = packet["start"]
-        self.call_sid = start["callId"]
+        self.call_sid = plain_call_id(start["callId"])
         self.stream_sid = start["streamId"]
 
     async def disconnect_stream(self):
