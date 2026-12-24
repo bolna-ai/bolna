@@ -1,7 +1,7 @@
 from .base_transcriber import BaseTranscriber
 from .deepgram_transcriber import DeepgramTranscriber
 from .azure_transcriber import AzureTranscriber
-from .sarvam_transcriber import SarvamTranscriber
+from .sarvam_transcriber import SarvamTranscriber, SarvamRealtimeTranscriber
 from .assemblyai_transcriber import AssemblyAITranscriber
 from .google_transcriber import GoogleTranscriber
 from .pixa_transcriber import PixaTranscriber
