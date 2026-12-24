@@ -315,7 +315,7 @@ class DefaultInputHandler:
     async def _refuse_text(self, text):
         """End the chat on a typed message past the length limit, closing its socket, if any, as too big."""
         max_chars = MAX_CHAT_MESSAGE_CHARS.current()
-        if not isinstance(text, str) or len(text) <= max_chars:
+        if len(text) <= max_chars:
             return
         MAX_CHAT_MESSAGE_CHARS.exceeded(len(text))
         reason = f"message longer than {max_chars} characters"
@@ -376,8 +376,13 @@ class DefaultInputHandler:
 
         elif message["type"] == "text":
             text = message["data"]
+            if not isinstance(text, str):
+                return
             await self._refuse_text(text)
-            logger.info(f"Received text of {len(str(text))} characters: {str(text)[:LOGGED_TEXT_CHARS]}")
+            if not self.turn_based_conversation:
+                # Only a chat reads typed messages.
+                return
+            logger.info(f"Received text of {len(text)} characters: {text[:LOGGED_TEXT_CHARS]}")
             self.__process_text(text)
 
         elif message["type"] == "mark":
