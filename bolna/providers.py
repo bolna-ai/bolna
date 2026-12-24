@@ -22,6 +22,7 @@ from .transcriber import (
     DeepgramTranscriber,
     AzureTranscriber,
     SarvamTranscriber,
+    SarvamRealtimeTranscriber,
     AssemblyAITranscriber,
     GoogleTranscriber,
     PixaTranscriber,
@@ -55,7 +56,7 @@ from .output_handlers import (
 from .llms import OpenAiLLM, LiteLLM, AzureLLM, GeminiLLM, BedrockLLM
 from .s2s import GeminiLiveS2S, OpenAIRealtimeS2S
 from .enums import TelephonyProvider, SynthesizerProvider, TranscriberProvider, LLMProvider, S2SProvider
-from .constants import ELEVENLABS_DIALOGUE_MODEL_PREFIXES
+from .constants import ELEVENLABS_DIALOGUE_MODEL_PREFIXES, SARVAM_REALTIME_MODELS
 from .helpers.utils import model_endpoint
 
 
@@ -65,6 +66,12 @@ def elevenlabs_synthesizer(**kwargs):
     is_dialogue_model = (kwargs.get("model") or "").startswith(ELEVENLABS_DIALOGUE_MODEL_PREFIXES)
     cls = ElevenlabsV3Synthesizer if is_dialogue_model else ElevenlabsSynthesizer
     return cls(**kwargs)
+
+
+def sarvam_transcriber(*args, **kwargs):
+    """saaras:v4 goes to the realtime-socket transcriber, every other Sarvam model to the legacy one."""
+    cls = SarvamRealtimeTranscriber if kwargs.get("model") in SARVAM_REALTIME_MODELS else SarvamTranscriber
+    return cls(*args, **kwargs)
 
 
 def custom_synthesizer(**kwargs):
@@ -114,7 +121,7 @@ SUPPORTED_SYNTHESIZER_MODELS = {
 SUPPORTED_TRANSCRIBER_PROVIDERS = {
     TranscriberProvider.DEEPGRAM.value: DeepgramTranscriber,
     TranscriberProvider.AZURE.value: AzureTranscriber,
-    TranscriberProvider.SARVAM.value: SarvamTranscriber,
+    TranscriberProvider.SARVAM.value: sarvam_transcriber,
     TranscriberProvider.ASSEMBLY.value: AssemblyAITranscriber,
     TranscriberProvider.GOOGLE.value: GoogleTranscriber,
     TranscriberProvider.PIXA.value: PixaTranscriber,

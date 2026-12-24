@@ -67,6 +67,13 @@ SARVAM_MAX_KEYTERM_CHARACTERS = 64
 # Brings Sarvam's speech end in line with Deepgram's: END_SPEECH arrival lands ~125 ms (median) after Deepgram's
 # last-word end. Both run later than the speech end found in the recording (medians 233 ms and 108 ms).
 SARVAM_END_SPEECH_DELAY_MS = 120
+# Sarvam's realtime STT socket refuses saaras:v3 and saarika:v2.5, so those stay on the legacy socket.
+SARVAM_REALTIME_MODELS = {"saaras:v4"}
+# Near the legacy socket's high-sensitivity end of speech, so SARVAM_END_SPEECH_DELAY_MS still holds; Sarvam's is 1000.
+SARVAM_REALTIME_SILENCE_DURATION_MS = 100
+# The legacy socket's names for these; every other language code is the same on both sockets.
+SARVAM_REALTIME_LANGUAGE_CODES = {"unknown": "auto", "od-IN": "or-IN"}
+SARVAM_REALTIME_SAMPLE_RATES = (8000, 16000)
 
 # Beyond this a phrase list costs Azure accuracy and latency rather than buying either.
 AZURE_MAX_PHRASES = 2000
