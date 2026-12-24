@@ -9,6 +9,7 @@ import websockets
 
 from bolna.constants import AUTO_LANGUAGE_VALUES
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import clean_gemini_schema
 from .base_s2s import MAX_RECONNECT_ATTEMPTS, RECONNECT_DELAY_S, BaseS2SProvider
 from .events import (
@@ -153,7 +154,7 @@ class GeminiLiveS2S(BaseS2SProvider):
     async def _open_session(self) -> None:
         url = f"{GEMINI_LIVE_URL}?key={self.api_key}"
         started = time.time()
-        self._ws = await websockets.connect(url, max_size=None)
+        self._ws = await websockets.connect(url, max_size=None, ssl=get_ssl_context(url))
         # Transcript offsets count from the start of this session's audio.
         self.reset_audio_frame_state()
         # A new session has no answer under way, and an interrupted one never sends its turnComplete.
