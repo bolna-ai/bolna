@@ -12,6 +12,8 @@ from openai import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, DefaultAsyncHttpxClient
 from pydantic import TypeAdapter, ValidationError
 
 from bolna.helpers.function_calling_helpers import SSRFError, _GuardedNetworkBackend
+from bolna.helpers.limits import CUSTOM_TTS_MAX_AUDIO_BYTES
+from bolna.helpers.utils import pcm_to_wav_bytes
 from bolna.models import CustomTTSConfig, OpenAIConfig, Synthesizer
 from bolna.providers import SUPPORTED_SYNTHESIZER_MODELS
 from bolna.synthesizer.openai_synthesizer import OPENAISynthesizer, SpeechRequestRefused, _PcmChunk
@@ -29,6 +31,12 @@ def _custom_tts(**kwargs):
     kwargs.setdefault("synthesizer_base_url", BASE_URL)
     kwargs.setdefault("synthesizer_key", CUSTOMER_KEY)
     return SUPPORTED_SYNTHESIZER_MODELS["custom"](voice="voice-1", model="tts-model", **kwargs)
+
+
+@pytest.fixture
+def undecoded(monkeypatch):
+    """Passes the server's bytes through, for tests whose clip is not real MP3."""
+    monkeypatch.setattr("bolna.synthesizer.openai_synthesizer._customer_mp3_to_wav", bytes)
 
 
 def _base_url(synth):
@@ -102,7 +110,7 @@ class TestEndpointCheck:
             await synth.synthesize("hello")
         create.assert_not_called()
 
-    async def test_a_public_endpoint_is_checked_once(self, monkeypatch):
+    async def test_a_public_endpoint_is_checked_once(self, monkeypatch, undecoded):
         check = AsyncMock()
         monkeypatch.setattr("bolna.synthesizer.openai_synthesizer.validate_outbound_url", check)
         synth = _custom_tts()
@@ -125,7 +133,7 @@ class TestEndpointCheck:
 class TestExtraBody:
     """The agent's extra request params reach the customer's server on every request, as for a custom LLM."""
 
-    async def test_they_are_sent_and_win_over_the_configured_speed(self, monkeypatch):
+    async def test_they_are_sent_and_win_over_the_configured_speed(self, monkeypatch, undecoded):
         # The configured speed is always sent, and servers differ in the range they accept.
         sent = {}
 
@@ -256,7 +264,7 @@ class TestTurnTiming:
         (record,) = synth.turn_latencies
         assert (record["tts_start_ms"], record["characters"], record["total_stream_duration_ms"]) == (900, 4, 300)
 
-    async def test_a_rendered_turn_is_recorded(self, monkeypatch):
+    async def test_a_rendered_turn_is_recorded(self, monkeypatch, undecoded):
         monkeypatch.setattr("bolna.synthesizer.openai_synthesizer.validate_outbound_url", AsyncMock())
         task_manager = MagicMock()
         task_manager.is_sequence_id_in_current_ids.return_value = True
@@ -616,6 +624,76 @@ class TestRequestBounds:
         await _push(synth)
         packet = await asyncio.wait_for(synth.generate().__anext__(), 1)
         assert packet["data"] == _A + _B
+
+
+class TestMp3Clips:
+    """A customer's clip is opened as MP3 and nothing else, and only up to the audio one request may hold."""
+
+    RATE = 24000
+    PCM = b"\x01\x00" * RATE
+
+    @pytest.fixture(autouse=True)
+    def ffmpeg(self, monkeypatch):
+        """Answers the ffmpeg run with one second of audio, and fails any run pydub starts."""
+        monkeypatch.setattr("bolna.synthesizer.openai_synthesizer.validate_outbound_url", AsyncMock())
+        monkeypatch.setattr("pydub.audio_segment.subprocess.Popen", MagicMock(side_effect=AssertionError("pydub ran")))
+        decoded = MagicMock(returncode=0, stdout=pcm_to_wav_bytes(self.PCM, sample_rate=self.RATE))
+        run = MagicMock(return_value=decoded)
+        monkeypatch.setattr("bolna.synthesizer.openai_synthesizer.subprocess.run", run)
+        return run
+
+    def _synth(self, clip=b"clip"):
+        synth = _custom_tts(task_manager_instance=_Sequences(), sampling_rate=self.RATE)
+        _answer(synth, clip)
+        return synth
+
+    async def _live_reply(self):
+        synth = self._synth()
+        await synth.push({"data": "hello", "meta_info": {"sequence_id": 1, "end_of_llm_stream": True}})
+        return (await synth.generate().__anext__())["data"]
+
+    async def _refusal(self):
+        for render in (self._synth().synthesize("hello"), self._live_reply()):
+            with pytest.raises(SpeechRequestRefused) as refused:
+                await render
+        return str(refused.value)
+
+    async def test_the_reader_and_the_decoder_are_named_so_the_bytes_cannot_choose(self, ffmpeg):
+        await self._synth().synthesize("hello")
+        command = ffmpeg.call_args.args[0]
+        reader = command[: command.index("-i")]
+        assert reader[reader.index("-f") + 1] == "mp3" and reader[reader.index("-codec_whitelist") + 1] == "mp3float"
+        assert command[command.index("-i") + 1] == "cache:pipe:0"
+        assert command[command.index("-fs") + 1] == str(CUSTOM_TTS_MAX_AUDIO_BYTES.current())
+        assert ffmpeg.call_args.kwargs["timeout"]
+
+    @pytest.mark.parametrize(
+        "tags, audio",
+        [
+            (b"", b"\xff\xfbaudio ID3"),
+            (b"ID3\x04\0\0\0\0\x01\x02" + bytes(130), b"\xff\xfbaudio"),
+            (b"ID3\x03\0\0\0\0\0\x03abc" * 2, b"\xff\xfbaudio"),
+            (b"ID3\x03\0\0\0\0\x7f\x7fcut short", b""),
+            (b"ID3\x03", b""),
+        ],
+    )
+    async def test_ffmpeg_is_given_the_clip_without_its_leading_tags(self, ffmpeg, tags, audio):
+        await self._synth(tags + audio).synthesize("hello")
+        assert ffmpeg.call_args.kwargs["input"] == audio
+
+    async def test_a_live_reply_and_a_one_shot_are_the_same_wav(self):
+        clip = await self._synth().synthesize("hello")
+        assert clip == pcm_to_wav_bytes(self.PCM, sample_rate=self.RATE)
+        assert await self._live_reply() == clip
+
+    async def test_a_clip_that_reaches_the_cap_once_decoded_is_refused(self, monkeypatch, ffmpeg):
+        monkeypatch.setenv("BOLNA_CUSTOM_TTS_MAX_AUDIO_BYTES", str(len(ffmpeg.return_value.stdout)))
+        assert "more audio" in await self._refusal()
+
+    @pytest.mark.parametrize("result", [{"returncode": 1}, {"stdout": b""}])
+    async def test_a_reply_that_is_not_mp3_is_refused(self, ffmpeg, result):
+        ffmpeg.return_value.configure_mock(**result)
+        assert "did not send an mp3" in await self._refusal()
 
 
 class TestSentenceRequests:

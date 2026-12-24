@@ -69,7 +69,8 @@ MAX_RESPONSE_BYTES = Limit("MAX_RESPONSE_BYTES", 2 * MIB)
 # A customer's LLM server decides how much it answers one request with. Counted decompressed.
 MAX_CUSTOM_LLM_RESPONSE_BYTES = Limit("MAX_CUSTOM_LLM_RESPONSE_BYTES", 32 * MIB)
 # A customer's speech server decides how much audio a request gets back and how slowly it arrives. Five minutes of
-# 48 kHz 16-bit mono, more bytes than any format the pipeline asks for spends on that long a clip.
+# 48 kHz 16-bit mono, more bytes than any format the pipeline asks for spends on that long a clip. A compressed clip
+# is counted again once decoded.
 CUSTOM_TTS_MAX_AUDIO_BYTES = Limit("CUSTOM_TTS_MAX_AUDIO_BYTES", 300 * 48_000 * 2)
 CUSTOM_TTS_DEADLINE_SECONDS = Limit("CUSTOM_TTS_DEADLINE_SECONDS", 300.0)
 # A web caller's client decides how much audio it sends and how fast. A frame past the frame cap, or audio arriving

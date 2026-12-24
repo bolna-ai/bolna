@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import subprocess
 import time
 from contextlib import aclosing
 from enum import Enum, auto
@@ -9,6 +10,7 @@ from typing import NamedTuple, Optional
 import httpx
 from dotenv import load_dotenv
 from openai import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, AsyncOpenAI, DefaultAsyncHttpxClient
+from pydub import AudioSegment
 
 from .base_synthesizer import BaseSynthesizer
 from .pcm_shaping import FINAL_TAIL_MS, PcmEdgeTrimmer, split_speakable
@@ -69,6 +71,40 @@ class _RequestBound:
         if elapsed > self.deadline_seconds:
             CUSTOM_TTS_DEADLINE_SECONDS.exceeded(round(elapsed, 1))
             raise SpeechRequestRefused(f"the speech server was still sending after {self.deadline_seconds:g} seconds")
+
+
+def _without_id3_tags(clip):
+    """An MP3 from where its audio starts: ffmpeg unpacks a leading tag in full, however large that makes it."""
+    start = 0
+    while clip[start : start + 3] == b"ID3":
+        size = 0
+        for byte in clip[start + 6 : start + 10]:
+            size = size << 7 | byte & 0x7F
+        start += 10 + size
+    return clip[start:]
+
+
+def _customer_mp3_to_wav(audio):
+    """A customer's clip as WAV, refused when it is not MP3 or holds more audio than one request may."""
+    max_bytes = CUSTOM_TTS_MAX_AUDIO_BYTES.current()
+    # One reader and one decoder are named, so neither the bytes nor any cover art in them picks another. The cache
+    # lets the reader see the clip's end, where it trims the encoder's padding.
+    reader = ["-f", "mp3", "-codec_whitelist", "mp3float", "-read_ahead_limit", "-1", "-i", "cache:pipe:0"]
+    writer = ["-vn", "-f", "wav", "-fs", str(max_bytes), "pipe:1"]
+    decoded = subprocess.run(
+        ["ffmpeg", "-v", "quiet", *reader, *writer],
+        input=_without_id3_tags(audio),
+        stdout=subprocess.PIPE,
+        timeout=_CUSTOM_ENDPOINT_TIMEOUT_SECONDS,
+    )
+    if decoded.returncode or not decoded.stdout:
+        raise SpeechRequestRefused("the speech server did not send an mp3 clip")
+    if len(decoded.stdout) >= max_bytes:
+        CUSTOM_TTS_MAX_AUDIO_BYTES.exceeded(len(decoded.stdout))
+        raise SpeechRequestRefused("the speech server sent more audio than one request may hold")
+    # A piped WAV's header has no sizes in it; the one written here does.
+    clip = AudioSegment(decoded.stdout)
+    return pcm_to_wav_bytes(clip.raw_data, sample_rate=clip.frame_rate, num_channels=clip.channels)
 
 
 class _StreamStop(Enum):
@@ -168,8 +204,9 @@ class OPENAISynthesizer(BaseSynthesizer):
     # ------------------------------------------------------------------
 
     def _process_http_audio(self, audio):
-        # OpenAI always returns mp3 — convert + resample to target rate
-        return resample(convert_audio_to_wav(audio, "mp3"), self.sample_rate, format="wav")
+        # A customer's clip is WAV by now; OpenAI returns mp3.
+        wav = audio if self._customer_endpoint else convert_audio_to_wav(audio, "mp3")
+        return resample(wav, self.sample_rate, format="wav")
 
     def _request_extras(self):
         if self.language is None:
@@ -213,6 +250,8 @@ class OPENAISynthesizer(BaseSynthesizer):
             async for chunk in response.iter_bytes():
                 bound.check(chunk)
                 audio += chunk
+        if audio and response_format == "mp3":
+            return await asyncio.to_thread(_customer_mp3_to_wav, audio)
         return bytes(audio)
 
     async def synthesize(self, text):
