@@ -50,6 +50,7 @@ from bolna.constants import (
     LLM_VENDOR_ENDPOINTS,
     NODE_LLM_MODEL,
     RESPONSES_API_MODEL_PREFIXES,
+    ROUTING_CANCEL_WARN_AFTER_S,
     canonical_model,
     default_routing_reasoning_effort,
     is_reasoning_model,
@@ -1397,14 +1398,13 @@ class GraphAgent(BaseAgent):
             return None, None, latency_ms, messages, tools, reasoning, confidence, usage_info
 
         except asyncio.CancelledError:
-            # The turn or the call ended while this request was still waiting: it never answered.
-            logger.warning(
-                f"Routing got no response after {time.perf_counter() - sent_at:.1f}s, turn cancelled {request}"
-            )
+            waited = time.perf_counter() - sent_at
+            log = logger.warning if waited > ROUTING_CANCEL_WARN_AFTER_S else logger.info
+            log(f"Routing cancelled before a decision after {waited:.1f}s {request}")
             raise
         except Exception as e:
             latency_ms = (time.perf_counter() - start_time) * 1000
-            logger.error(f"Routing error: {e} (latency: {latency_ms:.1f}ms)")
+            logger.error(f"Routing error: {e} (latency: {latency_ms:.1f}ms) client_request_id={client_request_id}")
             return None, None, latency_ms, messages, tools, None, None, None
 
     async def decide_next_node_with_functions(

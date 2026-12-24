@@ -184,10 +184,27 @@ async def test_a_routing_call_logs_its_request_and_passes_its_id_down(caplog):
         ) in caplog.text
 
 
-async def test_a_routing_call_cut_off_before_it_answers_logs_that_no_response_came(caplog):
+async def test_a_routing_call_that_fails_logs_the_error_with_its_request_id(caplog):
+    with _agent() as agent, caplog.at_level("INFO"):
+        node = _intent_node("verify")
+        agent.routing_llm.route.side_effect = TimeoutError("Request timed out.")
+        await agent._decide_next_node_llm(
+            node, node["edges"], [{"role": "user", "content": "yes"}], time.perf_counter()
+        )
+
+        request_id = agent.routing_llm.route.call_args.kwargs["meta_info"]["client_request_id"]
+        error = next(r.message for r in caplog.records if r.message.startswith("Routing error: Request timed out."))
+        assert error.endswith(f"client_request_id={request_id}")
+
+
+@pytest.mark.parametrize("warn_after_s, level", [(60.0, "INFO"), (0.0, "WARNING")])
+async def test_a_routing_call_cancelled_before_a_decision_warns_only_after_a_long_wait(
+    caplog, monkeypatch, warn_after_s, level
+):
     async def never_answers(*_args, **_kwargs):
         await asyncio.Event().wait()
 
+    monkeypatch.setattr("bolna.agent_types.graph_agent.ROUTING_CANCEL_WARN_AFTER_S", warn_after_s)
     with _agent() as agent, caplog.at_level("INFO"):
         node = _intent_node("verify")
         agent.routing_llm.route = never_answers
@@ -199,9 +216,10 @@ async def test_a_routing_call_cut_off_before_it_answers_logs_that_no_response_ca
         with pytest.raises(asyncio.CancelledError):
             await routing
 
-        sent, unanswered = [r.message for r in caplog.records if "client_request_id=" in r.message]
-        assert unanswered.startswith("Routing got no response after ")
-        assert sent.split("client_request_id=")[1] == unanswered.split("client_request_id=")[1]
+        sent, cancelled = [r for r in caplog.records if "client_request_id=" in r.message]
+        assert cancelled.message.startswith("Routing cancelled before a decision after ")
+        assert cancelled.levelname == level
+        assert sent.message.split("client_request_id=")[1] == cancelled.message.split("client_request_id=")[1]
 
 
 def test_a_turn_that_makes_no_routing_call_reports_the_agent_model():

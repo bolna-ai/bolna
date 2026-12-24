@@ -6,7 +6,6 @@ The OpenAI-shaped providers stream it so the decision lands before the rationale
 """
 
 import json
-import uuid
 from types import SimpleNamespace
 
 import httpx
@@ -85,18 +84,14 @@ async def test_openai_route_normalizes_and_strips_internal_keys():
     assert sent["temperature"] == 0.0
 
 
-async def test_each_routing_call_sends_its_own_client_request_id():
+async def test_a_routing_call_without_a_request_id_sends_no_header():
     llm = OpenAiLLM(model="gpt-4.1-mini", llm_key="k")
     llm.async_client = MagicMock()
-    llm.async_client.chat.completions.create = AsyncMock(side_effect=lambda **_: _openai_stream())
+    llm.async_client.chat.completions.create = AsyncMock(return_value=_openai_stream())
 
     await llm.route(MSGS, TOOLS)
-    first = llm.async_client.chat.completions.create.call_args.kwargs["extra_headers"]["X-Client-Request-Id"]
-    await llm.route(MSGS, TOOLS)
-    second = llm.async_client.chat.completions.create.call_args.kwargs["extra_headers"]["X-Client-Request-Id"]
 
-    assert first != second
-    assert str(uuid.UUID(second)) == second
+    assert "extra_headers" not in llm.async_client.chat.completions.create.call_args.kwargs
 
 
 async def test_the_routing_request_carries_the_callers_request_id():
@@ -108,6 +103,17 @@ async def test_the_routing_request_carries_the_callers_request_id():
 
     sent = llm.async_client.chat.completions.create.call_args.kwargs
     assert sent["extra_headers"] == {"X-Client-Request-Id": "req-1"}
+
+
+async def test_an_azure_routing_request_carries_the_id_under_azures_header_and_openais():
+    llm = AzureLLM(model="gpt-4.1-mini", llm_key="k", base_url="https://x.openai.azure.com")
+    llm.async_client = MagicMock()
+    llm.async_client.chat.completions.create = AsyncMock(return_value=_openai_stream())
+
+    await llm.route(MSGS, TOOLS, meta_info={"client_request_id": "req-1"})
+
+    sent = llm.async_client.chat.completions.create.call_args.kwargs
+    assert sent["extra_headers"] == {"x-ms-client-request-id": "req-1", "X-Client-Request-Id": "req-1"}
 
 
 async def test_openai_route_gpt5_omits_temperature_keeps_reasoning_effort():
@@ -246,13 +252,13 @@ async def test_a_reasoning_router_with_an_effort_thinks_on_the_responses_api():
     llm.async_client = MagicMock()
     llm.async_client.responses.create = AsyncMock(return_value=_responses_stream())
 
-    res = await llm.route(MSGS, [edge])
+    res = await llm.route(MSGS, [edge], meta_info={"client_request_id": "req-1"})
 
     sent = llm.async_client.responses.create.call_args.kwargs
     assert sent["reasoning"] == {"effort": "low"} and sent["tool_choice"] == "required"
     assert [t["name"] for t in sent["tools"]] == ["go_to_x"]
     assert sent["max_output_tokens"] == 250 + ROUTING_REASONING_ALLOWANCE
-    assert uuid.UUID(sent["extra_headers"]["X-Client-Request-Id"])
+    assert sent["extra_headers"] == {"X-Client-Request-Id": "req-1"}
     assert res["function_name"] == "go_to_x" and res["arguments"] == {"slot": "mon"}
     assert (await res["routing_tail"])["usage"]["reasoning_tokens"] == 25
 

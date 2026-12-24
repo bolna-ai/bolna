@@ -685,6 +685,10 @@ ROUTING_THINKING_PROVIDERS = frozenset({LLMProvider.OPENAI.value})
 # Reasoning a router on the Responses API may write before its call, allowed on top of the routing cap.
 ROUTING_REASONING_ALLOWANCE = 4096
 
+# Only sets the log level of a routing call cancelled before its decision: warning past this wait, info below.
+# Healthy routing answers well within it, so a later cancel was likely stuck rather than barged in on.
+ROUTING_CANCEL_WARN_AFTER_S = 5.0
+
 
 def routes_thinking_on_responses(model: str, provider: str) -> bool:
     """Whether a router on this model thinks on the Responses API: one that would otherwise route with no reasoning."""

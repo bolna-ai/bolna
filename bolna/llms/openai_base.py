@@ -1,6 +1,5 @@
 import json
 import re
-import uuid
 from typing import Optional
 
 from openai import BadRequestError, APIError
@@ -78,6 +77,9 @@ class OpenAICompatibleLLM(BaseLLM):
 
     # Set by subclasses whose router thinks on the Responses API (routes_thinking_on_responses).
     _routes_on_responses = False
+
+    # Set by subclasses whose provider traces a routing request by another id header (AzureLLM).
+    _client_request_id_headers = ("X-Client-Request-Id",)
 
     # The system prompt the Responses chain was built on; None until a request records one.
     _chain_system_prompt = None
@@ -446,7 +448,7 @@ class OpenAICompatibleLLM(BaseLLM):
 
     async def route(self, messages, tools, tool_choice="required", meta_info=None):
         # Sent so the provider can trace a routing call that never answered; the graph agent logs the same id.
-        client_request_id = (meta_info or {}).get("client_request_id") or str(uuid.uuid4())
+        client_request_id = (meta_info or {}).get("client_request_id")
         # Same SSRF guard the streaming path runs before reaching a customer base_url.
         guard = getattr(self, "_ensure_base_url_allowed", None)
         if guard:
@@ -460,8 +462,9 @@ class OpenAICompatibleLLM(BaseLLM):
             "parallel_tool_calls": False,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "extra_headers": {"X-Client-Request-Id": client_request_id},
         }
+        if client_request_id:
+            model_args["extra_headers"] = dict.fromkeys(self._client_request_id_headers, client_request_id)
         if self._routes_on_responses and model_args.get("reasoning_effort") not in (None, ReasoningEffort.NONE.value):
             return await read_routing_stream(await self._route_responses(model_args), parsed_tools)
         if "reasoning_effort" in model_args:  # gpt-5 family fixes temperature, so leave it unset
@@ -486,7 +489,7 @@ class OpenAICompatibleLLM(BaseLLM):
             "reasoning": {"effort": model_args["reasoning_effort"]},
             "store": False,
             "stream": True,
-            "extra_headers": model_args["extra_headers"],
+            "extra_headers": model_args.get("extra_headers"),
         }
         if model_args.get("service_tier"):
             create_kwargs["service_tier"] = model_args["service_tier"]

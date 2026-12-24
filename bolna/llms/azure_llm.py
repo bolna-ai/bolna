@@ -167,6 +167,8 @@ class AzureLLM(OpenAICompatibleLLM):
         self.run_id = kwargs.get("run_id", None)
         self.llm_host = urlparse(azure_endpoint).netloc
         self.provider = kwargs.get("provider") or LLMProvider.AZURE.value
+        # Azure traces a routing request by its own id header; OpenAI's stays for a turn that overflows to OpenAI.
+        self._client_request_id_headers = ("x-ms-client-request-id", "X-Client-Request-Id")
 
         # Fallback backend for turns the provisioned deployment cannot serve.
         self._overflow_client = None
