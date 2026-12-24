@@ -40,6 +40,7 @@ from bolna.constants import (
     UPDATE_MEMORY_FUNCTION_NAME,
 )
 from bolna.enums import LogComponent, LogDirection, NodeType, SynthesizerProvider, UsageSource
+from bolna.helpers.limits import OVERSIZED_FORMAT_NUMBER
 from bolna.prompts import DATE_PROMPT
 from pydub import AudioSegment
 import audioop
@@ -97,8 +98,6 @@ PROMPT_TOKEN_PATTERN = re.compile(
 
 # A rendered prompt past this is more than any model reads. Values stop filling in once it is reached.
 MAX_RENDERED_PROMPT_CHARS = 4_000_000
-# A width or precision of four digits pads one value past any prompt's need, and format() allocates it up front.
-_OVERSIZED_FORMAT_NUMBER = re.compile(r"\d{4,}")
 
 
 def parse_json_container(value):
@@ -207,7 +206,7 @@ def render_prompt(template, data, missing=""):
             return "{" + path + "}" if double is not None else missing
         if spec:
             # Partial fill leaves specs alone; applying one here would bake a seed-time value into the template.
-            if missing is None or _OVERSIZED_FORMAT_NUMBER.search(spec):
+            if missing is None or OVERSIZED_FORMAT_NUMBER.search(spec):
                 return None
             try:
                 return format(value, spec[1:])

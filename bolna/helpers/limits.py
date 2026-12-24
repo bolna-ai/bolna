@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -13,6 +14,9 @@ logger = configure_logger(__name__)
 LIMIT_EXCEEDED = "INPUT_LIMIT_EXCEEDED"
 
 MIB = 1024 * 1024
+# A width or precision of four digits pads one value past any prompt's or request's need, and formatting allocates it
+# up front.
+OVERSIZED_FORMAT_NUMBER = re.compile(r"\d{4,}")
 # A web caller's audio is 16 kHz 16-bit mono: this many bytes a second when it arrives in real time.
 WEB_CALL_AUDIO_BYTES_PER_SECOND = 32_000
 

@@ -3,6 +3,8 @@
 import json
 import re
 
+from bolna.helpers.limits import OVERSIZED_FORMAT_NUMBER
+
 _PLACEHOLDER = r"%%|%\((?P<name>[^)]*)\)(?P<conversion>[#0\- +]*\d*(?:\.\d*)?[hlL]?[diouxXeEfFgGcrsa])"
 _PLACEHOLDER_IN_STRING = re.compile(_PLACEHOLDER)
 _STRING_OR_PLACEHOLDER = re.compile(rf'(?P<string>"(?:[^"\\]|\\.)*")|{_PLACEHOLDER}', re.DOTALL)
@@ -16,6 +18,8 @@ def _loads_or_none(text):
 
 
 def _placeholder_text(match, values):
+    if OVERSIZED_FORMAT_NUMBER.search(match["conversion"]):
+        raise ValueError(f"the width or precision of {match['name']} is too large")
     value = values[match["name"]]
     if isinstance(value, (list, dict)):
         value = json.dumps(value)
