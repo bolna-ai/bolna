@@ -1317,6 +1317,15 @@ def format_error_message(component, provider, error_str):
     return f"{display} service{provider_str} error: {truncated}"
 
 
+def _token_count(count):
+    """count as a whole number of tokens, or 0 if it is negative, not a number or too big for a float."""
+    try:
+        tokens = float(count)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return int(tokens) if 0 <= tokens < math.inf else 0
+
+
 def convert_to_request_log(
     message,
     meta_info,
@@ -1335,6 +1344,11 @@ def convert_to_request_log(
     latency=None,
     tool_name=None,
 ):
+    # A customer's own LLM reports these counts, and billing prices them as given.
+    input_tokens, output_tokens, reasoning_tokens, cached_tokens = (
+        None if count is None else _token_count(count)
+        for count in (input_tokens, output_tokens, reasoning_tokens, cached_tokens)
+    )
     log = dict()
     log["direction"] = direction.value if isinstance(direction, Enum) else direction
     log["data"] = message
