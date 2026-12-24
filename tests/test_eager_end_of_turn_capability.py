@@ -15,6 +15,7 @@ _EAGER = {
 
 def _make_tm(transcriber):
     tm = MagicMock()
+    tm._collecting_welcome_speech = False
     tm.hangup_triggered = False
     tm._end_call_in_progress = False
     tm.has_transfer = False
