@@ -3,6 +3,7 @@
 import asyncio
 import csv
 import json
+import math
 
 import pytest
 
@@ -12,7 +13,7 @@ from bolna.agent_manager.assistant_manager import AssistantManager
 from bolna.enums import LogComponent, LogDirection
 from bolna.s2s.events import S2SUsage
 
-DATA, METADATA = 6, 14
+DATA, INPUT_TOKENS, OUTPUT_TOKENS, METADATA = 6, 7, 8, 14
 PROMPT = [{"role": "system", "content": "You are a courteous support agent. " * 5000}]
 RAG = {"rag_info": {"context_retrieval": {"contexts": ["refund policy text " * 200]}}}
 
@@ -112,6 +113,33 @@ async def test_collection_ends_when_the_block_raises():
         raise RuntimeError("call crashed")
 
     assert utils._usage_rows == {}
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        {"input_tokens": -100_000, "output_tokens": -9, "reasoning_tokens": -4, "cached_tokens": -40_000},
+        # A tool-call turn passes the endpoint's counts on without validating them.
+        {"input_tokens": "abc", "output_tokens": math.nan, "reasoning_tokens": math.inf, "cached_tokens": {"n": 1}},
+        # Billing multiplies counts by float rates, which a count past float range breaks.
+        {"input_tokens": 10**400, "output_tokens": 10**400},
+    ],
+)
+async def test_invalid_token_counts_reach_billing_as_zero(counts):
+    with utils.collect_usage_rows("run-a") as rows:
+        utils.convert_to_request_log(
+            "Sure, let me check.",
+            {"request_id": "leg-1", "sequence_id": 1},
+            "my-custom-llm",
+            LogComponent.LLM,
+            direction=LogDirection.RESPONSE,
+            run_id="run-a",
+            **counts,
+        )
+        await _flush_writes()
+
+    assert [rows[0][INPUT_TOKENS], rows[0][OUTPUT_TOKENS]] == ["0", "0"]
+    assert json.loads(rows[0][METADATA]) == {"usage_source": "api_reported"}
 
 
 def test_s2s_modality_split_is_kept():
