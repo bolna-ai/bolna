@@ -5,7 +5,7 @@ import base64
 from typing import AsyncIterable
 from google import genai
 from google.genai import types
-from bolna.constants import default_thinking_level
+from bolna.constants import TOOL_UNAVAILABLE_MESSAGE, default_thinking_level
 from bolna.helpers.function_calling_helpers import (
     dispatchable_tool_names,
     record_unresolved_tool_call,
@@ -323,12 +323,20 @@ class GeminiLLM(BaseLLM):
         }
 
     async def generate_stream(
-        self, messages, synthesize=True, meta_info=None, tool_choice=None, tools=None
+        self,
+        messages,
+        synthesize=True,
+        meta_info=None,
+        tool_choice=None,
+        tools=None,
+        _dropped_turn=None,
+        _start_time=None,
     ) -> AsyncIterable[LLMStreamChunk]:
         system_instruction, history = self._prepare_history(messages)
+        history += _dropped_turn or []
         config = self._build_config(system_instruction, tools=tools, tool_choice=tool_choice)
 
-        start_time = now_ms()
+        start_time = _start_time or now_ms()
         first_token_time = None
         latency_data = None  # set on first token, mirrors OpenAI pattern
 
@@ -348,7 +356,7 @@ class GeminiLLM(BaseLLM):
         _pending_dispatch: dict[str, dict] = {}
         _tool_dispatched = False
         offered = dispatchable_tool_names(self.bolna_tools_raw if tools is None else tools, self.api_params)
-        dropped: set[str] = set()
+        dropped: dict[str, types.Part] = {}
 
         def open_stream():
             return self.client.aio.models.generate_content_stream(model=self.model, contents=history, config=config)
@@ -398,7 +406,10 @@ class GeminiLLM(BaseLLM):
                             if tool_name not in offered or (dropped and not _pending_fn_args):
                                 if tool_name not in offered and tool_name not in dropped:
                                     record_unresolved_tool_call(tool_name, meta_info, self.model)
-                                dropped.add(tool_name)
+                                    signature = getattr(part, "thought_signature", None) or pending_thought_signature
+                                    dropped[tool_name] = types.Part(
+                                        function_call=part.function_call, thought_signature=signature
+                                    )
                                 pending_thought_signature = None
                                 continue
                             raw_id = part.function_call.id
@@ -491,6 +502,40 @@ class GeminiLLM(BaseLLM):
         if latency_data and latency_data.total_stream_duration_ms is None:
             latency_data.total_stream_duration_ms = now_ms() - start_time
 
+        if dropped and _dropped_turn is None and not _pending_dispatch and not answer.strip():
+            logger.info(f"[GeminiLLM] asking again with {list(dropped)} unavailable")
+            calls = list(dropped.values())
+            unavailable = [
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id=c.function_call.id, name=c.function_call.name, response={"error": TOOL_UNAVAILABLE_MESSAGE}
+                    )
+                )
+                for c in calls
+            ]
+            dropped_turn = [types.Content(role="model", parts=calls), types.Content(role="user", parts=unavailable)]
+            first_usage = _usage_kwargs(stream_usage)
+            yielded = False
+            try:
+                async for chunk in self.generate_stream(
+                    messages, synthesize, meta_info, tool_choice, tools, dropped_turn, start_time
+                ):
+                    if chunk.input_tokens is not None:
+                        for key, value in first_usage.items():
+                            if value:
+                                setattr(chunk, key, (getattr(chunk, key) or 0) + value)
+                    yielded = True
+                    yield chunk
+                return
+            except Exception as e:
+                if yielded:
+                    raise
+                logger.error(f"[GeminiLLM] asking again failed, the turn stays silent: {e!r}")
+                if isinstance(meta_info, dict):
+                    meta_info.setdefault("_non_fatal_errors", []).append(
+                        {"error_type": "reask_failed", "error": str(e), "model": self.model}
+                    )
+
         if synthesize and _pending_dispatch:
             words = words_after_tool_call(buffer, spoke_before_call, filler_given, sent_after_call)
             if words:
@@ -576,7 +621,7 @@ class GeminiLLM(BaseLLM):
 
         reasoning_content = "\n".join(accumulated_thought_parts) if accumulated_thought_parts else None
 
-        if synthesize and (buffer.strip() or (dropped and not _tool_dispatched)):
+        if synthesize and (buffer.strip() or ((dropped or _dropped_turn) and not _tool_dispatched)):
             yield LLMStreamChunk(
                 data=buffer,
                 end_of_stream=True,
