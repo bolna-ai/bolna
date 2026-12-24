@@ -95,7 +95,7 @@ class TestGemini:
         )
 
     @staticmethod
-    async def _stream(llm, name="lookup_order", args=None, spoken_first=None):
+    async def _stream(llm, name="lookup_order", args=None, spoken_first=None, meta_info=None):
         call = types.FunctionCall(name=name, args={"order_id": "A-100"} if args is None else args, id="call_1")
         part = types.Part(function_call=call, thought_signature=b"signature")
         chunks = [_chunk(text=spoken_first)] if spoken_first else []
@@ -103,7 +103,12 @@ class TestGemini:
         llm.client = MagicMock()
         llm.client.aio.models.generate_content_stream = AsyncMock(return_value=_aiter(chunks))
         with patch("bolna.llms.gemini_llm.convert_to_request_log"):
-            return [c async for c in llm.generate_stream([{"role": "user", "content": "hi"}], meta_info={})]
+            return [
+                c
+                async for c in llm.generate_stream(
+                    [{"role": "user", "content": "hi"}], meta_info={} if meta_info is None else meta_info
+                )
+            ]
 
     @staticmethod
     def _payload(chunks):
@@ -157,6 +162,65 @@ class TestGemini:
             assert call_part.function_call.name == "lookup_order"
             assert call_part.thought_signature == b"signature"
             assert history[2].parts[0].function_response.name == "lookup_order"
+
+    async def test_an_unconfigured_tool_emits_no_filler_and_is_dropped(self):
+        meta_info = {}
+        chunks = await self._stream(self._llm(), name="ghost", meta_info=meta_info)
+
+        assert chunks == []
+        assert meta_info["_non_fatal_errors"] == [
+            {"error_type": "unresolved_tool_call", "error": "ghost", "model": "gemini-2.5-flash"}
+        ]
+
+    async def test_text_spoken_before_an_unconfigured_tool_still_plays(self):
+        meta_info = {}
+        chunks = await self._stream(self._llm(), name="ghost", spoken_first="Let me check that.", meta_info=meta_info)
+
+        assert [c.data for c in chunks] == ["Let me check that."]
+        assert all(not c.is_function_call and not c.function_name for c in chunks)
+        assert chunks[-1].end_of_stream is True
+        assert meta_info["_non_fatal_errors"] == [
+            {"error_type": "unresolved_tool_call", "error": "ghost", "model": "gemini-2.5-flash"}
+        ]
+
+    async def test_a_duplicate_unconfigured_call_id_is_recorded_once(self):
+        llm = self._llm()
+        call_a = types.FunctionCall(name="ghost", args={"a": 1}, id="ghost_1")
+        call_b = types.FunctionCall(name="ghost", args={"b": 2}, id="ghost_1")
+        chunks_in = [_chunk(parts=[types.Part(function_call=call_a)]), _chunk(parts=[types.Part(function_call=call_b)])]
+        llm.client = MagicMock()
+        llm.client.aio.models.generate_content_stream = AsyncMock(return_value=_aiter(chunks_in))
+        meta_info = {}
+        with patch("bolna.llms.gemini_llm.convert_to_request_log"):
+            out = [c async for c in llm.generate_stream([{"role": "user", "content": "hi"}], meta_info=meta_info)]
+
+        assert out == []
+        assert meta_info["_non_fatal_errors"] == [
+            {"error_type": "unresolved_tool_call", "error": "ghost", "model": "gemini-2.5-flash"}
+        ]
+
+    async def test_an_unconfigured_tool_does_not_suppress_a_later_valid_tool_call(self):
+        llm = self._llm()
+        ghost_part = types.Part(function_call=types.FunctionCall(name="ghost", args={}, id="ghost_1"))
+        valid_part = types.Part(
+            function_call=types.FunctionCall(name="lookup_order", args={"order_id": "A-100"}, id="call_1"),
+            thought_signature=b"signature",
+        )
+        llm.client = MagicMock()
+        llm.client.aio.models.generate_content_stream = AsyncMock(
+            return_value=_aiter([_chunk(parts=[ghost_part]), _chunk(parts=[valid_part])])
+        )
+        meta_info = {}
+        with patch("bolna.llms.gemini_llm.convert_to_request_log"):
+            out = [c async for c in llm.generate_stream([{"role": "user", "content": "hi"}], meta_info=meta_info)]
+
+        filler = next(c for c in out if c.function_name)
+        payload = self._payload(out)
+        assert (filler.data, filler.function_name) == (FILLER, TOOL)
+        assert payload.called_fun == TOOL
+        assert meta_info["_non_fatal_errors"] == [
+            {"error_type": "unresolved_tool_call", "error": "ghost", "model": "gemini-2.5-flash"}
+        ]
 
 
 class TestChatCompletions:

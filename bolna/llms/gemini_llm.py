@@ -6,7 +6,11 @@ from typing import AsyncIterable
 from google import genai
 from google.genai import types
 from bolna.constants import default_thinking_level
-from bolna.helpers.function_calling_helpers import resolve_tool_name, strip_server_owned_ids
+from bolna.helpers.function_calling_helpers import (
+    record_unresolved_tool_call,
+    resolve_tool_name,
+    strip_server_owned_ids,
+)
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import (
     now_ms,
@@ -324,6 +328,7 @@ class GeminiLLM(BaseLLM):
         # Accumulate fn args per call_id across chunks; dispatch once post-stream with full args.
         _pending_fn_args: dict[str, dict] = {}
         _pending_dispatch: dict[str, dict] = {}
+        _unresolved_calls: set[str] = set()
         _tool_dispatched = False
 
         def open_stream():
@@ -371,6 +376,13 @@ class GeminiLLM(BaseLLM):
                         if part.function_call:
                             fn_name = part.function_call.name
                             tool_name = resolve_tool_name(fn_name, self.api_params)
+                            if tool_name not in self.api_params:
+                                unresolved_key = part.function_call.id or tool_name
+                                if unresolved_key not in _unresolved_calls:
+                                    _unresolved_calls.add(unresolved_key)
+                                    record_unresolved_tool_call(tool_name, meta_info, self.model)
+                                pending_thought_signature = None
+                                continue
                             raw_id = part.function_call.id
                             call_id = raw_id or ("call_" + str(uuid.uuid4())[:8])
                             call_started = bool(_pending_fn_args)
