@@ -29,6 +29,93 @@ from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
 
+_NARRATED_PREFIX = "functions."
+# Where reading a narrated call's name has got to: no prefix read, the prefix read, in the name, in the whitespace
+# after the name.
+_NO_PREFIX, _NAME_DUE, _IN_NAME, _AFTER_NAME = range(4)
+
+
+class NarratedCallEnd:
+    """Where a narrated tool call closes, functions.x(...) or a leading {...}, reading a streamed reply once."""
+
+    def __init__(self):
+        self._read = 0
+        # How much of the prefix the reply's last characters spell.
+        self._spelled = 0
+        self._stage = _NO_PREFIX
+        self._named = False
+        self._only_whitespace = True
+        self._counting = False
+        self._depth = 0
+        self._in_string = self._escaped = False
+
+    def feed(self, piece):
+        """Index in the whole reply just past the call's closing bracket, or -1 while the call is still open."""
+        start = 0
+        if not self._named:
+            bracket = self._opening_bracket(piece)
+            if bracket != -1:
+                # A named call outranks a leading object, so the count starts over at its bracket.
+                start = bracket
+                self._named = self._counting = True
+                self._depth, self._in_string, self._escaped = 0, False, False
+            elif self._only_whitespace and (ink := piece.lstrip()):
+                self._only_whitespace = False
+                if ink[0] == "{":
+                    start = len(piece) - len(ink)
+                    self._counting = True
+        end = self._count(piece, start) if self._counting else -1
+        self._read += len(piece)
+        return end
+
+    def _opening_bracket(self, piece):
+        """Index in the piece of the bracket that follows functions.x and any whitespace, or -1."""
+        spelled, stage = self._spelled, self._stage
+        bracket = -1
+        for i, char in enumerate(piece):
+            if stage >= _IN_NAME and char in "({":
+                bracket = i
+                break
+            if stage in (_NAME_DUE, _IN_NAME) and (char == "_" or char.isalnum()):
+                stage = _IN_NAME
+            elif stage >= _IN_NAME and char.isspace():
+                stage = _AFTER_NAME
+            else:
+                stage = _NO_PREFIX
+            spelled = spelled + 1 if char == _NARRATED_PREFIX[spelled] else int(char == _NARRATED_PREFIX[0])
+            if spelled == len(_NARRATED_PREFIX):
+                spelled, stage = 0, _NAME_DUE
+        self._spelled, self._stage = spelled, stage
+        return bracket
+
+    def _count(self, piece, start):
+        """Brackets inside double-quoted strings are not counted."""
+        depth, in_string, escaped = self._depth, self._in_string, self._escaped
+        end = -1
+        for i in range(start, len(piece)):
+            char = piece[i]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif char in "({":
+                depth += 1
+            elif char in ")}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    if end < len(piece) and piece[end] == ";":
+                        end += 1
+                    end += self._read
+                    break
+        self._depth, self._in_string, self._escaped = depth, in_string, escaped
+        return end
+
 
 def _clean_rescue_answer(answer: str) -> str | None:
     """Strip leftover 'functions' / 'functions.xxx' tokens from a rescue textual_response."""
@@ -97,41 +184,6 @@ class OpenAICompatibleLLM(BaseLLM):
     def model_family(self):
         """Model self.model actually serves; family checks must use this, not the deployment name."""
         return self._model_family or self.model
-
-    @staticmethod
-    def _find_tool_call_end(text):
-        """Return the index after the closing brace/paren of a text tool call
-        (functions.x(...) or a bare {...} object), or -1 if incomplete. Brackets inside
-        double-quoted strings are not counted."""
-        m = re.search(r"functions\.\w+\s*[({]", text)
-        if m:
-            start = m.end() - 1
-        elif text.lstrip().startswith("{"):
-            start = text.index("{")
-        else:
-            return -1
-        depth = 0
-        in_string = escaped = False
-        for i in range(start, len(text)):
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif text[i] == "\\":
-                    escaped = True
-                elif text[i] == '"':
-                    in_string = False
-            elif text[i] == '"':
-                in_string = True
-            elif text[i] in "({":
-                depth += 1
-            elif text[i] in ")}":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    if end < len(text) and text[end] == ";":
-                        end += 1
-                    return end
-        return -1
 
     @staticmethod
     def _find_offered_tool_name(text, offered):
