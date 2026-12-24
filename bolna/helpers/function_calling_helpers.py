@@ -70,27 +70,35 @@ class SSRFError(ValueError):
 
 
 _URL_CREDENTIALS = re.compile(r"//[^/?#@]*@")
+_URL_ORIGIN = re.compile(r"[^/?#]*(?://[^/?#]*)?")
+_HIDDEN_PATH = "/..."
 
 
-def redacted_url(url):
-    """URL with query-parameter values and any user:password dropped: a tool's key is often configured in either."""
+def redacted_url(url, keep_path=False):
+    """URL with query values, any user:password and the path dropped: a tool's key can sit in any of them.
+
+    A Slack incoming webhook carries its key in the path. keep_path is only for the call's request log,
+    where the customer reads which of their endpoints failed.
+    """
     try:
         parts = urlsplit(str(url or ""))
     except ValueError:
-        return _URL_CREDENTIALS.sub("//", str(url).partition("?")[0])
-    if not parts.query and "@" not in parts.netloc:
+        url = _URL_CREDENTIALS.sub("//", str(url).partition("?")[0])
+        return url if keep_path else _URL_ORIGIN.match(url).group(0) + _HIDDEN_PATH
+    path = parts.path if keep_path or parts.path in ("", "/") else _HIDDEN_PATH
+    if not parts.query and "@" not in parts.netloc and path == parts.path:
         return url
     names = ",".join(sorted({k for k, _ in parse_qsl(parts.query, keep_blank_values=True)}))
     query = f"redacted={names}" if parts.query else ""
-    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, query, ""))
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], path, query, ""))
 
 
 _URL_IN_TEXT = re.compile(r"\b(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
 
 
-def redact_urls(text):
+def redact_urls(text, keep_path=False):
     """Text with every URL in it passed through redacted_url: an HTTP client's error often quotes the request URL."""
-    return _URL_IN_TEXT.sub(lambda match: redacted_url(match.group(0)), str(text))
+    return _URL_IN_TEXT.sub(lambda match: redacted_url(match.group(0), keep_path), str(text))
 
 
 class ResponseTooLarge(Exception):
@@ -690,7 +698,9 @@ async def trigger_api(
         message = "ERROR CALLING API: request blocked by outbound URL policy"
         if run_id:
             convert_to_request_log(
-                format_error_message("function_call", redacted_url(url), "blocked by outbound URL policy"),
+                format_error_message(
+                    "function_call", redacted_url(url, keep_path=True), "blocked by outbound URL policy"
+                ),
                 meta_info,
                 model=None,
                 component=LogComponent.WARNING,
@@ -712,7 +722,9 @@ async def trigger_api(
         logger.debug(f"Request to {redacted_url(url)} timed out after {timeout_seconds} seconds")
         if run_id:
             convert_to_request_log(
-                format_error_message("function_call", redacted_url(url), f"Timed out after {timeout_seconds} seconds"),
+                format_error_message(
+                    "function_call", redacted_url(url, keep_path=True), f"Timed out after {timeout_seconds} seconds"
+                ),
                 meta_info,
                 model=None,
                 component=LogComponent.WARNING,
@@ -730,12 +742,12 @@ async def trigger_api(
             }
         return message
     except Exception as e:
-        error = redact_urls(e)
+        error = redact_urls(e, keep_path=True)
         message = f"ERROR CALLING API: Please check your API: {error}"
-        logger.debug(message)
+        logger.debug("ERROR CALLING API: Please check your API: %s", redact_urls(e))
         if run_id:
             convert_to_request_log(
-                format_error_message("function_call", redacted_url(url), error),
+                format_error_message("function_call", redacted_url(url, keep_path=True), error),
                 meta_info,
                 model=None,
                 component=LogComponent.WARNING,
