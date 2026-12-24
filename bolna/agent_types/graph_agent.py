@@ -1656,7 +1656,7 @@ class GraphAgent(BaseAgent):
                 if chunk.is_function_call:
                     ends_call = False  # another tool ran first; the follow-up turn on this node closes
                     if str(getattr(chunk.data, "called_fun", "")).startswith(END_CALL_FUNCTION_PREFIX):
-                        # The model ended the call itself (Gemini ignores tool_choice); never close a second time.
+                        # The model ended the call itself; never close a second time.
                         self._end_node_closed = True
                 elif isinstance(chunk.data, str) and chunk.data.strip():
                     spoke = True

@@ -453,6 +453,9 @@ TRANSFER_CALL_FUNCTION_PREFIX = "transfer_call"
 HANGUP_AFTER_REPLY = "hangup_after_reply"
 # meta_info key: the model a graph node's own LLM served the turn on; None when the agent's LLM did.
 NODE_LLM_MODEL = "node_llm_model"
+TOOL_UNAVAILABLE_MESSAGE = (
+    "This tool is not available right now. Tell the caller you cannot do this at the moment. Do not guess an answer."
+)
 WEB_SEARCH_FUNCTION_NAME = "web_search"
 UPDATE_MEMORY_FUNCTION_NAME = "update_memory"
 MEMORY_VARIABLES_MAX = 20
