@@ -42,7 +42,7 @@ from bolna.helpers.function_calling_helpers import (
     tool_names,
 )
 from .first_chunk_deadline import chat_chunk_has_output
-from .openai_base import OpenAICompatibleLLM
+from .openai_base import NarratedCallEnd, OpenAICompatibleLLM
 from .schema_forced_tool_call import SCHEMA_FORCED_TOOL_PROVIDERS, force_tools_by_schema
 from .message_models import strip_internal_keys
 from .tool_call_accumulator import ToolCallAccumulator, words_after_tool_call
@@ -478,7 +478,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
 
                 if text_tool_buffer is not None:
                     text_tool_buffer += content
-                    end_pos = self._find_tool_call_end(text_tool_buffer)
+                    end_pos = narrated_call.feed(content)
                     if end_pos != -1:
                         if captured_tool_text is not None:
                             logger.warning(
@@ -499,7 +499,8 @@ class OpenAiLLM(OpenAICompatibleLLM):
                         answer += before
                         if synthesize:
                             yield LLMStreamChunk(data=before, end_of_stream=False, latency=latency_data)
-                    end_pos = self._find_tool_call_end(after)
+                    narrated_call = NarratedCallEnd()
+                    end_pos = narrated_call.feed(after)
                     if end_pos != -1:
                         if captured_tool_text is not None:
                             logger.warning(

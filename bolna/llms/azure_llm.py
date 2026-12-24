@@ -29,7 +29,7 @@ from bolna.constants import (
 from bolna.enums import LLMProvider, Verbosity
 from bolna.helpers.utils import convert_to_request_log, compute_function_pre_call_message, now_ms
 from .first_chunk_deadline import chat_chunk_has_output
-from .openai_base import OpenAICompatibleLLM
+from .openai_base import NarratedCallEnd, OpenAICompatibleLLM
 from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
 from .message_models import strip_internal_keys
@@ -438,7 +438,7 @@ class AzureLLM(OpenAICompatibleLLM):
 
                 if text_tool_buffer is not None:
                     text_tool_buffer += content
-                    end_pos = self._find_tool_call_end(text_tool_buffer)
+                    end_pos = narrated_call.feed(content)
                     if end_pos != -1:
                         if captured_tool_text is not None:
                             logger.warning(
@@ -458,7 +458,8 @@ class AzureLLM(OpenAICompatibleLLM):
                         if synthesize:
                             delivered = delivered or bool(before.strip())
                             yield LLMStreamChunk(data=before, end_of_stream=False, latency=latency_data)
-                    end_pos = self._find_tool_call_end(after)
+                    narrated_call = NarratedCallEnd()
+                    end_pos = narrated_call.feed(after)
                     if end_pos != -1:
                         if captured_tool_text is not None:
                             logger.warning(
