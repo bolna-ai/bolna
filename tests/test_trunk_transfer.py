@@ -19,6 +19,7 @@ from bolna.agent_manager.task_manager import TaskManager
 from bolna.constants import DEFAULT_MAX_SILENCE_REPEATS, STALL_HANGUP_HARD_CAP_S
 from bolna.helpers.conversation_history import ConversationHistory
 from bolna.helpers.limits import CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S, LIMIT_EXCEEDED
+from bolna.helpers.ssl_context import get_ssl_context
 from bolna.input_handlers.telephony_providers.freeswitch import FreeSwitchInputHandler
 
 # Each mode silences every watchdog branch but one, so a pass either fires that branch or nothing.
@@ -265,7 +266,8 @@ async def test_the_operator_transfer_request_keeps_the_default_timeout(transfer_
 
     await _call_transfer_tool(tm)
 
-    assert session.options == {}
+    assert session.options["timeout"] is task_manager_module.aiohttp.client.DEFAULT_TIMEOUT
+    assert session.options["connector"]._ssl is get_ssl_context()
 
 
 async def test_a_customer_transfer_url_that_times_out_is_recorded_as_a_failed_transfer(
