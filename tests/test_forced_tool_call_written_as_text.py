@@ -6,14 +6,17 @@ the server then cannot read the cut-off JSON as a call and streams it back as co
 
 import copy
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from bolna.agent_manager.task_manager import TaskManager
+from bolna.constants import END_CALL_FUNCTION_PREFIX, END_CALL_TOOL_DEFINITION
 from bolna.helpers.function_calling_helpers import prepare_api_request
 from bolna.llms import OpenAiLLM
 from tests.test_schema_forced_tool_call import MSGS, Backend, sse
+from tests.test_tool_name_resolution import _aiter
 
 FETCH = "custom_task_fetch_order"
 ORDER = "#100200300400"
@@ -127,6 +130,140 @@ async def test_a_spoken_reply_on_a_forced_turn_is_still_spoken():
 
     assert calls == []
     assert spoken.strip() == "Sure, let me check that for you."
+
+
+END_CALL_TOOLS = {"tools": [END_CALL_TOOL_DEFINITION], "tools_params": {END_CALL_FUNCTION_PREFIX: {}}}
+
+
+def outcome(chunks):
+    """What runs and what the caller hears, read as the task manager reads it: it stops at the first call."""
+    first_call = next((i for i, c in enumerate(chunks) if c.is_function_call), len(chunks))
+    heard = chunks[:first_call]
+    calls = [
+        (c.data.called_fun, c.data.arguments, c.data.textual_response and " ".join(c.data.textual_response.split()))
+        for c in chunks[first_call : first_call + 1]
+    ]
+    spoken = " ".join(" ".join(c.data for c in heard if isinstance(c.data, str) and not c.function_name).split())
+    assert not spoken or heard[-1].end_of_stream, "the words must end the synthesizer turn before the call"
+    return calls, spoken
+
+
+async def end_call_turn(text, api_tools=END_CALL_TOOLS):
+    llm = OpenAiLLM(
+        model="gemma4",
+        llm_key="k",
+        base_url="https://llm.test/v1",
+        provider="custom",
+        api_tools=copy.deepcopy(api_tools),
+    )
+    llm._base_url_validated = True
+    llm.async_client = Backend(reply(text, "stop", piece=4)).client()
+    return outcome([c async for c in llm.generate_stream(MSGS, meta_info={"sequence_id": 1})])
+
+
+# Ways a model writes end_call into its reply instead of calling it.
+END_CALL_WRITTEN_AS_TEXT = [
+    (
+        "Thanks for calling. Have a good day! end_call(reason='task_fulfilled')",
+        "Thanks for calling. Have a good day!",
+        "task_fulfilled",
+    ),
+    ('Have a great day! endCall(reason="task_fulfilled")', "Have a great day!", "task_fulfilled"),
+    ('end_call{reason:<|"|>voicemail<|"|>}', "", "voicemail"),
+    ("Have a good day. [end_call]", "Have a good day.", "written_as_text"),
+    ("Have a nice day! endCall", "Have a nice day!", "written_as_text"),
+    ('{"reason":"task_fulfilled"}Thank you, have a good day.', "Thank you, have a good day.", "task_fulfilled"),
+    ("Bye! functions.end_call(123)", "Bye!", "written_as_text"),
+    ("Sure. end_call(reason='task_fulfilled') Take care!", "Sure. Take care!", "task_fulfilled"),
+]
+
+
+@pytest.mark.parametrize("text,goodbye,reason", END_CALL_WRITTEN_AS_TEXT)
+async def test_end_call_written_as_text_hangs_up_and_only_the_goodbye_is_spoken(text, goodbye, reason):
+    calls, spoken = await end_call_turn(text)
+
+    # The goodbye also becomes the turn's history entry, so it must be the spoken words, once.
+    assert calls == [(END_CALL_FUNCTION_PREFIX, {"reason": reason}, goodbye or None)]
+    assert spoken == goodbye
+
+
+BOTH_TOOLS = {
+    "tools": [FETCH_TOOL, END_CALL_TOOL_DEFINITION],
+    "tools_params": {**API_TOOLS["tools_params"], END_CALL_FUNCTION_PREFIX: {}},
+}
+FETCH_AS_TEXT = f'functions.{FETCH}({{"order_id": "{ORDER}"}})'
+
+
+@pytest.mark.parametrize(
+    "text,spoken_before",
+    [
+        (f"One moment. {FETCH_AS_TEXT} Your order arrives tomorrow.", "One moment."),
+        (f"{FETCH_AS_TEXT} end_call()", ""),
+    ],
+)
+async def test_another_tool_written_as_text_runs_and_its_guessed_result_is_not_spoken(text, spoken_before):
+    calls, spoken = await end_call_turn(text, BOTH_TOOLS)
+
+    assert [call[:2] for call in calls] == [(FETCH, {"order_id": ORDER})]
+    assert spoken == spoken_before
+
+
+async def test_a_tool_definition_read_out_is_not_spoken_and_does_not_hang_up():
+    calls, spoken = await end_call_turn('def end_call(reason: str) -> dict:\n    """End the current call."""')
+
+    assert calls == []
+    assert spoken == ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Okay, I will end the call now.",
+        "The reason is simple: your order has shipped.",
+        "Please end the call.",
+    ],
+)
+async def test_ordinary_speech_about_ending_the_call_is_spoken(text):
+    calls, spoken = await end_call_turn(text)
+
+    assert calls == []
+    assert spoken == text
+
+
+async def responses_turn(text, transport):
+    llm = OpenAiLLM(model="gpt-4.1-mini", llm_key="sk-dummy", api_tools=copy.deepcopy(END_CALL_TOOLS))
+    llm.use_responses_api = True
+    deltas = [text[i : i + 4] for i in range(0, len(text), 4)]
+    if transport == "websocket":
+        events = [{"type": "response.output_text.delta", "delta": d} for d in deltas]
+        events.append({"type": "response.completed", "response": {"id": "resp_1"}})
+        llm._ws_transport = SimpleNamespace(stream_response=lambda params: _aiter(events))
+    else:
+        events = [SimpleNamespace(type="response.output_text.delta", delta=d) for d in deltas]
+        events.append(SimpleNamespace(type="response.completed", response=SimpleNamespace(id="resp_1")))
+        llm.async_client.responses.create = AsyncMock(return_value=_aiter(events))
+    calls, spoken = outcome([c async for c in llm.generate_stream(MSGS, meta_info={"sequence_id": 1})])
+    return calls, spoken, llm.previous_response_id
+
+
+@pytest.mark.parametrize("transport", ["websocket", "http"])
+@pytest.mark.parametrize(
+    "text,goodbye,reason",
+    [
+        ('Okay, sure. `"reason":"conversation_complete"`', "Okay, sure.", "conversation_complete"),
+        ('{"reason":"task_fulfilled"} Thank you, have a good day.', "Thank you, have a good day.", "task_fulfilled"),
+        ('{"reason":"task_fulfilled"} Thank you! end_call()', "Thank you!", "task_fulfilled"),
+    ],
+)
+async def test_end_call_written_as_text_on_the_responses_api_hangs_up_and_only_the_goodbye_is_spoken(
+    transport, text, goodbye, reason
+):
+    calls, spoken, chained_from = await responses_turn(text, transport)
+
+    assert calls == [(END_CALL_FUNCTION_PREFIX, {"reason": reason}, goodbye)]
+    assert spoken == goodbye
+    # OpenAI's stored response never made this call, so the goodbye follow-up must resend the full history.
+    assert chained_from is None
 
 
 class _Sent(Exception):

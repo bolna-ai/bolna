@@ -4,7 +4,12 @@ from typing import Optional
 
 from openai import BadRequestError, APIError
 
-from bolna.constants import IS_USER_ONLINE_MESSAGE, ROUTING_REASONING_ALLOWANCE, is_reasoning_model
+from bolna.constants import (
+    END_CALL_FUNCTION_PREFIX,
+    IS_USER_ONLINE_MESSAGE,
+    ROUTING_REASONING_ALLOWANCE,
+    is_reasoning_model,
+)
 from bolna.enums import ChatRole, ReasoningEffort, ResponseStreamEvent, ResponseItemType, LogComponent, LogDirection
 from bolna.helpers.utils import (
     convert_to_request_log,
@@ -34,6 +39,13 @@ def _clean_rescue_answer(answer: str) -> str | None:
     """Strip leftover 'functions' / 'functions.xxx' tokens from a rescue textual_response."""
     cleaned = re.sub(r"\bfunctions(\.\w+)?\b", "", answer).strip()
     return cleaned if cleaned else None
+
+
+# end_call written into the reply instead of called: its name in any form, or its reason argument as a JSON key.
+_END_CALL_AS_TEXT = re.compile(
+    rf"(?:[\[(`][^\[\]()`\n]{{0,40}}?)?(?:\bdef\s+)?(?<![\w.])(?:{END_CALL_FUNCTION_PREFIX}|endCall)(?!\w)"
+    r'|[{`]?\s*"reason"\s*:'
+)
 
 
 def _new_items_start(messages):
@@ -101,9 +113,9 @@ class OpenAICompatibleLLM(BaseLLM):
     @staticmethod
     def _find_tool_call_end(text):
         """Return the index after the closing brace/paren of a text tool call
-        (functions.x(...) or a bare {...} object), or -1 if incomplete. Brackets inside
-        double-quoted strings are not counted."""
-        m = re.search(r"functions\.\w+\s*[({]", text)
+        (functions.x(...), a leading name(...) or name{...}, or a bare {...} object), or -1 if
+        incomplete. Brackets inside double-quoted strings are not counted."""
+        m = re.search(r"functions\.\w+\s*[({]", text) or re.match(r"[\s`\[(]*\w+\s*[({]", text)
         if m:
             start = m.end() - 1
         elif text.lstrip().startswith("{"):
@@ -128,10 +140,21 @@ class OpenAICompatibleLLM(BaseLLM):
                 depth -= 1
                 if depth == 0:
                     end = i + 1
-                    if end < len(text) and text[end] == ";":
+                    while end < len(text) and text[end] in ";]`":
                         end += 1
                     return end
         return -1
+
+    @staticmethod
+    def _pick_capture(earlier, later):
+        """The tool call kept when one reply writes two: the later one, but end_call never displaces another."""
+        if earlier is None:
+            return later
+        if END_CALL_FUNCTION_PREFIX in later or _END_CALL_AS_TEXT.search(later):
+            logger.warning(f"Text tool call: keeping {earlier[:60]!r} over a later end_call")
+            return earlier
+        logger.warning(f"Multiple text tool calls in one stream — dropping earlier: {earlier[:60]!r}")
+        return later
 
     @staticmethod
     def _find_offered_tool_name(text, offered):
@@ -151,8 +174,9 @@ class OpenAICompatibleLLM(BaseLLM):
         """Earliest index where a narrated tool call begins: a `functions.` prefix, or an offered
         tool name that sits inside an unclosed { } wrapper (e.g. {type:transfer_call_..}). A bare
         tool name in plain text is left as speech, so a tool named like a common word ('book') never
-        triggers on an ordinary sentence. Under a forced function, a reply that opens with { is
-        the call's arguments written as text. Returns -1 if none."""
+        triggers on an ordinary sentence; end_call is the exception, as its name is never speech.
+        Under a forced function, a reply that opens with { is the call's arguments written as text.
+        Returns -1 if none."""
         if isinstance(tool_choice, dict) and text.lstrip().startswith("{"):
             return 0
         idx = -1
@@ -168,6 +192,10 @@ class OpenAICompatibleLLM(BaseLLM):
                 continue  # not inside a { } wrapper -> ordinary speech, not a tool call
             if idx == -1 or brace < idx:
                 idx = brace
+        if any((t.get("function") or {}).get("name") == END_CALL_FUNCTION_PREFIX for t in offered or []):
+            m = _END_CALL_AS_TEXT.search(text)
+            if m and (idx == -1 or m.start() < idx):
+                idx = m.start()
         return idx
 
     @staticmethod
@@ -256,6 +284,10 @@ class OpenAICompatibleLLM(BaseLLM):
         if isinstance(offered, str):
             offered = json.loads(offered)
 
+        if re.search(r"\bdef\s+\w+\s*\(", text):
+            logger.warning(f"Text tool call rescue: a tool definition was written out, dropping: {text[:60]!r}")
+            return None
+
         parsed = self._parse_text_tool_call(text)
         forced = None if parsed else self._parse_forced_arguments(text, model_args.get("tool_choice"))
         if parsed or forced:
@@ -266,6 +298,8 @@ class OpenAICompatibleLLM(BaseLLM):
             # or a mangled wrapper. Recover by matching any offered tool name; fire only if it needs
             # no model args (the required-args gate below).
             func_name = self._find_offered_tool_name(text, offered)
+            if not func_name and _END_CALL_AS_TEXT.search(text):
+                func_name = END_CALL_FUNCTION_PREFIX
             if not func_name:
                 return None
             args_str, args_recovered = "{}", True
@@ -279,6 +313,12 @@ class OpenAICompatibleLLM(BaseLLM):
         if tool_spec is None:
             logger.warning(f"Text tool call rescue: '{func_name}' not offered this turn, falling back to TTS")
             return None
+
+        # end_call needs only its reason; hanging up beats leaving a goodbye with an open call.
+        if func_name == END_CALL_FUNCTION_PREFIX and '"reason"' not in args_str:
+            reason = re.search(r"reason\W{1,8}(\w+)", text)
+            args_str = json.dumps({"reason": reason.group(1) if reason else "written_as_text"})
+            args_recovered = False
 
         if args_recovered and (tool_spec["function"].get("parameters") or {}).get("required"):
             logger.warning(f"Text tool call rescue: '{func_name}' recovered by name but needs model args, dropping")
@@ -334,6 +374,42 @@ class OpenAICompatibleLLM(BaseLLM):
             api_call_payload.resp = None
 
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
+
+    def _end_text_tool_call(self, words, answer, model_args, called, meta_info, synthesize, latency_data):
+        """Take the tool calls written into a turn's unspoken words out of them: (words, answer, chunks to yield)."""
+        before = captured = None
+        while (start := self._find_text_tool_call_start(words, model_args["tools"])) != -1:
+            held = words[start:]
+            end = self._find_tool_call_end(held)
+            call = held if end == -1 else held[:end]
+            before = words[:start] if before is None else before
+            words = words[:start] + ("" if end == -1 else held[end:].lstrip("\n"))
+            answer = answer.replace(call, "", 1)
+            captured = self._pick_capture(captured, call)
+        if captured is None or called:
+            return words, answer, []
+        after = words[len(before) :]
+        chunks = self._rescued_call_chunks(
+            captured, model_args, meta_info, answer, before, after, synthesize, latency_data
+        )
+        if chunks:
+            # The stored response never made this call, so the next request cannot chain from it.
+            self.invalidate_response_chain()
+        return ("" if chunks else words), answer, chunks
+
+    def _rescued_call_chunks(self, captured, model_args, meta_info, answer, before, after, synthesize, latency_data):
+        """The chunks ending a turn whose tool call came back as text, or [] when it cannot run."""
+        logger.warning(f"Text tool call detected in content stream, attempting rescue: {captured[:80]}")
+        rescue_chunk = self._try_rescue_text_tool_call(captured, model_args, meta_info, answer, latency_data)
+        if not rescue_chunk:
+            # A functions.<name>(...) fragment is never speech; drop it rather than speak ids aloud.
+            logger.warning(f"Text tool call rescue failed, dropping fragment: {captured[:80]!r}")
+            return []
+        # Words after end_call are its goodbye; after another tool they guess at a result it has not returned.
+        words = before + (after if rescue_chunk.data.called_fun == END_CALL_FUNCTION_PREFIX else "")
+        # The task manager stops reading at the call, so the words go first and end the synthesizer turn.
+        words_chunk = [LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)] if synthesize else []
+        return words_chunk + [rescue_chunk]
 
     def _init_first_chunk_deadline(self):
         """Reasoning models think before their first chunk, so they never get the deadline."""
@@ -664,6 +740,7 @@ class OpenAICompatibleLLM(BaseLLM):
         create_kwargs, responses_tools = self._build_responses_create_kwargs(
             messages, meta_info, request_json, tool_choice, store=True, stream=True, tools=tools
         )
+        offered = self._parse_tools(tools)
 
         answer, buffer = "", ""
         func_call_args = {}
@@ -767,7 +844,8 @@ class OpenAICompatibleLLM(BaseLLM):
                 received_textual = True
                 answer += event.delta
                 buffer += event.delta
-                if synthesize and len(buffer) >= self.buffer_size:
+                held = self._find_text_tool_call_start(buffer, offered) != -1
+                if synthesize and len(buffer) >= self.buffer_size and not held:
                     split = buffer.rsplit(" ", 1)
                     sent_after_call = sent_after_call or bool(func_call_args and split[0].strip())
                     yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
@@ -851,6 +929,12 @@ class OpenAICompatibleLLM(BaseLLM):
             latency_data.total_stream_duration_ms = now_ms() - start_time
             if service_tier:
                 latency_data.service_tier = service_tier
+
+        buffer, answer, chunks = self._end_text_tool_call(
+            buffer, answer, {**create_kwargs, "tools": offered}, func_call_args, meta_info, synthesize, latency_data
+        )
+        for chunk in chunks:
+            yield chunk
 
         fc_chunk = self._build_function_call_chunk(
             func_call_args,
