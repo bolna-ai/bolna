@@ -172,6 +172,56 @@ def test_a_cancelled_node_turn_is_labelled_with_the_nodes_model():
     assert rows_for(tm, 2)[0]["model"] == "gpt-5"
 
 
+def logged_response_model(meta_info):
+    tm = row_task_manager()
+    tm.task_id = 1
+    tm.run_id = "run"
+    tm._stage_assistant_history = MagicMock()
+    tm.conversation_history = MagicMock()
+    with patch("bolna.agent_manager.task_manager.convert_to_request_log") as log:
+        tm._TaskManager__store_into_history(meta_info, [], "reply", input_tokens=10, output_tokens=2)
+    return log.call_args.kwargs["model"]
+
+
+def test_a_node_turns_response_row_names_the_nodes_model():
+    # Billing reads token counts by this row's model, so the agent's name priced the node's tokens wrongly.
+    assert logged_response_model({"sequence_id": 2, NODE_LLM_MODEL: "gpt-5"}) == "gpt-5"
+
+
+def test_an_agent_turns_response_row_names_the_agents_model():
+    assert logged_response_model({"sequence_id": 2, NODE_LLM_MODEL: None}) == AGENT_MODEL
+
+
+def fallback_task_manager():
+    tm = row_task_manager()
+    tm.fallback_recorder = MagicMock()
+    tm.kwargs = {}
+    return tm
+
+
+def test_a_node_that_fails_over_labels_the_turn_with_the_model_that_answered():
+    tm = fallback_task_manager()
+    meta_info = {NODE_LLM_MODEL: "gpt-5"}
+    entry = SimpleNamespace(provider="azure", model="azure/gpt-4.1-mini", config=None)
+
+    with patch("bolna.agent_manager.task_manager.is_provider_fault", return_value=False):
+        tm._TaskManager__on_llm_fallback(ValueError("boom"), entry, meta_info, {"provider": "openai", "model": "gpt-5"})
+
+    assert tm.llm_model_label(meta_info) == "azure/gpt-4.1-mini"
+
+
+def test_a_node_that_fails_back_to_the_agents_model_labels_the_turn_with_it():
+    tm = fallback_task_manager()
+    meta_info = {NODE_LLM_MODEL: "gpt-5"}
+    own = {"llm_config": {"model": AGENT_MODEL}, "meters": (None, None), "llm_key": None}
+    entry = SimpleNamespace(provider="openai", model=AGENT_MODEL, config=own)
+
+    with patch("bolna.agent_manager.task_manager.is_provider_fault", return_value=False):
+        tm._TaskManager__on_llm_fallback(ValueError("boom"), entry, meta_info, {"provider": "openai", "model": "gpt-5"})
+
+    assert tm.llm_model_label(meta_info) == AGENT_MODEL
+
+
 ENV = {
     "OPENAI_API_KEY": "platform-openai-key",
     "AZURE_OPENAI_BASE_URL": "https://platform.openai.azure.com",

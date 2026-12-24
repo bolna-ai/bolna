@@ -69,6 +69,7 @@ def _commit_tm():
     tm.run_id = "run-1"
     tm.task_id = 0
     tm.llm_config = {"model": "gpt-4.1-mini"}
+    tm.llm_model_label = lambda meta_info: TaskManager.llm_model_label(tm, meta_info)
     tm.interruption_manager.get_next_sequence_id.return_value = 4
     tm._usage_tasks = set()
     return tm

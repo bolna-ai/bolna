@@ -2785,6 +2785,9 @@ class TaskManager(BaseManager):
         # the provider's health.
         if is_provider_fault(error):
             self.__spawn_health_report(FallbackComponent.LLM, failed["provider"], failed["model"])
+        if meta_info is not None and meta_info.get(NODE_LLM_MODEL):
+            # The node's own model failed over, so the turn's rows name the model that answered it.
+            meta_info[NODE_LLM_MODEL] = None if entry.config else entry.model
         if entry.config:
             # Back on the agent's own model: its settings, key and load meters apply again.
             self.llm_config.update(entry.config["llm_config"])
@@ -4978,7 +4981,7 @@ class TaskManager(BaseManager):
             meta_info=meta_info,
             component=LogComponent.LLM,
             direction=LogDirection.RESPONSE,
-            model=self.llm_config["model"],
+            model=self.llm_model_label(meta_info),
             run_id=self.run_id,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -5571,7 +5574,7 @@ class TaskManager(BaseManager):
                 meta_info=meta_info,
                 component=LogComponent.LLM,
                 direction=LogDirection.RESPONSE,
-                model=self.llm_config["model"],
+                model=self.llm_model_label(meta_info),
                 run_id=self.run_id,
                 input_tokens=actual_input_tokens,
                 output_tokens=actual_output_tokens,
@@ -8959,7 +8962,7 @@ class TaskManager(BaseManager):
             log_meta = dict(capture["meta_info"])
             log_meta["sequence_id"] = self.interruption_manager.get_next_sequence_id()
             self.interruption_manager.retire_sequence_id(log_meta["sequence_id"])
-            model = self.llm_config.get("model") if self.llm_config else None
+            model = self.llm_model_label(log_meta)
             convert_to_request_log(
                 message=capture["request_message"],
                 meta_info=log_meta,
