@@ -295,6 +295,10 @@ class DefaultInputHandler:
         if self.turn_based_conversation:
             # A text chat has no transcriber consuming this queue; an audio frame here would only accumulate.
             return
+        sequence = (self.input_types or {}).get("audio")
+        if sequence is None:
+            logger.warning("Audio input is not configured for this task; ignoring audio message")
+            return {"message": "Audio input is not configured for this task"}
         if len(audio) > 2 * _base64_length(MAX_INPUT_AUDIO_FRAME_BYTES.current()):
             # Past any frame within the cap, line breaks included; _admit_audio checks the decoded size exactly.
             self._drop_audio(MAX_INPUT_AUDIO_FRAME_BYTES, len(audio) * 3 // 4)
@@ -303,7 +307,7 @@ class DefaultInputHandler:
         if not self._admit_audio(data):
             return
         ws_data_packet = create_ws_data_packet(
-            data=data, meta_info={"io": "default", "type": "audio", "sequence": self.input_types["audio"]}
+            data=data, meta_info={"io": "default", "type": "audio", "sequence": sequence}
         )
         if self.conversation_recording:
             if self.conversation_recording["metadata"]["started"] == 0:
@@ -324,10 +328,23 @@ class DefaultInputHandler:
             await self.websocket.close(code=WS_1009_MESSAGE_TOO_BIG, reason=reason)
         raise WebSocketDisconnect(code=WS_1009_MESSAGE_TOO_BIG, reason=reason)
 
+    def _text_sequence(self):
+        input_types = self.input_types or {}
+        if input_types.get("text") is not None:
+            return input_types["text"]
+        if self.turn_based_conversation:
+            # Turn-based chat can run on a voice agent whose toolchain only declares an audio pipeline.
+            return input_types.get("audio", 0)
+        return None
+
     def __process_text(self, text):
         logger.info(f"Sequences {self.input_types}")
+        sequence = self._text_sequence()
+        if sequence is None:
+            logger.warning("Text input is not configured for this task; ignoring text message")
+            return {"message": "Text input is not configured for this task"}
         ws_data_packet = create_ws_data_packet(
-            data=text, meta_info={"io": "default", "type": "text", "sequence": self.input_types["audio"]}
+            data=text, meta_info={"io": "default", "type": "text", "sequence": sequence}
         )
 
         if self.turn_based_conversation:
@@ -366,19 +383,14 @@ class DefaultInputHandler:
             return
 
     async def process_message(self, message):
-        # TODO check what condition needs to be added over here
-        # if message['type'] not in self.input_types.keys() and not self.turn_based_conversation:
-        #     logger.info(f"straight away returning")
-        #     return {"message": "invalid input type"}
-
         if message["type"] == "audio":
-            self.__process_audio(message["data"])
+            return self.__process_audio(message["data"])
 
         elif message["type"] == "text":
             text = message["data"]
             await self._refuse_text(text)
             logger.info(f"Received text of {len(str(text))} characters: {str(text)[:LOGGED_TEXT_CHARS]}")
-            self.__process_text(text)
+            return self.__process_text(text)
 
         elif message["type"] == "mark":
             logger.info(f"Received mark event")
