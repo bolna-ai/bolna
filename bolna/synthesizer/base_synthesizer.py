@@ -193,7 +193,8 @@ class BaseSynthesizer:
                 self._finish_chunk_timing(
                     meta_info, len(text), started, time.perf_counter(), clip_received=bool(fetched)
                 )
-                audio = self._process_http_audio(fetched)
+                # A decode shells out to ffmpeg and resamples the whole clip, so it stays off the event loop.
+                audio = await asyncio.to_thread(self._process_http_audio, fetched)
             # A failed render still terminates the turn: a None packet crashes the output handler.
             if not audio:
                 audio = b"\x00"
