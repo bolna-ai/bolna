@@ -194,18 +194,29 @@ BOTH_TOOLS = {
 FETCH_AS_TEXT = f'functions.{FETCH}({{"order_id": "{ORDER}"}})'
 
 
-@pytest.mark.parametrize(
-    "text,spoken_before",
-    [
-        (f"One moment. {FETCH_AS_TEXT} Your order arrives tomorrow.", "One moment."),
-        (f"{FETCH_AS_TEXT} end_call()", ""),
-    ],
-)
-async def test_another_tool_written_as_text_runs_and_its_guessed_result_is_not_spoken(text, spoken_before):
-    calls, spoken = await end_call_turn(text, BOTH_TOOLS)
+@pytest.mark.parametrize("before", ["One moment. ", ""])
+async def test_another_tool_written_as_text_runs_instead_of_a_later_written_end_call(before):
+    calls, spoken = await end_call_turn(f"{before}{FETCH_AS_TEXT} end_call()", BOTH_TOOLS)
 
-    assert [call[:2] for call in calls] == [(FETCH, {"order_id": ORDER})]
-    assert spoken == spoken_before
+    assert calls == [(FETCH, {"order_id": ORDER}, before.strip() or None)]
+    assert spoken == before.strip()
+
+
+async def test_end_call_written_beside_a_real_end_call_is_not_spoken_or_kept():
+    text = "Thank you, goodbye! end_call(reason='user_goodbye')"
+    call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": END_CALL_FUNCTION_PREFIX}}
+    call["function"]["arguments"] = '{"reason": "user_goodbye"}'
+    events = [sse({"content": text[i : i + 4]}) for i in range(0, len(text), 4)]
+    llm = OpenAiLLM(
+        model="gemma4", llm_key="k", base_url="https://llm.test/v1", provider="custom", api_tools=END_CALL_TOOLS
+    )
+    llm._base_url_validated = True
+    llm.async_client = Backend(events + [sse({"tool_calls": [call]}), sse(finish_reason="tool_calls")]).client()
+
+    calls, spoken = outcome([c async for c in llm.generate_stream(MSGS, meta_info={"sequence_id": 1})])
+
+    assert calls == [(END_CALL_FUNCTION_PREFIX, {"reason": "user_goodbye"}, "Thank you, goodbye!")]
+    assert spoken == "Thank you, goodbye!"
 
 
 async def test_a_tool_definition_read_out_is_not_spoken_and_does_not_hang_up():

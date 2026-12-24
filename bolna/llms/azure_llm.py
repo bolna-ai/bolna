@@ -203,16 +203,10 @@ class AzureLLM(OpenAICompatibleLLM):
     async def generate_stream(
         self, messages, synthesize=True, request_json=False, meta_info=None, tool_choice=None, tools=None
     ):
-        if self.use_responses_api:
-            async for chunk in self._generate_stream_responses(
-                messages, synthesize, request_json, meta_info, tool_choice, tools
-            ):
-                yield chunk
-        else:
-            async for chunk in self._generate_stream_chat(
-                messages, synthesize, request_json, meta_info, tool_choice, tools
-            ):
-                yield chunk
+        stream = self._generate_stream_responses if self.use_responses_api else self._generate_stream_chat
+        chunks = stream(messages, synthesize, request_json, meta_info, tool_choice, tools)
+        async for chunk in self._hold_written_end_call(chunks, tools, synthesize, meta_info):
+            yield chunk
 
     async def _route_completion(self, model_args):
         return await self._create_completion(model_args)
@@ -440,7 +434,11 @@ class AzureLLM(OpenAICompatibleLLM):
                     text_tool_buffer += content
                     end_pos = self._find_tool_call_end(text_tool_buffer)
                     if end_pos != -1:
-                        captured_tool_text = self._pick_capture(captured_tool_text, text_tool_buffer[:end_pos])
+                        if captured_tool_text is not None:
+                            logger.warning(
+                                f"Multiple text tool calls in one stream — dropping earlier: {captured_tool_text[:60]!r}"
+                            )
+                        captured_tool_text = text_tool_buffer[:end_pos]
                         remainder = text_tool_buffer[end_pos:].lstrip("\n")
                         text_tool_buffer = None
                         answer += remainder
@@ -449,14 +447,18 @@ class AzureLLM(OpenAICompatibleLLM):
                     combined = buffer + content
                     before = combined[:idx]
                     after = combined[idx:]
-                    # The unsent buffer is already in answer; it is replaced by the words before the call.
-                    answer = answer[: len(answer) - len(buffer)] + before
-                    if before and synthesize:
-                        delivered = delivered or bool(before.strip())
-                        yield LLMStreamChunk(data=before, end_of_stream=False, latency=latency_data)
+                    if before:
+                        answer += before
+                        if synthesize:
+                            delivered = delivered or bool(before.strip())
+                            yield LLMStreamChunk(data=before, end_of_stream=False, latency=latency_data)
                     end_pos = self._find_tool_call_end(after)
                     if end_pos != -1:
-                        captured_tool_text = self._pick_capture(captured_tool_text, after[:end_pos])
+                        if captured_tool_text is not None:
+                            logger.warning(
+                                f"Multiple text tool calls in one stream — dropping earlier: {captured_tool_text[:60]!r}"
+                            )
+                        captured_tool_text = after[:end_pos]
                         remainder = after[end_pos:].lstrip("\n")
                         answer += remainder
                         buffer = remainder
@@ -480,15 +482,18 @@ class AzureLLM(OpenAICompatibleLLM):
             meta_info["llm_finish_reason"] = finish_reason
 
         if text_tool_buffer is not None:
-            captured_tool_text = self._pick_capture(captured_tool_text, text_tool_buffer)
+            captured_tool_text = text_tool_buffer
 
         if captured_tool_text and not (accumulator and accumulator.final_tool_calls):
-            if chunks := self._rescued_call_chunks(
-                captured_tool_text, model_args, meta_info, answer, "", buffer, synthesize, latency_data
-            ):
-                for chunk in chunks:
-                    yield chunk
-                buffer = ""
+            logger.warning(f"Text tool call detected in content stream, attempting rescue: {captured_tool_text[:80]}")
+            rescue_chunk = self._try_rescue_text_tool_call(
+                captured_tool_text, model_args, meta_info, answer, latency_data
+            )
+            if rescue_chunk:
+                yield rescue_chunk
+            else:
+                # A functions.<name>(...) fragment is never speech; drop it rather than speak ids aloud.
+                logger.warning(f"Text tool call rescue failed, dropping fragment: {captured_tool_text[:80]!r}")
 
         if accumulator and accumulator.final_tool_calls:
             api_call_payload = accumulator.build_api_payload(model_args, meta_info, answer)

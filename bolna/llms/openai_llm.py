@@ -333,22 +333,15 @@ class OpenAiLLM(OpenAICompatibleLLM):
         self, messages, synthesize=True, request_json=False, meta_info=None, tool_choice=None, tools=None
     ):
         await self._ensure_base_url_allowed()
-        if self.use_responses_api:
-            if self._ws_transport:
-                async for chunk in self._generate_stream_ws_responses(
-                    messages, synthesize, request_json, meta_info, tool_choice, tools
-                ):
-                    yield chunk
-            else:
-                async for chunk in self._generate_stream_responses(
-                    messages, synthesize, request_json, meta_info, tool_choice, tools
-                ):
-                    yield chunk
+        if not self.use_responses_api:
+            stream = self._generate_stream_chat
+        elif self._ws_transport:
+            stream = self._generate_stream_ws_responses
         else:
-            async for chunk in self._generate_stream_chat(
-                messages, synthesize, request_json, meta_info, tool_choice, tools
-            ):
-                yield chunk
+            stream = self._generate_stream_responses
+        chunks = stream(messages, synthesize, request_json, meta_info, tool_choice, tools)
+        async for chunk in self._hold_written_end_call(chunks, tools, synthesize, meta_info):
+            yield chunk
 
     async def _generate_stream_chat(
         self, messages, synthesize=True, request_json=False, meta_info=None, tool_choice=None, tools=None
@@ -480,7 +473,11 @@ class OpenAiLLM(OpenAICompatibleLLM):
                     text_tool_buffer += content
                     end_pos = self._find_tool_call_end(text_tool_buffer)
                     if end_pos != -1:
-                        captured_tool_text = self._pick_capture(captured_tool_text, text_tool_buffer[:end_pos])
+                        if captured_tool_text is not None:
+                            logger.warning(
+                                f"Multiple text tool calls in one stream — dropping earlier: {captured_tool_text[:60]!r}"
+                            )
+                        captured_tool_text = text_tool_buffer[:end_pos]
                         remainder = text_tool_buffer[end_pos:].lstrip("\n")
                         text_tool_buffer = None
                         answer += remainder
@@ -491,13 +488,17 @@ class OpenAiLLM(OpenAICompatibleLLM):
                     combined = buffer + content
                     before = combined[:idx]
                     after = combined[idx:]
-                    # The unsent buffer is already in answer; it is replaced by the words before the call.
-                    answer = answer[: len(answer) - len(buffer)] + before
-                    if before and synthesize:
-                        yield LLMStreamChunk(data=before, end_of_stream=False, latency=latency_data)
+                    if before:
+                        answer += before
+                        if synthesize:
+                            yield LLMStreamChunk(data=before, end_of_stream=False, latency=latency_data)
                     end_pos = self._find_tool_call_end(after)
                     if end_pos != -1:
-                        captured_tool_text = self._pick_capture(captured_tool_text, after[:end_pos])
+                        if captured_tool_text is not None:
+                            logger.warning(
+                                f"Multiple text tool calls in one stream — dropping earlier: {captured_tool_text[:60]!r}"
+                            )
+                        captured_tool_text = after[:end_pos]
                         remainder = after[end_pos:].lstrip("\n")
                         answer += remainder
                         buffer = remainder
@@ -520,15 +521,18 @@ class OpenAiLLM(OpenAICompatibleLLM):
             meta_info["llm_finish_reason"] = finish_reason
 
         if text_tool_buffer is not None:
-            captured_tool_text = self._pick_capture(captured_tool_text, text_tool_buffer)
+            captured_tool_text = text_tool_buffer
 
         if captured_tool_text and not (accumulator and accumulator.final_tool_calls):
-            if chunks := self._rescued_call_chunks(
-                captured_tool_text, model_args, meta_info, answer, "", buffer, synthesize, latency_data
-            ):
-                for chunk in chunks:
-                    yield chunk
-                buffer = ""
+            logger.warning(f"Text tool call detected in content stream, attempting rescue: {captured_tool_text[:80]}")
+            rescue_chunk = self._try_rescue_text_tool_call(
+                captured_tool_text, model_args, meta_info, answer, latency_data
+            )
+            if rescue_chunk:
+                yield rescue_chunk
+            else:
+                # A functions.<name>(...) fragment is never speech; drop it rather than speak ids aloud.
+                logger.warning(f"Text tool call rescue failed, dropping fragment: {captured_tool_text[:80]!r}")
 
         if accumulator and accumulator.final_tool_calls:
             api_call_payload = accumulator.build_api_payload(model_args, meta_info, answer)
@@ -654,7 +658,6 @@ class OpenAiLLM(OpenAICompatibleLLM):
         create_params, responses_tools = self._build_responses_create_kwargs(
             messages, meta_info, request_json, tool_choice, store=True, tools=tools
         )
-        offered = self._parse_tools(tools)
 
         answer, buffer = "", ""
         func_call_args = {}
@@ -770,8 +773,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
                     delta = evt.get("delta", "")
                     answer += delta
                     buffer += delta
-                    held = self._find_text_tool_call_start(buffer, offered) != -1
-                    if synthesize and len(buffer) >= self.buffer_size and not held:
+                    if synthesize and len(buffer) >= self.buffer_size:
                         split = buffer.rsplit(" ", 1)
                         sent_after_call = sent_after_call or bool(func_call_args and split[0].strip())
                         yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
@@ -867,12 +869,6 @@ class OpenAiLLM(OpenAICompatibleLLM):
             latency_data.total_stream_duration_ms = now_ms() - start_time
             if ws_service_tier:
                 latency_data.service_tier = ws_service_tier
-
-        buffer, answer, chunks = self._end_text_tool_call(
-            buffer, answer, {**create_params, "tools": offered}, func_call_args, meta_info, synthesize, latency_data
-        )
-        for chunk in chunks:
-            yield chunk
 
         fc_chunk = self._build_function_call_chunk(
             func_call_args,

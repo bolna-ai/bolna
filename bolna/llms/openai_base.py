@@ -43,7 +43,7 @@ def _clean_rescue_answer(answer: str) -> str | None:
 
 # end_call written into the reply instead of called: its name in any form, or its reason argument as a JSON key.
 _END_CALL_AS_TEXT = re.compile(
-    rf"(?:[\[(`][^\[\]()`\n]{{0,40}}?)?(?:\bdef\s+)?(?<![\w.])(?:{END_CALL_FUNCTION_PREFIX}|endCall)(?!\w)"
+    rf"(?:[\[(`][^\[\]()`\n]{{0,40}}?)?(?:\bdef\s+)?(?:\bfunctions\.|(?<![\w.]))(?:{END_CALL_FUNCTION_PREFIX}|endCall)(?!\w)"
     r'|[{`]?\s*"reason"\s*:'
 )
 
@@ -146,17 +146,6 @@ class OpenAICompatibleLLM(BaseLLM):
         return -1
 
     @staticmethod
-    def _pick_capture(earlier, later):
-        """The tool call kept when one reply writes two: the later one, but end_call never displaces another."""
-        if earlier is None:
-            return later
-        if END_CALL_FUNCTION_PREFIX in later or _END_CALL_AS_TEXT.search(later):
-            logger.warning(f"Text tool call: keeping {earlier[:60]!r} over a later end_call")
-            return earlier
-        logger.warning(f"Multiple text tool calls in one stream — dropping earlier: {earlier[:60]!r}")
-        return later
-
-    @staticmethod
     def _find_offered_tool_name(text, offered):
         """Earliest offered tool name in text (longest wins on a tie, to prefer the most specific),
         or None. Used to recover which tool a captured narration fragment refers to."""
@@ -174,9 +163,8 @@ class OpenAICompatibleLLM(BaseLLM):
         """Earliest index where a narrated tool call begins: a `functions.` prefix, or an offered
         tool name that sits inside an unclosed { } wrapper (e.g. {type:transfer_call_..}). A bare
         tool name in plain text is left as speech, so a tool named like a common word ('book') never
-        triggers on an ordinary sentence; end_call is the exception, as its name is never speech.
-        Under a forced function, a reply that opens with { is the call's arguments written as text.
-        Returns -1 if none."""
+        triggers on an ordinary sentence. Under a forced function, a reply that opens with { is
+        the call's arguments written as text. Returns -1 if none."""
         if isinstance(tool_choice, dict) and text.lstrip().startswith("{"):
             return 0
         idx = -1
@@ -192,10 +180,6 @@ class OpenAICompatibleLLM(BaseLLM):
                 continue  # not inside a { } wrapper -> ordinary speech, not a tool call
             if idx == -1 or brace < idx:
                 idx = brace
-        if any((t.get("function") or {}).get("name") == END_CALL_FUNCTION_PREFIX for t in offered or []):
-            m = _END_CALL_AS_TEXT.search(text)
-            if m and (idx == -1 or m.start() < idx):
-                idx = m.start()
         return idx
 
     @staticmethod
@@ -375,41 +359,58 @@ class OpenAICompatibleLLM(BaseLLM):
 
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
 
-    def _end_text_tool_call(self, words, answer, model_args, called, meta_info, synthesize, latency_data):
-        """Take the tool calls written into a turn's unspoken words out of them: (words, answer, chunks to yield)."""
-        before = captured = None
-        while (start := self._find_text_tool_call_start(words, model_args["tools"])) != -1:
-            held = words[start:]
-            end = self._find_tool_call_end(held)
-            call = held if end == -1 else held[:end]
-            before = words[:start] if before is None else before
-            words = words[:start] + ("" if end == -1 else held[end:].lstrip("\n"))
-            answer = answer.replace(call, "", 1)
-            captured = self._pick_capture(captured, call)
-        if captured is None or called:
-            return words, answer, []
-        after = words[len(before) :]
-        chunks = self._rescued_call_chunks(
-            captured, model_args, meta_info, answer, before, after, synthesize, latency_data
-        )
-        if chunks:
+    async def _hold_written_end_call(self, chunks, tools, synthesize, meta_info):
+        """Pass a turn's chunks on, keeping an end_call the model wrote into its words out of speech, and run it.
+
+        Words from a written end_call on are held to the end of the turn, where end_call runs with the reason they
+        give, unless the stream made a tool call itself. The task manager stops reading at a call, so the words
+        passed on are ended with end_of_stream first, and only those words go into the turn's history."""
+        offered = self._parse_tools(tools)
+        if not any((t.get("function") or {}).get("name") == END_CALL_FUNCTION_PREFIX for t in offered):
+            async for chunk in chunks:
+                yield chunk
+            return
+        spoken, held, turn_open, last, called = "", None, False, None, False
+        async for chunk in chunks:
+            if chunk.is_function_call and not called:
+                if turn_open:
+                    yield LLMStreamChunk(data="", end_of_stream=True, latency=chunk.latency)
+                if synthesize and (held is not None or str(chunk.data.tool_call_id or "").startswith("rescued_")):
+                    chunk.data.textual_response = _clean_rescue_answer(spoken)
+                held, called = None, True
+            if called or chunk.function_name or not isinstance(chunk.data, str):
+                yield chunk
+                continue
+            last, text = chunk, chunk.data
+            if held is None and (m := _END_CALL_AS_TEXT.search(text)):
+                held, text = text[m.start() :], text[: m.start()]
+            elif held is not None:
+                held, text = f"{held} {text}", ""
+            spoken = f"{spoken} {text}" if text else spoken
+            if held is None:
+                turn_open = (turn_open or bool(text)) and not chunk.end_of_stream
+                yield chunk
+            elif text and synthesize:
+                turn_open = True
+                yield chunk.model_copy(update={"data": text, "end_of_stream": False})
+        if held is None:
+            return
+        end = self._find_tool_call_end(held)
+        call, after = (held, "") if end == -1 else (held[:end], held[end:])
+        if m := _END_CALL_AS_TEXT.search(after):
+            after = after[: m.start()]
+        rescue = self._try_rescue_text_tool_call(call, {"tools": offered}, meta_info, f"{spoken} {after}", last.latency)
+        if rescue is None:
+            logger.warning(f"Written end_call could not run, dropping it: {call[:80]!r}")
+            yield last.model_copy(update={"data": "" if synthesize else spoken.strip(), "end_of_stream": True})
+            return
+        if synthesize:
+            yield LLMStreamChunk(data=after, end_of_stream=True, latency=last.latency)
+        if self.use_responses_api:
             # The stored response never made this call, so the next request cannot chain from it.
             self.invalidate_response_chain()
-        return ("" if chunks else words), answer, chunks
-
-    def _rescued_call_chunks(self, captured, model_args, meta_info, answer, before, after, synthesize, latency_data):
-        """The chunks ending a turn whose tool call came back as text, or [] when it cannot run."""
-        logger.warning(f"Text tool call detected in content stream, attempting rescue: {captured[:80]}")
-        rescue_chunk = self._try_rescue_text_tool_call(captured, model_args, meta_info, answer, latency_data)
-        if not rescue_chunk:
-            # A functions.<name>(...) fragment is never speech; drop it rather than speak ids aloud.
-            logger.warning(f"Text tool call rescue failed, dropping fragment: {captured[:80]!r}")
-            return []
-        # Words after end_call are its goodbye; after another tool they guess at a result it has not returned.
-        words = before + (after if rescue_chunk.data.called_fun == END_CALL_FUNCTION_PREFIX else "")
-        # The task manager stops reading at the call, so the words go first and end the synthesizer turn.
-        words_chunk = [LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)] if synthesize else []
-        return words_chunk + [rescue_chunk]
+        usage = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "reasoning_content")
+        yield rescue.model_copy(update={field: getattr(last, field) for field in usage})
 
     def _init_first_chunk_deadline(self):
         """Reasoning models think before their first chunk, so they never get the deadline."""
@@ -740,7 +741,6 @@ class OpenAICompatibleLLM(BaseLLM):
         create_kwargs, responses_tools = self._build_responses_create_kwargs(
             messages, meta_info, request_json, tool_choice, store=True, stream=True, tools=tools
         )
-        offered = self._parse_tools(tools)
 
         answer, buffer = "", ""
         func_call_args = {}
@@ -844,8 +844,7 @@ class OpenAICompatibleLLM(BaseLLM):
                 received_textual = True
                 answer += event.delta
                 buffer += event.delta
-                held = self._find_text_tool_call_start(buffer, offered) != -1
-                if synthesize and len(buffer) >= self.buffer_size and not held:
+                if synthesize and len(buffer) >= self.buffer_size:
                     split = buffer.rsplit(" ", 1)
                     sent_after_call = sent_after_call or bool(func_call_args and split[0].strip())
                     yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
@@ -929,12 +928,6 @@ class OpenAICompatibleLLM(BaseLLM):
             latency_data.total_stream_duration_ms = now_ms() - start_time
             if service_tier:
                 latency_data.service_tier = service_tier
-
-        buffer, answer, chunks = self._end_text_tool_call(
-            buffer, answer, {**create_kwargs, "tools": offered}, func_call_args, meta_info, synthesize, latency_data
-        )
-        for chunk in chunks:
-            yield chunk
 
         fc_chunk = self._build_function_call_chunk(
             func_call_args,
