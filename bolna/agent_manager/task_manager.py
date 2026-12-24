@@ -71,6 +71,7 @@ from bolna.constants import (
     WEBCALL_TTS_SAMPLE_RATE,
     WELCOME_SPEECH_VOICEMAIL_WAIT_S,
 )
+from bolna.helpers.ssl_context import tcp_connector
 from bolna.helpers.function_calling_helpers import (
     ResponseTooLarge,
     SSRFError,
@@ -1482,8 +1483,9 @@ class TaskManager(BaseManager):
             try:
                 # ``target_url`` is user-controlled only on the direct fallback path;
                 # the dispatch URL is operator-set env config and may be internal.
-                connector = None
-                if not dispatch_url:
+                if dispatch_url:
+                    connector = tcp_connector()
+                else:
                     await validate_outbound_url(target_url)
                     connector = outbound_connector(target_url)
                 convert_to_request_log(
@@ -6077,11 +6079,13 @@ class TaskManager(BaseManager):
             await self.tools["output"].handle(eos_packet)
             return
 
-        session_options = {}
         if customer_url:
-            timeout_s = CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S.current()
-            session_options = {"connector": outbound_connector(url), "timeout": aiohttp.ClientTimeout(total=timeout_s)}
-        async with aiohttp.ClientSession(**session_options) as session:
+            connector = outbound_connector(url)
+            timeout = aiohttp.ClientTimeout(total=CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S.current())
+        else:
+            connector = tcp_connector()
+            timeout = aiohttp.client.DEFAULT_TIMEOUT
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             logger.info(
                 f"Sending the payload to stop the conversation, fields {field_names(payload)} url {redacted_url(url)}"
             )

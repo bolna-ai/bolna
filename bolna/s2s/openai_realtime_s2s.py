@@ -8,6 +8,7 @@ import websockets
 
 from bolna.constants import AUTO_LANGUAGE_VALUES
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.ssl_context import get_ssl_context
 from .base_s2s import MAX_RECONNECT_ATTEMPTS, RECONNECT_DELAY_S, BaseS2SProvider
 from .events import (
     AudioDelta,
@@ -106,7 +107,7 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
         started = time.time()
-        self._ws = await websockets.connect(url, additional_headers=headers, max_size=None)
+        self._ws = await websockets.connect(url, additional_headers=headers, max_size=None, ssl=get_ssl_context(url))
         # audio_start_ms / audio_end_ms count from the start of this session's audio.
         self.reset_audio_frame_state()
 
