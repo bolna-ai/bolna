@@ -102,6 +102,11 @@ def header_names(headers):
     return sorted(headers or {})
 
 
+def field_names(body):
+    """A body's top-level keys only: the values are what a caller said or what a customer's system holds."""
+    return sorted(body, key=str) if isinstance(body, dict) else type(body).__name__
+
+
 def tool_names(custom_tools):
     """Tool names only: every tools_params entry carries that tool's api_token and headers."""
     return sorted((custom_tools or {}).get("tools_params") or {})
@@ -616,7 +621,10 @@ async def trigger_api(
             if method.lower() == "get":
                 get_url = build_get_url(url, api_params)
                 logger.info(
-                    "Sending request %s, %s, header_keys=%s", request_body, redacted_url(url), header_names(headers)
+                    "Sending request fields=%s, %s, header_keys=%s",
+                    field_names(api_params),
+                    redacted_url(url),
+                    header_names(headers),
                 )
                 # allow_redirects=False: the URL is validated pre-flight, but a redirect
                 # hop is not re-validated and would reopen the SSRF path (e.g. 302 -> IMDS).
@@ -624,7 +632,10 @@ async def trigger_api(
                     response_text = await read_response_text(response)
             elif method.lower() == "post":
                 logger.info(
-                    "Sending request %s, %s, header_keys=%s", api_params, redacted_url(url), header_names(headers)
+                    "Sending request fields=%s, %s, header_keys=%s",
+                    field_names(api_params),
+                    redacted_url(url),
+                    header_names(headers),
                 )
                 if content_type == "json":
                     async with session.post(url, json=api_params, headers=headers, allow_redirects=False) as response:
