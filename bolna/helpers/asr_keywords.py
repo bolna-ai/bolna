@@ -1,6 +1,6 @@
 """Parsing for the agent's comma-separated `keywords` field, shared by every transcriber."""
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 def keyword_entries(keywords: Optional[str]) -> List[str]:
@@ -10,17 +10,21 @@ def keyword_entries(keywords: Optional[str]) -> List[str]:
 
 def keyword_terms(keywords: Optional[str]) -> List[str]:
     """Entries with any `:weight` suffix dropped, for engines that take a bare term list."""
-    terms = (_strip_weight(entry) for entry in keyword_entries(keywords))
-    return [term for term in terms if term]
+    return [term for term, _ in keyword_weights(keywords)]
 
 
-def _strip_weight(entry: str) -> str:
-    """`bolna:2` becomes `bolna`. A colon that is not a weight belongs to the term, as in `3:30 pm`."""
+def keyword_weights(keywords: Optional[str]) -> List[Tuple[str, Optional[float]]]:
+    """Entries as (term, weight), the weight None when the entry has none, for engines with a boost of their own."""
+    pairs = (_split_weight(entry) for entry in keyword_entries(keywords))
+    return [(term, weight) for term, weight in pairs if term]
+
+
+def _split_weight(entry: str) -> Tuple[str, Optional[float]]:
+    """`bolna:2` becomes (`bolna`, 2.0). A colon that is not a weight belongs to the term, as in `3:30 pm`."""
     term, separator, weight = entry.rpartition(":")
     if not separator:
-        return entry
+        return entry, None
     try:
-        float(weight)
+        return term.strip(), float(weight)
     except ValueError:
-        return entry
-    return term.strip()
+        return entry, None

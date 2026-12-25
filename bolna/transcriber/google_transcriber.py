@@ -1,4 +1,5 @@
 import os
+import math
 import time
 import asyncio
 import threading
@@ -9,7 +10,9 @@ from dotenv import load_dotenv
 from google.cloud import speech_v1p1beta1 as speech
 
 from .base_transcriber import BaseTranscriber
+from bolna.constants import GOOGLE_MAX_PHRASE_CHARACTERS, GOOGLE_MAX_PHRASES, GOOGLE_MAX_TOTAL_PHRASE_CHARACTERS
 from bolna.enums import TelephonyProvider
+from bolna.helpers.asr_keywords import keyword_weights
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
 
@@ -36,6 +39,7 @@ class GoogleTranscriber(BaseTranscriber):
         sample_rate_hertz=None,
         model="latest_long",
         run_id="",
+        keywords=None,
         **kwargs,
     ):
         super().__init__(input_queue)
@@ -44,6 +48,7 @@ class GoogleTranscriber(BaseTranscriber):
         self.language = language
         self.model = model
         self.run_id = run_id or kwargs.get("run_id", "")
+        self.speech_contexts = self._speech_contexts(keywords)
 
         # Provider-specific audio configuration
         if self.provider in TelephonyProvider.telephony_values():
@@ -102,6 +107,34 @@ class GoogleTranscriber(BaseTranscriber):
             self.loop = asyncio.get_event_loop()
         except Exception:
             self.loop = None
+
+    @staticmethod
+    def _speech_contexts(keywords):
+        """The agent's keywords as phrase hints, one context per weight, which Google takes as the phrases' boost."""
+        entries = keyword_weights(keywords)
+        phrases_by_boost = {}
+        sent = characters = 0
+        for term, weight in entries:
+            # The boost is a float32, so a weight is judged as Google receives it. Google ignores a boost of zero
+            # or below, so a term weighted there to be left alone or suppressed would become a plain hint for it.
+            boost = None if weight is None else speech.SpeechContext(boost=weight).boost
+            boostable = boost is None or (math.isfinite(boost) and boost > 0)
+            fits = (
+                len(term) <= GOOGLE_MAX_PHRASE_CHARACTERS
+                and sent < GOOGLE_MAX_PHRASES
+                and characters + len(term) <= GOOGLE_MAX_TOTAL_PHRASE_CHARACTERS
+            )
+            if boostable and fits:
+                phrases_by_boost.setdefault(boost, []).append(term)
+                sent += 1
+                characters += len(term)
+        if sent < len(entries):
+            logger.warning(
+                f"Google takes up to {GOOGLE_MAX_PHRASES} phrases of up to {GOOGLE_MAX_PHRASE_CHARACTERS} characters, "
+                f"{GOOGLE_MAX_TOTAL_PHRASE_CHARACTERS} in all, and only weights above zero; "
+                f"sending {sent} of {len(entries)} keywords."
+            )
+        return [speech.SpeechContext(phrases=phrases, boost=boost) for boost, phrases in phrases_by_boost.items()]
 
     def _enqueue_output(self, data, meta=None):
         """Thread-safe enqueue to transcriber_output_queue."""
@@ -341,6 +374,7 @@ class GoogleTranscriber(BaseTranscriber):
                 model=self.model,
                 enable_automatic_punctuation=True,
                 max_alternatives=1,
+                speech_contexts=self.speech_contexts,
             )
 
             streaming_config = speech.StreamingRecognitionConfig(
