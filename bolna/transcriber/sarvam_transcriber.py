@@ -21,7 +21,14 @@ from typing import Optional
 from .base_transcriber import BaseTranscriber
 from bolna.helpers.logger_config import configure_logger
 from bolna.enums import TelephonyProvider, TranscriberProvider
-from bolna.constants import SARVAM_END_SPEECH_DELAY_MS, SARVAM_MAX_KEYTERM_CHARACTERS, SARVAM_MAX_KEYTERMS
+from bolna.constants import (
+    SARVAM_END_SPEECH_DELAY_MS,
+    SARVAM_MAX_KEYTERM_CHARACTERS,
+    SARVAM_MAX_KEYTERMS,
+    SARVAM_REALTIME_LANGUAGE_CODES,
+    SARVAM_REALTIME_SAMPLE_RATES,
+    SARVAM_REALTIME_SILENCE_DURATION_MS,
+)
 from bolna.helpers.asr_keywords import keyword_terms
 from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
@@ -114,9 +121,10 @@ class SarvamTranscriber(BaseTranscriber):
 
         self.api_url = None
         self.ws_url = None
+        # Audio first: the realtime socket's URL carries the sample rate and encoding.
+        self._configure_audio_params()
         self._set_endpoints()
 
-        self._configure_audio_params()
         self.session: Optional[aiohttp.ClientSession] = None
         if not self.stream:
             self.session = aiohttp.ClientSession()
@@ -331,6 +339,13 @@ class SarvamTranscriber(BaseTranscriber):
         except asyncio.CancelledError:
             pass
 
+    def _audio_message(self, audio_data):
+        wav_bytes = self._convert_audio_to_wav(audio_data)
+        if not wav_bytes:
+            return None
+        audio_b64 = base64.b64encode(wav_bytes).decode("utf-8")
+        return {"audio": {"data": audio_b64, "encoding": "audio/wav", "sample_rate": self.sampling_rate}}
+
     async def sender_stream(self, ws: ClientConnection):
         try:
             while True:
@@ -353,11 +368,9 @@ class SarvamTranscriber(BaseTranscriber):
 
                 audio_data = ws_data_packet.get("data")
                 if audio_data:
-                    wav_bytes = self._convert_audio_to_wav(audio_data)
-                    if not wav_bytes:
+                    message = self._audio_message(audio_data)
+                    if not message:
                         continue
-                    audio_b64 = base64.b64encode(wav_bytes).decode("utf-8")
-                    message = {"audio": {"data": audio_b64, "encoding": "audio/wav", "sample_rate": self.sampling_rate}}
                     await ws.send(json.dumps(message))
                     if isinstance(audio_data, (bytes, bytearray)):
                         self.count_audio_sent(len(audio_data), self.input_sampling_rate, mulaw=self.encoding == "mulaw")
@@ -722,3 +735,99 @@ class SarvamTranscriber(BaseTranscriber):
 
     def get_meta_info(self):
         return getattr(self, "meta_info", {})
+
+
+class SarvamRealtimeTranscriber(SarvamTranscriber):
+    """saaras:v4 over Sarvam's realtime socket; the models it refuses stay on SarvamTranscriber's legacy socket."""
+
+    session_request_id = None
+
+    def _configure_audio_params(self):
+        super()._configure_audio_params()
+        # The realtime socket takes 8 or 16 kHz as it arrives, mulaw included; any other rate goes out as 16 kHz linear16.
+        self.converts_audio = self.input_sampling_rate not in SARVAM_REALTIME_SAMPLE_RATES
+        self.sampling_rate = 16000 if self.converts_audio else self.input_sampling_rate
+        self.wire_encoding = "linear16" if self.converts_audio else self.encoding
+        self._resample_state = None
+
+    def _set_endpoints(self):
+        super()._set_endpoints()
+        params = {
+            "model": self.model,
+            "language_code": SARVAM_REALTIME_LANGUAGE_CODES.get(self.language, self.language),
+            "sample_rate": str(self.sampling_rate),
+            "encoding": self.wire_encoding,
+            "silence_duration_ms": str(SARVAM_REALTIME_SILENCE_DURATION_MS),
+        }
+        if self.hinglish_mode and (self.language or "").split("-")[0] == "hi":
+            params["mode"] = "codemix"
+        if self.context:
+            params["prompt"] = self.context
+        if self.keyterms:
+            params["keyterms"] = json.dumps(self.keyterms)
+        self.ws_url = f"wss://{self.api_host}/speech-to-text-realtime/ws?{urlencode(params)}"
+
+    def _audio_message(self, audio_data):
+        try:
+            audio = base64.b64decode(audio_data) if isinstance(audio_data, str) else bytes(audio_data)
+            if self.converts_audio:
+                if self.encoding == "mulaw":
+                    audio = audioop.ulaw2lin(audio, 2)
+                audio, self._resample_state = audioop.ratecv(
+                    audio, 2, 1, self.input_sampling_rate, self.sampling_rate, self._resample_state
+                )
+        except (audioop.error, ValueError) as e:
+            logger.error(f"Sarvam realtime: skipping an audio frame it could not convert: {e}")
+            return None
+        return {"event": "audio_input", "audio": base64.b64encode(audio).decode("utf-8")}
+
+    async def receiver(self, ws):
+        # The legacy receiver keeps the turn bookkeeping; it reads realtime events in the legacy socket's shape.
+        async for packet in super().receiver(self._as_legacy_messages(ws)):
+            yield packet
+
+    async def _as_legacy_messages(self, ws):
+        async for raw in ws:
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                event = None
+            if not isinstance(event, dict):
+                logger.error(f"Sarvam realtime sent a frame that is not a JSON object, skipping it: {str(raw)[:200]}")
+                continue
+            message = self._legacy_message(event)
+            if message is not None:
+                yield message
+
+    def _legacy_message(self, event):
+        kind = event.get("event")
+        if kind == "session.begin":
+            self.session_request_id = event.get("request_id")
+            logger.info(f"Sarvam realtime session request_id: {self.session_request_id} config: {event.get('config')}")
+        elif kind == "vad.speech_start":
+            return {"type": "events", "data": {"signal_type": "START_SPEECH"}}
+        elif kind == "vad.speech_end":
+            return {"type": "events", "data": {"signal_type": "END_SPEECH"}}
+        elif kind == "transcript.final":
+            return {
+                "type": "data",
+                "data": {
+                    "transcript": event.get("text", ""),
+                    "request_id": self.session_request_id,
+                    "language_code": event.get("language"),
+                },
+            }
+        elif kind == "session.end":
+            # Sarvam's spec types the billed seconds as a string-encoded float; an unreadable one bills the audio sent.
+            try:
+                duration = float(event.get("audio_duration_s"))
+            except (TypeError, ValueError):
+                logger.warning(f"Sarvam realtime session.end without a readable audio_duration_s: {event}")
+                duration = None
+            return {"type": "connection_closed", "duration": duration}
+        elif kind == "error":
+            reason = f"{event.get('code')}: {event.get('message')}"
+            if event.get("is_fatal"):
+                return {"type": "error", "data": {"message": reason}}
+            logger.warning(f"Sarvam realtime non-fatal error, session continues: {reason}")
+        return None
