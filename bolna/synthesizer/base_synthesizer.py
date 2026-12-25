@@ -1,10 +1,8 @@
-import io
 import uuid
 import asyncio
 import re
 import time
 
-from pydub import AudioSegment
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
@@ -259,15 +257,3 @@ class BaseSynthesizer:
 
     def normalize_text(self, s):
         return re.sub(r"\s+", " ", s.strip())
-
-    # ------------------------------------------------------------------
-    # Audio utilities
-    # ------------------------------------------------------------------
-
-    def resample(self, audio_bytes):
-        audio = AudioSegment.from_file(io.BytesIO(audio_bytes))
-        if audio.frame_rate != 8000:
-            audio = audio.set_frame_rate(8000)
-        buffer = io.BytesIO()
-        audio.export(buffer, format="wav")
-        return buffer.getvalue()

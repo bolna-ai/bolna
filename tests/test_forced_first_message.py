@@ -22,7 +22,6 @@ def task_manager(welcome_text, preloaded_audio):
     tm.synthesizer_provider = "elevenlabs"
     tm.run_id = "run-1"
     tm.sampling_rate = 8000
-    tm.should_record = False
     tm.stream_sid = "stream-1"
     tm._TaskManager__await_stream_sid = AsyncMock(return_value=True)
     tm._synthesize = AsyncMock()

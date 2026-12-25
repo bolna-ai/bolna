@@ -172,7 +172,6 @@ from bolna.helpers.utils import (
     safe_log_text,
     get_prompt_responses,
     resample,
-    save_audio_file_to_s3,
     update_prompt_with_context,
     get_md5_hash,
     pronunciation_dictionary_key,
@@ -732,14 +731,6 @@ class TaskManager(BaseManager):
         self.prompts, self.system_prompt = {}, {}
         self.input_parameters = input_parameters
 
-        # Recording
-        self.should_record = False
-        self.conversation_recording = {
-            "input": {"data": b"", "started": time.time()},
-            "output": [],
-            "metadata": {"started": 0},
-        }
-
         self.welcome_message_audio = self.kwargs.pop("welcome_message_audio", None)
         # Rate the backend synthesized the welcome at: 8000 for telephony (unchanged legacy
         # payloads too), 24000 for web calls so the first turn matches the full-band TTS.
@@ -784,15 +775,7 @@ class TaskManager(BaseManager):
                 self.observable_variables["init_event_observable"] = ObservableVariable(None)
                 self.observable_variables["init_event_observable"].add_observer(self.handle_init_event)
 
-            # TODO revert this temporary change for web based call
-            if self.is_web_based_call:
-                self.should_record = False
-            else:
-                self.should_record = (
-                    self.task_config["tools_config"]["output"]["provider"] == "default" and self.enforce_streaming
-                )  # In this case, this is a websocket connection and we should record
-
-            self.__setup_input_handlers(turn_based_conversation, input_queue, self.should_record)
+            self.__setup_input_handlers(turn_based_conversation, input_queue)
         self.__setup_output_handlers(turn_based_conversation, output_queue)
         self.tts_audio_monitor = TtsAudioMonitor(self.sampling_rate)
 
@@ -1870,7 +1853,7 @@ class TaskManager(BaseManager):
         if tasks:
             await asyncio.gather(*tasks)
 
-    def __setup_input_handlers(self, turn_based_conversation, input_queue, should_record):
+    def __setup_input_handlers(self, turn_based_conversation, input_queue):
         # A chat always takes the default handler, whatever channel the agent is stored with.
         if turn_based_conversation or self.task_config["tools_config"]["input"]["provider"] in SUPPORTED_INPUT_HANDLERS:
             input_kwargs = {
@@ -1882,9 +1865,6 @@ class TaskManager(BaseManager):
                 if self.task_config["tools_config"]["output"]["provider"] == "default" and not self.is_web_based_call
                 else False,
             }
-
-            if should_record:
-                input_kwargs["conversation_recording"] = self.conversation_recording
 
             if self.turn_based_conversation:
                 input_kwargs["turn_based_conversation"] = True
@@ -2068,10 +2048,6 @@ class TaskManager(BaseManager):
                             len(data), self.sampling_rate, format=message["meta_info"]["format"]
                         )
                         self.welcome_message_duration_ms = round(duration * 1000, 2)
-                        if self.should_record:
-                            self.conversation_recording["output"].append(
-                                {"data": data, "start_time": time.time(), "duration": duration}
-                            )
                 except Exception as e:
                     duration = 0.256
                     self.welcome_message_duration_ms = round(duration * 1000, 2)
@@ -9671,17 +9647,6 @@ class TaskManager(BaseManager):
                             self.__observe_tts_audio(message)
                         # Track when agent audio first starts flowing, fixed lines (sequence_id -1) included.
                         self.note_agent_audio_sent(message)
-                        try:
-                            duration = calculate_audio_duration(
-                                len(message["data"]), self.sampling_rate, format=message["meta_info"]["format"]
-                            )
-                            if self.should_record:
-                                self.conversation_recording["output"].append(
-                                    {"data": message["data"], "start_time": time.time(), "duration": duration}
-                                )
-                        except Exception as e:
-                            duration = 0.256
-                            logger.info("Exception in __process_output_loop: {}".format(str(e)))
                         break  # Exit inner loop, audio sent
 
                     elif status == "BLOCK":
@@ -10045,11 +10010,11 @@ class TaskManager(BaseManager):
                     )
 
                     meta_info = {
-                        "io": "default" if self.should_record else self.tools["output"].get_provider(),
+                        "io": self.tools["output"].get_provider(),
                         "request_id": str(uuid.uuid4()),
                         "cached": False,
                         "sequence_id": -1,
-                        "format": "wav" if self.should_record else "pcm",
+                        "format": "pcm",
                         "message_category": IS_USER_ONLINE_MESSAGE,
                         "end_of_llm_stream": True,
                     }
@@ -10794,19 +10759,6 @@ class TaskManager(BaseManager):
             try:
                 self.tools["input"].update_is_audio_being_played(True, AudioPlaybackReason.S2S_AUDIO_SENT)
                 await self.tools["output"].handle(message)
-
-                if self.should_record and isinstance(message["data"], bytes) and message["data"] != b"\x00":
-                    self.conversation_recording["output"].append(
-                        {
-                            "data": message["data"],
-                            "start_time": time.time(),
-                            "duration": calculate_audio_duration(
-                                len(message["data"]),
-                                self._s2s_output.sample_rate,
-                                format=self._s2s_output.encoding.value,
-                            ),
-                        }
-                    )
             except Exception as e:
                 # Nothing re-creates this task, so exiting leaves the caller in silence.
                 logger.error(f"S2S output loop error, dropped one packet: {e}")
@@ -11498,10 +11450,6 @@ class TaskManager(BaseManager):
                 )
 
                 output["recording_url"] = None
-                if self.should_record:
-                    output["recording_url"] = await save_audio_file_to_s3(
-                        self.conversation_recording, self.sampling_rate, self.assistant_id, self.run_id
-                    )
             else:
                 output = self.input_parameters
                 if self.task_config["task_type"] == "extraction":
@@ -11574,7 +11522,6 @@ class TaskManager(BaseManager):
                         tool.task_manager_instance = None
                 self.tools.clear()
                 self.kwargs.pop("task_manager_instance", None)
-                self.conversation_recording = {"input": {"data": b""}, "output": [], "metadata": {}}
                 self.conversation_history = None
                 self.request_logs.clear()
                 self.function_tool_api_call_details.clear()

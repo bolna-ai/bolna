@@ -1,4 +1,4 @@
-"""A web caller's audio reaches the recording and the transcriber only within the frame cap and per-second budget."""
+"""A web caller's audio reaches the transcriber only within the frame cap and per-second budget."""
 
 import asyncio
 import base64
@@ -22,24 +22,19 @@ def clock(monkeypatch):
     return now
 
 
-def _recording():
-    return {"metadata": {"started": 0}, "input": {"data": b""}}
-
-
 def _web_handler():
     queues = {"transcriber": asyncio.Queue(), "llm": asyncio.Queue()}
-    return DefaultInputHandler(queues=queues, input_types={"audio": 0}, conversation_recording=_recording())
+    return DefaultInputHandler(queues=queues, input_types={"audio": 0})
 
 
 def _send(handler, size):
     handler._DefaultInputHandler__process_audio(base64.b64encode(bytes(size)).decode())
 
 
-def test_a_frame_past_the_cap_is_neither_recorded_nor_transcribed(clock):
+def test_a_frame_past_the_cap_is_not_transcribed(clock):
     handler = _web_handler()
     _send(handler, MAX_INPUT_AUDIO_FRAME_BYTES.default + 1)
     assert handler.queues["transcriber"].empty()
-    assert handler.conversation_recording["input"]["data"] == b""
 
 
 def test_audio_faster_than_the_budget_is_dropped_until_it_refills(clock):
@@ -88,11 +83,8 @@ def test_the_environment_raises_the_frame_cap(clock, monkeypatch):
 
 def test_a_freeswitch_frame_past_the_cap_is_dropped(clock):
     queues = {"transcriber": asyncio.Queue(), "dtmf": asyncio.Queue()}
-    handler = FreeSwitchInputHandler(
-        queues=queues, input_types={"audio": 0}, websocket=MagicMock(), conversation_recording=_recording()
-    )
+    handler = FreeSwitchInputHandler(queues=queues, input_types={"audio": 0}, websocket=MagicMock())
     handler.ingest_audio(bytes(MAX_INPUT_AUDIO_FRAME_BYTES.default + 1))
     assert handler.ingest_buffer == b""
-    assert handler.conversation_recording["input"]["data"] == b""
     handler.ingest_audio(bytes(FreeSwitchInputHandler.INGEST_CHUNK_BYTES))
     assert queues["transcriber"].qsize() == 1
