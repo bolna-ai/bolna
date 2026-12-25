@@ -115,16 +115,17 @@ class GoogleTranscriber(BaseTranscriber):
         phrases_by_boost = {}
         sent = characters = 0
         for term, weight in entries:
-            # Google ignores a boost of zero or below, so a term weighted there to be left alone or suppressed
-            # would become a plain hint for it.
-            boostable = weight is None or (math.isfinite(weight) and weight > 0)
+            # The boost is a float32, so a weight is judged as Google receives it. Google ignores a boost of zero
+            # or below, so a term weighted there to be left alone or suppressed would become a plain hint for it.
+            boost = None if weight is None else speech.SpeechContext(boost=weight).boost
+            boostable = boost is None or (math.isfinite(boost) and boost > 0)
             fits = (
                 len(term) <= GOOGLE_MAX_PHRASE_CHARACTERS
                 and sent < GOOGLE_MAX_PHRASES
                 and characters + len(term) <= GOOGLE_MAX_TOTAL_PHRASE_CHARACTERS
             )
             if boostable and fits:
-                phrases_by_boost.setdefault(weight, []).append(term)
+                phrases_by_boost.setdefault(boost, []).append(term)
                 sent += 1
                 characters += len(term)
         if sent < len(entries):

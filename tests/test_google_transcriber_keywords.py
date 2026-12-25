@@ -32,7 +32,7 @@ def test_a_weight_becomes_the_boost_of_its_phrases():
     assert hints == [(["Bolna", "Twilio"], 5.0), (["Plivo"], 0.0), (["Exotel"], 2.5)]
 
 
-@pytest.mark.parametrize("entry", ["noise:-3", "hum:0", "buzz:inf", "hiss:nan"])
+@pytest.mark.parametrize("entry", ["noise:-3", "hum:0", "buzz:inf", "hiss:nan", "rumble:1e39", "whisper:1e-50"])
 def test_a_keyword_google_cannot_boost_is_left_out(entry):
     assert _sent_hints(_transcriber(f"Bolna, {entry}")) == [(["Bolna"], 0.0)]
 
