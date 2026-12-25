@@ -232,7 +232,8 @@ async def play_azure(synth, audio_packets, silent=frozenset()):
     with patch(AZURE_SDK, FakeAzureSpeech), patch.object(FakeAzureSpeech, "silent", silent):
         packets = synth.generate()
         for _ in range(audio_packets):
-            await packets.__anext__()
+            assert (await packets.__anext__())["data"] == AUDIO
+        assert (await packets.__anext__())["data"] == EOS
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(packets.__anext__(), timeout=0.5)
 
