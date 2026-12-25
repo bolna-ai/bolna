@@ -315,7 +315,7 @@ This silence counts towards sent audio duration. It does not extend the 120-minu
 
 | Setting | Behavior |
 | --- | --- |
-| `keywords` | Comma-separated phrases go to Google as phrase hints. A weight, as in `Bolna:5`, becomes the phrase's boost. A phrase weighted zero or below is left out, because Google cannot suppress a phrase. So is a phrase longer than 100 characters, and Bolna stops at 5,000 phrases or 100,000 characters in all. |
+| `keywords` | Comma-separated phrases go to Google as phrase hints. A weight, as in `Bolna:5`, becomes the phrase's boost. A phrase weighted zero or below is left out, because Google cannot suppress a phrase. A phrase longer than 100 characters is also left out, and Bolna stops at 5,000 phrases or 100,000 characters in all. |
 
 </details>
 &nbsp;<br>
