@@ -115,23 +115,37 @@ def test_tool_names_keeps_the_names_and_drops_each_tool_config():
 
 def test_redacted_url_keeps_the_endpoint_and_drops_query_values():
     # a query-param-auth tool carries its key in the configured url
-    assert redacted_url("https://tool.example/book?api_key=SECRET&version=2") == (
+    assert redacted_url("https://tool.example/book?api_key=SECRET&version=2", keep_path=True) == (
         "https://tool.example/book?redacted=api_key,version"
     )
-    assert redacted_url("https://tool.example/book") == "https://tool.example/book"
+    assert redacted_url("https://tool.example/book", keep_path=True) == "https://tool.example/book"
     assert redacted_url(None) is None
 
 
 def test_redacted_url_drops_a_password_in_the_address():
-    assert redacted_url("https://user:SECRET@tool.example/book") == "https://tool.example/book"
-    assert redacted_url("https://user:SECRET@tool.example:8443/book?k=SECRET") == (
+    assert redacted_url("https://user:SECRET@tool.example/book", keep_path=True) == "https://tool.example/book"
+    assert redacted_url("https://user:SECRET@tool.example:8443/book?k=SECRET", keep_path=True) == (
         "https://tool.example:8443/book?redacted=k"
     )
 
 
+# A Slack incoming webhook or a Make scenario URL carries its key in the path.
+PATH_SECRET_URL = "https://user:SECRET@hooks.chat.example:8443/services/T0/PATH-SECRET?k=SECRET"
+
+
+def test_redacted_url_keeps_only_the_host_for_our_logs():
+    assert redacted_url(PATH_SECRET_URL) == "https://hooks.chat.example:8443/...?redacted=k"
+    assert redacted_url("https://hooks.chat.example/PATH-SECRET") == "https://hooks.chat.example/..."
+    assert redacted_url("https://tool.example/") == "https://tool.example/"
+    assert redact_urls(f"failed, url='{PATH_SECRET_URL}'") == (
+        "failed, url='https://hooks.chat.example:8443/...?redacted=k'"
+    )
+    assert "PATH-SECRET" not in redacted_url("https://[hooks.chat.example]/PATH-SECRET")
+
+
 def test_redact_urls_cleans_every_url_quoted_in_an_error():
     error = "404, message='Not Found', url='https://tool.example/book?api_key=SECRET' via wss://user:SECRET@x.example/s"
-    assert redact_urls(error) == (
+    assert redact_urls(error, keep_path=True) == (
         "404, message='Not Found', url='https://tool.example/book?redacted=api_key' via wss://x.example/s"
     )
     assert redact_urls("Cannot connect to host tool.example:443") == "Cannot connect to host tool.example:443"
@@ -147,7 +161,7 @@ def test_redact_urls_cleans_every_url_quoted_in_an_error():
     ids=["ipv6_host", "bracket_in_query", "no_query"],
 )
 def test_redact_urls_reads_a_url_to_its_end(error, cleaned):
-    assert redact_urls(error) == cleaned
+    assert redact_urls(error, keep_path=True) == cleaned
 
 
 @pytest.mark.parametrize(
@@ -183,6 +197,28 @@ async def test_a_failed_tool_request_tells_the_model_nothing_of_the_urls_secrets
 
     assert result["body"].startswith("ERROR CALLING API")
     assert "SECRET" not in json.dumps(result) + json.dumps(rows)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [asyncio.TimeoutError(), fch.SSRFError("blocked"), RuntimeError(f"bad response, url='{PATH_SECRET_URL}'")],
+    ids=["timeout", "blocked", "client_error"],
+)
+async def test_a_failed_tool_request_keeps_the_path_in_the_request_log_only(monkeypatch, caplog, failure):
+    rows = []
+
+    async def fail(url):
+        raise failure
+
+    monkeypatch.setattr(fch, "validate_outbound_url", fail)
+    monkeypatch.setattr(fch, "convert_to_request_log", lambda message, *a, **k: rows.append(message))
+
+    with caplog.at_level("DEBUG"):
+        await fch.trigger_api(PATH_SECRET_URL, "get", None, None, None, {}, "run-1")
+
+    # the customer reads the request log to see which of their endpoints failed
+    assert "/services/T0/PATH-SECRET" in json.dumps(rows)
+    assert "PATH-SECRET" not in caplog.text
 
 
 def test_the_gladia_session_url_is_not_logged():
