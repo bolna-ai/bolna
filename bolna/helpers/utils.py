@@ -60,6 +60,9 @@ os.makedirs(_LOG_DIR, exist_ok=True)
 _log_header_written = set()
 # run_id -> the list collect_usage_rows is filling for it.
 _usage_rows = {}
+# In-flight request-log writes. The loop only weakly references tasks, so without a strong
+# reference a write suspended on file IO can be garbage-collected mid-write and its row lost.
+_log_write_tasks = set()
 
 
 HAN_CHARACTERS = "".join(f"{chr(low)}-{chr(high)}" for low, high in HAN_CHARACTER_RANGES)
@@ -1316,6 +1319,14 @@ def format_error_message(component, provider, error_str):
     return f"{display} service{provider_str} error: {truncated}"
 
 
+def _on_request_log_write_done(task):
+    _log_write_tasks.discard(task)
+    if not task.cancelled():
+        exception = task.exception()
+        if exception is not None:
+            logger.error(f"Request log write failed: {type(exception).__name__}: {exception}")
+
+
 def convert_to_request_log(
     message,
     meta_info,
@@ -1447,7 +1458,9 @@ def convert_to_request_log(
     if usage_rows is not None and log["component"] in _USAGE_LOG_COMPONENTS:
         # Strings, as a CSV reader returns them, so these rows read exactly like the request-log file's.
         usage_rows.append(["" if value is None else str(value) for value in _request_log_row(log, usage_only=True)])
-    asyncio.create_task(write_request_logs(log, run_id))
+    write_task = asyncio.create_task(write_request_logs(log, run_id))
+    _log_write_tasks.add(write_task)
+    write_task.add_done_callback(_on_request_log_write_done)
 
 
 async def process_task_cancellation(asyncio_task, task_name):
