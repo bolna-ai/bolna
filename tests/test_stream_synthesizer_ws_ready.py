@@ -128,8 +128,8 @@ def test_every_streaming_provider_signals_its_connect():
 async def test_elevenlabs_v3_connect_sets_websocket_ready():
     v3 = SUPPORTED_SYNTHESIZER_MODELS["elevenlabs"](
         model="eleven_v3_conversational",
-        voice="George",
-        voice_id="JBFqnCBsd6RMkjVDRZzb",
+        voice="Eldrin",
+        voice_id="6WwXjDDEMyNmFG95zycZ",
         sampling_rate="8000",
         use_mulaw=True,
         caching=False,
@@ -150,8 +150,8 @@ async def test_elevenlabs_v3_close_stops_the_redial_and_keep_alive():
     # A barge-in just before the switch starts a redial; left running it would reopen the closed voice.
     v3 = SUPPORTED_SYNTHESIZER_MODELS["elevenlabs"](
         model="eleven_v3_conversational",
-        voice="George",
-        voice_id="JBFqnCBsd6RMkjVDRZzb",
+        voice="Eldrin",
+        voice_id="6WwXjDDEMyNmFG95zycZ",
         sampling_rate="8000",
         use_mulaw=True,
         caching=False,
