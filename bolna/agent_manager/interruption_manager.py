@@ -230,6 +230,10 @@ class InterruptionManager:
 
         logger.info("User speech ended")
 
+    def clear_user_stop(self) -> None:
+        """Speech the agent answers only later (over the welcome) must not time that answer."""
+        self._adjusted_user_stop_ts = None
+
     # ── Interruption event callbacks ──────────────────────────────────────────
 
     def on_interruption_triggered(self, asr_turn_id: Optional[int] = None) -> None:

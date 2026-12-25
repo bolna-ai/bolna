@@ -950,6 +950,22 @@ def restates_previous_text(previous: str, current: str, similarity_threshold: fl
     return normalized_similarity(first, second) >= similarity_threshold
 
 
+def echoes_text(heard: str, spoken: str | None) -> bool:
+    """True when `heard` is a stretch of `spoken` coming back, such as the agent's own audio transcribed as the caller.
+
+    At least 4 heard words, 80% of them matching `spoken` in order, within a stretch at most 1.5 times as long, so a
+    caller who answers in a few words, or uses words scattered across `spoken`, is not taken for an echo."""
+    heard_words = [word.casefold() for word in word_tokens(heard)]
+    spoken_words = [word.casefold() for word in word_tokens(spoken or "")]
+    if len(heard_words) < 4 or not spoken_words:
+        return False
+    matcher = difflib.SequenceMatcher(None, heard_words, spoken_words, autojunk=False)
+    blocks = [block for block in matcher.get_matching_blocks() if block.size]
+    if sum(block.size for block in blocks) < 0.8 * len(heard_words):
+        return False
+    return blocks[-1].b + blocks[-1].size - blocks[0].b <= 1.5 * len(heard_words)
+
+
 def get_synth_audio_format(audio_bytes):
     # input to this can be WAV or PCM
     try:

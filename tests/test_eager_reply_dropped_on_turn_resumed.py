@@ -15,6 +15,7 @@ _RESUMED = {"data": {"type": "turn_resumed"}, "meta_info": _META}
 def _make_tm(reply_seconds):
     """A task manager whose speculative reply stages its history, then takes reply_seconds to finish."""
     tm = MagicMock()
+    tm._collecting_welcome_speech = False
     tm.hangup_triggered = False
     tm._end_call_in_progress = False
     tm.has_transfer = False

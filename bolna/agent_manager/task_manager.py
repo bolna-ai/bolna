@@ -69,6 +69,7 @@ from bolna.constants import (
     STUCK_AUDIO_GATE_RELEASE_S,
     WEB_BASED_CALL_PROVIDER,
     WEBCALL_TTS_SAMPLE_RATE,
+    WELCOME_SPEECH_VOICEMAIL_WAIT_S,
 )
 from bolna.helpers.function_calling_helpers import (
     ResponseTooLarge,
@@ -150,6 +151,7 @@ from bolna.transcriber.transcriber_pool import TranscriberPool
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 from bolna.helpers.utils import (
     SERVER_OWNED_CALL_IDENTIFIERS,
+    echoes_text,
     spoken_word_count,
     word_tokens,
     structure_system_prompt,
@@ -1218,6 +1220,19 @@ class TaskManager(BaseManager):
                     "discard_pre_welcome_utterance", False
                 )
                 self._speech_started_before_welcome = False
+                # Set per call for granted accounts: speech over the welcome is answered once it ends.
+                self.answer_speech_over_welcome = (
+                    bool(self.conversation_config.get("answer_speech_over_welcome"))
+                    and not self.discard_pre_welcome_utterance
+                )
+                if self.conversation_config.get("answer_speech_over_welcome") and self.discard_pre_welcome_utterance:
+                    logger.info("Speech over the welcome stays dropped: the agent discards it")
+                # Clear while a sentence the caller began over the welcome waits for its final or utterance end.
+                self._welcome_sentence_ended = asyncio.Event()
+                self._welcome_sentence_ended.set()
+                # Speech over the welcome is still gathered into one turn, until __answer_speech_over_welcome takes it.
+                self._collecting_welcome_speech = False
+                self._held_welcome_meta = None
 
         # setting transcriber and synthesizer in parallel
         if self.__is_s2s():
@@ -6706,7 +6721,21 @@ class TaskManager(BaseManager):
         )
         self.kickoff_llm_generation(transcriber_message, meta_info)
 
-    async def _handle_transcriber_output(self, next_task, transcriber_message, meta_info):
+    def _hold_welcome_speech(self, transcriber_message, meta_info, welcome_playing):
+        """Keep caller speech over the welcome for __answer_speech_over_welcome, unless it is the welcome heard back."""
+        self._welcome_sentence_ended.set()
+        self._collecting_welcome_speech = True
+        text = (transcriber_message or "").strip()
+        if echoes_text(text, self.conversation_history.last_assistant_content()):
+            logger.info(f"Dropping speech over the welcome that repeats the welcome: {safe_log_text(text)}")
+            return
+        self.transcriber_message = f"{self.transcriber_message} {text}".strip()
+        self._held_welcome_meta = meta_info
+        if welcome_playing:
+            # Its answer waits out the welcome; timed from this speech, that wait would read as response latency.
+            self.interruption_manager.clear_user_stop()
+
+    async def _handle_transcriber_output(self, next_task, transcriber_message, meta_info, voicemail_checked=False):
         logger.info(
             "BOLNA_TRACE_TM handle_transcript next=%s seq=%s turn=%s response_uid=%s group_uid=%s request_id=%s text_len=%s text=%r",
             next_task,
@@ -6718,7 +6747,20 @@ class TaskManager(BaseManager):
             len((transcriber_message or "").strip()),
             safe_log_text(transcriber_message),
         )
-        if not self.tools["input"].welcome_message_played():
+        welcome_playing = not self.tools["input"].welcome_message_played()
+        # Speech after the welcome joins what was said over it until that is answered, so it is one turn.
+        if self.answer_speech_over_welcome and (welcome_playing or self._collecting_welcome_speech):
+            logger.info(f"Holding speech over the welcome: {safe_log_text(transcriber_message)}")
+            if welcome_playing:
+                # As without the hold: a clear greeting ends the call before the rest of the welcome plays into it.
+                self._trigger_voicemail_check(transcriber_message, meta_info, is_final=True)
+            self._hold_welcome_speech(transcriber_message, meta_info, welcome_playing)
+            self._retire_dropped_response(meta_info, "held_over_welcome")
+            if isinstance(self.tools.get("transcriber"), TranscriberPool):
+                self.tools["transcriber"].take_lid_transcript()  # its detector copy too, or idle-flush judges it alone
+            return
+
+        if welcome_playing:
             logger.info(f"Welcome message is playing while spoken: {transcriber_message}")
             # A machine greeting plays out under the welcome audio, so a transcript dropped here is
             # the only voicemail signal the call produces.
@@ -6743,7 +6785,8 @@ class TaskManager(BaseManager):
             self._retire_dropped_response(meta_info, "duplicate_user_transcript")
             return
 
-        self._trigger_voicemail_check(transcriber_message, meta_info, is_final=True)
+        if not voicemail_checked:
+            self._trigger_voicemail_check(transcriber_message, meta_info, is_final=True)
 
         if self.voicemail_handler.detected:
             logger.info("Voicemail already detected - skipping normal transcriber output processing")
@@ -7016,6 +7059,9 @@ class TaskManager(BaseManager):
                         if not self.tools["input"].welcome_message_played():
                             if self.discard_pre_welcome_utterance:
                                 self._speech_started_before_welcome = True
+                            if self.answer_speech_over_welcome:
+                                self._welcome_sentence_ended.clear()
+                                self._collecting_welcome_speech = True
                             self._trigger_voicemail_check(message["data"].get("content", ""), meta_info, is_final=False)
                             continue
 
@@ -7152,6 +7198,8 @@ class TaskManager(BaseManager):
                         elif (
                             eager_transcript
                             and self.tools["input"].welcome_message_played()
+                            # Its final joins the speech held over the welcome, so a reply now answers only part.
+                            and not self._collecting_welcome_speech
                             and not self.tools["input"].is_audio_being_played_to_user()
                             and not self.response_in_pipeline
                             and not self.regen_settle_armed()
@@ -7222,6 +7270,7 @@ class TaskManager(BaseManager):
                             )
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                             self._speech_started_before_welcome = False
+                            self._welcome_sentence_ended.set()
                             continue
 
                         # Starting a new turn here cancels the in-flight tool call before its result is
@@ -7317,6 +7366,7 @@ class TaskManager(BaseManager):
                         logger.info(f"Received speech_ended notification, resetting callee_speaking state")
                         self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                         self._speech_started_before_welcome = False
+                        self._welcome_sentence_ended.set()
                         temp_transcriber_message = ""
 
                     elif message["data"] == "transcriber_connection_closed":
@@ -9551,12 +9601,45 @@ class TaskManager(BaseManager):
     # Output handling
     ############################################################
 
-    async def __send_first_message(self, message):
+    async def __send_first_message(self, message, voicemail_checked=False):
         meta_info = self.__get_updated_meta_info()
         sequence = meta_info.get("sequence", 0)
         next_task = self._get_next_step(sequence, "transcriber")
-        await self._handle_transcriber_output(next_task, message, meta_info)
+        await self._handle_transcriber_output(next_task, message, meta_info, voicemail_checked=voicemail_checked)
         self.interruption_manager.set_first_interim_for_immediate_response()
+
+    def __call_is_ending(self):
+        # A hangup or teardown lets the welcome finish first, so one can already be under way here.
+        return (
+            self.conversation_ended
+            or self._end_of_conversation_in_progress
+            or self._should_ignore_transcriber_input()
+            or self._caller_disconnected()
+        )
+
+    async def __answer_speech_over_welcome(self):
+        """Answer what the caller said over the welcome as one turn, unless it was a voicemail greeting."""
+        # A sentence still going when the welcome ends: the transcriber ends it, forcing a final if its provider stalls.
+        await self._welcome_sentence_ended.wait()
+        judged, is_voicemail = self.transcriber_message, False
+        try:
+            if judged and not self.__call_is_ending():
+                # Speech arriving while this runs still joins the held text, answered with it.
+                is_voicemail = await self.voicemail_handler.check_now(
+                    judged, self._held_welcome_meta or {}, WELCOME_SPEECH_VOICEMAIL_WAIT_S
+                )
+        finally:
+            self._collecting_welcome_speech = False  # never left on, or every later turn would be held
+        held, self.transcriber_message = self.transcriber_message, ""
+        if not held or is_voicemail or self.__call_is_ending():
+            return
+        logger.info(f"Answering speech held over the welcome: {safe_log_text(held)}")
+        try:
+            # Words that arrived during the check were not judged; the turn's own background check covers them.
+            await self.__send_first_message(held, voicemail_checked=held == judged)
+        except Exception as e:
+            # This task has no done-callback; unlogged, the caller would just get silence.
+            logger.error(f"Answering speech held over the welcome failed: {e}", exc_info=True)
 
     """
     When the welcome message is playing we accumulate the transcript in the self.transcriber_message variable and once 
@@ -9571,11 +9654,11 @@ class TaskManager(BaseManager):
                 self.first_message_passing_time = time.time()
                 if self.__opening_node_ends_call():
                     logger.info(f"Opening node {self.opening_node.get('id')!r} ends the call after its message")
+                    # A barge-in that cancels the closing line is a fresh turn, not one more piece of held speech.
+                    self._collecting_welcome_speech = False
                     await self.__hang_up_after_reply()
-                elif len(self.transcriber_message):
-                    logger.info(f"Sending the accumulated transcribed message - {self.transcriber_message}")
-                    await self.__send_first_message(self.transcriber_message)
-                    self.transcriber_message = ""
+                elif self.answer_speech_over_welcome:
+                    await self.__answer_speech_over_welcome()
                 break
 
             await asyncio.sleep(0.1)

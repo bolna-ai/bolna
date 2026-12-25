@@ -131,11 +131,29 @@ async def test_turn_dropped_while_the_welcome_plays_takes_its_detector_copy():
     pool = MagicMock(spec=TranscriberPool)
     pool.take_lid_transcript.side_effect = lid.take_turn_transcript
     tm = TaskManager.__new__(TaskManager)
+    tm.answer_speech_over_welcome = False
     tm.tools = {"input": MagicMock(**{"welcome_message_played.return_value": False}), "transcriber": pool}
     tm._trigger_voicemail_check = MagicMock()
     tm._retire_dropped_response = MagicMock()
     await TaskManager._handle_transcriber_output(tm, "llm", "ஹலோ.", {"sequence_id": 1, "turn_id": 1})
     tm._retire_dropped_response.assert_called_once_with({"sequence_id": 1, "turn_id": 1}, "welcome_still_playing")
+    assert lid.buffer_age_seconds() is None
+
+
+async def test_turn_held_while_the_welcome_plays_takes_its_detector_copy():
+    # Answered once the welcome ends, it reaches the judge through that turn, never alone.
+    lid = LIDBackend(on_language=None, config={})
+    lid._accumulate("Hello", "en", 0.736, 0.901)
+    pool = MagicMock(spec=TranscriberPool)
+    pool.take_lid_transcript.side_effect = lid.take_turn_transcript
+    tm = TaskManager.__new__(TaskManager)
+    tm.answer_speech_over_welcome = True
+    tm._hold_welcome_speech = MagicMock()
+    tm._trigger_voicemail_check = MagicMock()
+    tm.tools = {"input": MagicMock(**{"welcome_message_played.return_value": False}), "transcriber": pool}
+    tm._retire_dropped_response = MagicMock()
+    await TaskManager._handle_transcriber_output(tm, "llm", "ஹலோ.", {"sequence_id": 1, "turn_id": 1})
+    tm._hold_welcome_speech.assert_called_once()
     assert lid.buffer_age_seconds() is None
 
 
@@ -146,6 +164,7 @@ async def test_pre_welcome_turn_dropped_after_the_welcome_takes_its_detector_cop
     pool = MagicMock(spec=TranscriberPool)
     pool.take_lid_transcript.side_effect = lid.take_turn_transcript
     tm = TaskManager.__new__(TaskManager)
+    tm.answer_speech_over_welcome = False
     tm.tools = {"input": MagicMock(**{"welcome_message_played.return_value": True}), "transcriber": pool}
     tm._speech_started_before_welcome = True
     tm._retire_dropped_response = MagicMock()
