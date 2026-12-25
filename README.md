@@ -262,6 +262,7 @@ These are the current supported ASRs Providers:
 | Provider | Environment variable to be added in `.env` |
 | --- | --- |
 | Deepgram | `DEEPGRAM_AUTH_TOKEN` |
+| Google Cloud Speech-to-Text | `GOOGLE_APPLICATION_CREDENTIALS` (or any other [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials)) |
 | Zoom Scribe Live | `ZOOM_AI_API_KEY` |
 | Bolna (self-hosted, OpenAI Realtime transcription protocol) | `REALTIME_TRANSCRIBER_URL` (`{model}` is replaced by the model), `REALTIME_TRANSCRIBER_KEY` |
 
@@ -299,6 +300,22 @@ to `api.zoom.us`. Each connection uses a fresh `x-zm-trackingid` of the form
 `zoom_ai_community_bolna_<UUID>`. Bolna logs this ID for support.
 When audio stops arriving, Bolna sends 100 ms of silence every five seconds to keep the session open.
 This silence counts towards sent audio duration. It does not extend the 120-minute session limit.
+
+### Google Cloud Speech-to-Text
+
+```json
+{
+  "provider": "google",
+  "model": "latest_long",
+  "language": "en-US",
+  "stream": true,
+  "keywords": "Bolna:5, Project Atlas"
+}
+```
+
+| Setting | Behavior |
+| --- | --- |
+| `keywords` | Comma-separated phrases go to Google as phrase hints. A weight, as in `Bolna:5`, becomes the phrase's boost. A phrase weighted zero or below is left out, because Google cannot suppress a phrase. So is a phrase longer than 100 characters, and Bolna stops at 5,000 phrases or 100,000 characters in all. |
 
 </details>
 &nbsp;<br>

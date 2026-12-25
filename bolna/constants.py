@@ -71,6 +71,11 @@ SARVAM_END_SPEECH_DELAY_MS = 120
 # Beyond this a phrase list costs Azure accuracy and latency rather than buying either.
 AZURE_MAX_PHRASES = 2000
 
+# Google Cloud Speech-to-Text's speech adaptation limits for one request.
+GOOGLE_MAX_PHRASES = 5000
+GOOGLE_MAX_PHRASE_CHARACTERS = 100
+GOOGLE_MAX_TOTAL_PHRASE_CHARACTERS = 100000
+
 # Anything outside this set rejects the session.
 ASSEMBLYAI_SUPPORTED_LANGUAGES = {
     "af",
