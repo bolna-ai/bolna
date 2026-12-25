@@ -49,6 +49,7 @@ from bolna.constants import (
     REDELIVERED_TRANSCRIPT_WINDOW_MS,
     REGEN_SETTLE_EXCLUDED_TRANSCRIBERS,
     NON_EVIDENCE_MARK_TYPES,
+    SONIOX_ENDPOINT_FIELDS,
     SWITCH_LANGUAGE_TOOL_DEFINITION,
     END_CALL_FUNCTION_PREFIX,
     TRANSFER_CALL_FUNCTION_PREFIX,
@@ -2254,6 +2255,9 @@ class TaskManager(BaseManager):
                         "telephony_provider": provider,
                         "labels": list(transcribers.keys()),
                         "soniox_regions": self.kwargs.get("soniox_regions"),
+                        "soniox_endpoint_settings": {
+                            field: multilingual.get(active_label, {}).get(field) for field in SONIOX_ENDPOINT_FIELDS
+                        },
                     }
                     switch_enabled = self.__language_switch_enabled()
                     legacy_lid_heuristic = not switch_enabled and not locked

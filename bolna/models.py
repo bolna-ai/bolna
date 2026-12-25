@@ -61,6 +61,7 @@ from .constants import (
     SARVAM_LOUDNESS_MIN,
     SMALLEST_TTS_SPEED_MAX,
     SMALLEST_TTS_SPEED_MIN,
+    SONIOX_ENDPOINT_FIELDS,
     TTS_AUDIO_SETTINGS,
     TTS_CONTROL_MODEL_PREFIXES,
     TTS_CONTROL_MODELS,
@@ -466,6 +467,10 @@ class Transcriber(BaseModel):
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
     bolna_config: Optional[BolnaTranscriberConfig] = None
     zoom_scribe_config: Optional[ZoomScribeConfig] = None
+    # Soniox end-of-turn tuning; an unset field keeps Soniox's default.
+    endpoint_delay_ms: Optional[int] = Field(default=None, ge=500, le=3000)
+    endpoint_sensitivity: Optional[float] = Field(default=None, ge=-1, le=1)
+    endpoint_latency_level: Optional[int] = Field(default=None, ge=0, le=3)
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
 
@@ -516,6 +521,12 @@ class Transcriber(BaseModel):
                         leg.update(config.model_dump(exclude_unset=True))
                     except ValidationError as e:
                         problems.extend(f"{path}: {err['msg']}" for err in e.errors())
+                endpoint_settings = {k: leg[k] for k in SONIOX_ENDPOINT_FIELDS if leg.get(k) is not None}
+                if endpoint_settings:
+                    try:
+                        leg.update(Transcriber.model_validate(endpoint_settings).model_dump(exclude_unset=True))
+                    except ValidationError as e:
+                        problems += [".".join([path, *map(str, err["loc"])]) + f": {err['msg']}" for err in e.errors()]
                 if leg.get("bolna_config") is not None:
                     try:
                         # Kept as validated, so a numeric string reaches the server as a number.

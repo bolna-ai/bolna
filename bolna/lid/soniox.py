@@ -46,6 +46,8 @@ class SonioxLID(LIDBackend):
             self._input_sr = int(config.get("sampling_rate", 16000))
         self.set_input_audio_format(self._audio_format, self._input_sr)
         self.language_hints = self.hints_for(config.get("labels"))
+        # The transcriber's end-of-turn settings: a slower detector would miss the turn it decides on.
+        self.endpoint_settings = config.get("soniox_endpoint_settings") or {}
         self._pending = self._empty_pending()
         # Soniox's latest message still held unconfirmed words: the caller is mid-utterance.
         self.hearing_speech = False
@@ -71,6 +73,9 @@ class SonioxLID(LIDBackend):
             self._audio_format,
             self._input_sr,
             language_hints=self.language_hints,
+            max_endpoint_delay_ms=self.endpoint_settings.get("endpoint_delay_ms"),
+            endpoint_sensitivity=self.endpoint_settings.get("endpoint_sensitivity"),
+            endpoint_latency_adjustment_level=self.endpoint_settings.get("endpoint_latency_level"),
         )
 
     def _flush_pending_segment(self):
