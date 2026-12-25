@@ -81,7 +81,6 @@ def _make_tm(mode, *, has_transfer, provider="trunk"):
     tm.check_if_user_online = True
     tm.check_user_online_message_config = "Hey, are you still there?"
     tm.language = "en"
-    tm.should_record = False
     tm.conversation_history = MagicMock()
     tm.tools = {
         "input": MagicMock(is_audio_being_played_to_user=MagicMock(return_value=False)),

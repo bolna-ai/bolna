@@ -97,7 +97,6 @@ def _make_tm(output):
     tm.response_in_pipeline = False
     tm._synthesis_awaiting_first_audio = False
     tm.sampling_rate = 8000
-    tm.should_record = False
     return tm
 
 

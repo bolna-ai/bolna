@@ -38,7 +38,6 @@ class DefaultInputHandler:
         mark_event_meta_data=None,
         queue=None,
         turn_based_conversation=False,
-        conversation_recording=None,
         is_welcome_message_played=False,
         observable_variables=None,
     ):
@@ -53,7 +52,6 @@ class DefaultInputHandler:
         self.stream_sid_ready.set()
         self.turn_based_conversation = turn_based_conversation
         self.queue = queue
-        self.conversation_recording = conversation_recording
         self.is_welcome_message_played = is_welcome_message_played
         self.welcome_message_played_ts = None
         # This variable stores the response which has been heard by the user
@@ -305,11 +303,6 @@ class DefaultInputHandler:
         ws_data_packet = create_ws_data_packet(
             data=data, meta_info={"io": "default", "type": "audio", "sequence": self.input_types["audio"]}
         )
-        if self.conversation_recording:
-            if self.conversation_recording["metadata"]["started"] == 0:
-                self.conversation_recording["metadata"]["started"] = time.time()
-            self.conversation_recording["input"]["data"] += data
-
         self.queues["transcriber"].put_nowait(ws_data_packet)
 
     async def _refuse_text(self, text):

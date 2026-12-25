@@ -48,8 +48,6 @@ import audioop
 logger = configure_logger(__name__)
 load_dotenv()
 BUCKET_NAME = os.getenv("BUCKET_NAME")
-RECORDING_BUCKET_NAME = os.getenv("RECORDING_BUCKET_NAME")
-RECORDING_BUCKET_URL = os.getenv("RECORDING_BUCKET_URL")
 # Requests one process may have open to S3 at once, shared by every call it serves.
 S3_MAX_CONNECTIONS = 50
 # Each event loop's S3 client, as a future so concurrent first uses share one.
@@ -1197,74 +1195,6 @@ async def write_request_logs(message, run_id):
             await log_file.write(header + log_string)
         else:
             await log_file.write(log_string)
-
-
-async def save_audio_file_to_s3(conversation_recording, sampling_rate=24000, assistant_id=None, run_id=None):
-    last_frame_end_time = conversation_recording["output"][0]["start_time"]
-    logger.info(f"LENGTH OF OUTPUT AUDIO {len(conversation_recording['output'])}")
-    initial_gap = (last_frame_end_time - conversation_recording["metadata"]["started"]) * 1000
-    logger.info(f"Initial gap {initial_gap}")
-    combined_audio = AudioSegment.silent(duration=initial_gap, frame_rate=sampling_rate)
-    for i, frame in enumerate(conversation_recording["output"]):
-        frame_start_time = frame["start_time"]
-        logger.info(
-            f"Processing frame {i}, fram start time = {last_frame_end_time}, frame start time= {frame_start_time}"
-        )
-        if last_frame_end_time < frame_start_time:
-            gap_duration_samples = frame_start_time - last_frame_end_time
-            silence = AudioSegment.silent(duration=gap_duration_samples * 1000, frame_rate=sampling_rate)
-            combined_audio += silence
-        last_frame_end_time = frame_start_time + frame["duration"]
-        frame_as = AudioSegment.from_file(io.BytesIO(frame["data"]), format="wav")
-        combined_audio += frame_as
-
-    webm_segment = AudioSegment.from_file(io.BytesIO(conversation_recording["input"]["data"]))
-    wav_bytes = io.BytesIO()
-    webm_segment.export(wav_bytes, format="wav")
-    wav_bytes.seek(0)  # Reset the pointer to the start
-    waveform, sample_rate = torchaudio.load(wav_bytes)
-    resampler = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=sampling_rate)
-    downsampled_waveform = resampler(waveform)
-    torchaudio_wavio = io.BytesIO()
-    torchaudio.save(torchaudio_wavio, downsampled_waveform, sampling_rate, format="wav")
-    audio_segment_bytes = io.BytesIO()
-    combined_audio.export(audio_segment_bytes, format="wav")
-    audio_segment_bytes.seek(0)
-    waveform_audio_segment, sample_rate = torchaudio.load(audio_segment_bytes)
-
-    if waveform_audio_segment.shape[0] > 1:
-        waveform_audio_segment = waveform_audio_segment[:1, :]
-
-    # Adjust shapes to be [1, N] if not already
-    downsampled_waveform = (
-        downsampled_waveform.unsqueeze(0) if downsampled_waveform.dim() == 1 else downsampled_waveform
-    )
-    waveform_audio_segment = (
-        waveform_audio_segment.unsqueeze(0) if waveform_audio_segment.dim() == 1 else waveform_audio_segment
-    )
-
-    # Ensure both waveforms have the same length
-    max_length = max(downsampled_waveform.size(1), waveform_audio_segment.size(1))
-    downsampled_waveform_padded = torch.nn.functional.pad(
-        downsampled_waveform, (0, max_length - downsampled_waveform.size(1))
-    )
-    waveform_audio_segment_padded = torch.nn.functional.pad(
-        waveform_audio_segment, (0, max_length - waveform_audio_segment.size(1))
-    )
-    stereo_waveform = torch.cat((downsampled_waveform_padded, waveform_audio_segment_padded), 0)
-
-    # Verify the stereo waveform shape is [2, M]
-    assert stereo_waveform.shape[0] == 2, "Stereo waveform should have 2 channels."
-    key = f"{assistant_id + run_id}.wav"
-
-    audio_buffer = io.BytesIO()
-    torchaudio.save(audio_buffer, stereo_waveform, 24000, format="wav")
-    audio_buffer.seek(0)
-
-    logger.info(f"Storing in {RECORDING_BUCKET_URL}{key}")
-    await store_file(bucket_name=RECORDING_BUCKET_NAME, file_key=key, file_data=audio_buffer, content_type="wav")
-
-    return f"{RECORDING_BUCKET_URL}{key}"
 
 
 def list_number_of_wav_files_in_directory(directory):
