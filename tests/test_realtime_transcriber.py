@@ -410,3 +410,87 @@ def test_the_stuck_turn_timeout_grows_with_a_longer_end_of_turn_silence():
     assert _transcriber(bolna_config={"silence_duration_ms": 700}).stuck_turn_s == pytest.approx(4.2)
     # A shorter wait never shortens it below what the default wait gets.
     assert _transcriber(bolna_config={"silence_duration_ms": 200}).stuck_turn_s == 4.0
+
+
+class _ScriptedWS:
+    def __init__(self, recv_fn):
+        self._recv_fn = recv_fn
+        self.closed = False
+
+    async def send(self, payload):
+        pass
+
+    async def recv(self):
+        return await self._recv_fn()
+
+    async def close(self):
+        self.closed = True
+
+
+async def test_connect_closes_socket_on_malformed_session_frame(monkeypatch):
+    monkeypatch.setenv("REALTIME_TRANSCRIBER_URL", "wss://asr.example/{model}")
+
+    async def bad_json():
+        return "not-json"
+
+    ws = _ScriptedWS(bad_json)
+
+    async def fake_connect(*args, **kwargs):
+        return ws
+
+    monkeypatch.setattr("bolna.transcriber.realtime_transcriber.websockets.connect", fake_connect)
+    t = _transcriber()
+
+    with pytest.raises(json.JSONDecodeError):
+        await t.connect()
+
+    assert ws.closed
+
+
+async def test_connect_closes_socket_when_validate_session_raises_value_error(monkeypatch):
+    monkeypatch.setenv("REALTIME_TRANSCRIBER_URL", "wss://asr.example/{model}")
+
+    async def ready_frame():
+        return json.dumps({"type": "session.updated"})
+
+    ws = _ScriptedWS(ready_frame)
+
+    async def fake_connect(*args, **kwargs):
+        return ws
+
+    def reject(event):
+        raise ValueError("unexpected session config")
+
+    monkeypatch.setattr("bolna.transcriber.realtime_transcriber.websockets.connect", fake_connect)
+    t = _transcriber()
+    t.validate_session = reject
+
+    with pytest.raises(ValueError, match="unexpected session config"):
+        await t.connect()
+
+    assert ws.closed
+
+
+async def test_connect_closes_socket_when_cancelled(monkeypatch):
+    monkeypatch.setenv("REALTIME_TRANSCRIBER_URL", "wss://asr.example/{model}")
+    entered = asyncio.Event()
+
+    async def hang():
+        entered.set()
+        await asyncio.Event().wait()
+
+    ws = _ScriptedWS(hang)
+
+    async def fake_connect(*args, **kwargs):
+        return ws
+
+    monkeypatch.setattr("bolna.transcriber.realtime_transcriber.websockets.connect", fake_connect)
+    t = _transcriber()
+
+    task = asyncio.create_task(t.connect())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert ws.closed
