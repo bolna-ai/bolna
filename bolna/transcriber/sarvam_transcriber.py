@@ -87,6 +87,8 @@ class SarvamTranscriber(BaseTranscriber):
         self.connection_time = None
         self.audio_frame_duration = 0.0
         self.audio_cursor = 0.0
+        # Carried between packets: starting afresh on each one drops the sample that joins it to the last.
+        self._resample_state = None
 
         self.final_transcript = ""
         self.websocket_connection = None
@@ -237,7 +239,9 @@ class SarvamTranscriber(BaseTranscriber):
             try:
                 current_rate = getattr(self, "input_sampling_rate", self.sampling_rate)
                 if current_rate != self.sampling_rate:
-                    audio_bytes, _ = audioop.ratecv(audio_bytes, 2, 1, current_rate, self.sampling_rate, None)
+                    audio_bytes, self._resample_state = audioop.ratecv(
+                        audio_bytes, 2, 1, current_rate, self.sampling_rate, self._resample_state
+                    )
             except Exception:
                 audio_bytes = self.normalize_to_16k(audio_bytes, current_rate)
 
@@ -655,6 +659,7 @@ class SarvamTranscriber(BaseTranscriber):
 
     async def transcribe(self):
         self.reset_billed_audio()
+        self._resample_state = None
         try:
             start_time = time.perf_counter()
             try:
