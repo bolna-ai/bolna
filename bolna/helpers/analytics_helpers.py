@@ -112,19 +112,15 @@ def update_historical_values(
         else:
             arr[-1] = round((arr[-1] * multiplier + current_run_val) / (multiplier + 1), 5)
     else:
-        days_missed = int(difference_in_minutes // interval_minutes) - 1
-        if days_missed > 0:
-            arr = arr[-min(len(arr), days_missed) :] + [0] * min(len(arr), days_missed)
-        if len(arr) < 5:
-            arr.append(current_run_val)
-        else:
-            arr.pop(0)
-            arr.append(current_run_val)
+        days_missed = min(int(difference_in_minutes // interval_minutes) - 1, 4)
+        arr = (arr + [0] * days_missed + [current_run_val])[-5:]
 
     return arr
 
 
 def update_historical_spread(current_high_level_assistant_analytics_data, run_details):
+    counts = current_high_level_assistant_analytics_data["historical_spread"]["number_of_conversations_in_past_5_days"]
+    previous_count = counts[-1] if counts else 0
     current_high_level_assistant_analytics_data["historical_spread"]["number_of_conversations_in_past_5_days"] = (
         update_historical_values(
             current_high_level_assistant_analytics_data["historical_spread"]["number_of_conversations_in_past_5_days"],
@@ -146,9 +142,7 @@ def update_historical_spread(current_high_level_assistant_analytics_data, run_de
             run_details["conversation_time"],
             current_high_level_assistant_analytics_data["last_updated_at"],
             should_increment=False,
-            multiplier=current_high_level_assistant_analytics_data["historical_spread"][
-                "number_of_conversations_in_past_5_days"
-            ][-1],
+            multiplier=previous_count,
         )
     )
 
