@@ -235,6 +235,8 @@ GPT5_4_MODEL_PREFIX = "gpt-5.4"
 GPT5_5_MODEL_PREFIX = "gpt-5.5"
 GPT5_6_MODEL_PREFIX = "gpt-5.6"
 GPT6_MODEL_PREFIX = "gpt-6"
+# More tokens than any single LLM response reports.
+MAX_RESPONSE_TOKENS = 10_000_000
 # Families that fix temperature at 1, take max_completion_tokens rather than max_tokens,
 # reject stop, and carry a reasoning_effort.
 REASONING_MODEL_PREFIXES = (GPT5_MODEL_PREFIX, GPT6_MODEL_PREFIX)
