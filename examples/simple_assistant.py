@@ -5,7 +5,6 @@ from bolna.models import (
     Synthesizer,
     ElevenLabsConfig,
     LlmAgent,
-    SimpleLlmAgent,
 )
 
 
@@ -19,11 +18,11 @@ async def main():
     llm_agent = LlmAgent(
         agent_type="simple_llm_agent",
         agent_flow_type="streaming",
-        llm_config=SimpleLlmAgent(
-            provider="openai",
-            model="gpt-4o-mini",
-            temperature=0.3,
-        ),
+        llm_config={
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "temperature": 0.3,
+        },
     )
 
     # Configure audio output (TTS)
