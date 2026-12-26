@@ -153,21 +153,39 @@ class GeminiLiveS2S(BaseS2SProvider):
     async def _open_session(self) -> None:
         url = f"{GEMINI_LIVE_URL}?key={self.api_key}"
         started = time.time()
-        self._ws = await websockets.connect(url, max_size=None)
-        # Transcript offsets count from the start of this session's audio.
-        self.reset_audio_frame_state()
-        # A new session has no answer under way, and an interrupted one never sends its turnComplete.
-        self.model_answering = False
-        self._reply_requested = False
-        logger.debug(f"Gemini Live socket open in {round((time.time() - started) * 1000)}ms")
-        await self._send({"setup": self._build_setup()})
+        ws = await websockets.connect(url, max_size=None)
+        self._ws = ws
+        try:
+            # Transcript offsets count from the start of this session's audio.
+            self.reset_audio_frame_state()
+            # A new session has no answer under way, and an interrupted one never sends its turnComplete.
+            self.model_answering = False
+            self._reply_requested = False
+            logger.debug(f"Gemini Live socket open in {round((time.time() - started) * 1000)}ms")
+            await self._send({"setup": self._build_setup()})
 
-        # Gemini requires setupComplete before any other client message.
-        raw = await asyncio.wait_for(self._ws.recv(), timeout=10)
-        message = json.loads(raw)
-        if "setupComplete" not in message:
-            error = message.get("error", {})
-            raise ConnectionError(f"Gemini Live setup failed: {error.get('message', json.dumps(message)[:200])}")
+            # Gemini requires setupComplete before any other client message.
+            raw = await asyncio.wait_for(ws.recv(), timeout=10)
+            message = json.loads(raw)
+            if "setupComplete" not in message:
+                error = message.get("error", {})
+                raise ConnectionError(f"Gemini Live setup failed: {error.get('message', json.dumps(message)[:200])}")
+        except BaseException:
+            if self._ws is ws:
+                self._ws = None
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            raise
+        if self._closed:
+            if self._ws is ws:
+                self._ws = None
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            return
         logger.debug(f"Gemini Live setup acknowledged in {round((time.time() - started) * 1000)}ms")
 
     def _build_setup(self) -> dict:
@@ -318,6 +336,8 @@ class GeminiLiveS2S(BaseS2SProvider):
         return self.enable_session_resumption and bool(self._resumption_handle) and not self._closed
 
     async def _resume_session(self) -> None:
+        if self._closed:
+            return
         self._reconnecting = True
         try:
             if self._ws:
@@ -325,7 +345,10 @@ class GeminiLiveS2S(BaseS2SProvider):
                     await self._ws.close()
                 except Exception:
                     pass
+                self._ws = None
             await self._open_session()
+            if self._closed:
+                return
             logger.info("Gemini Live session resumed")
             # Pending calls are not carried into a resumed session, so the caller is heard again.
             self._pending_tool_calls.clear()
