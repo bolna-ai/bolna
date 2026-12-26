@@ -72,15 +72,9 @@ def update_extraction_details(current_high_level_assistant_analytics_data, run_d
     if "extracted_data" not in run_details or not run_details["extracted_data"]:
         return None
     extraction_data = run_details["extracted_data"]
-    for index, key in enumerate(extraction_data.keys()):
-        if key not in current_high_level_assistant_analytics_data["extraction_details"]:
-            logger.info(
-                f"current_high_level_assistant_analytics_data['extraction_details'] {current_high_level_assistant_analytics_data['extraction_details']} extraction_data[key] {extraction_data[key]}"
-            )
-            current_high_level_assistant_analytics_data["extraction_details"][key] = {extraction_data[key]: 0}
-        elif extraction_data[key] not in current_high_level_assistant_analytics_data["extraction_details"]:
-            current_high_level_assistant_analytics_data["extraction_details"][key] = {extraction_data[key]: 0}
-        current_high_level_assistant_analytics_data["extraction_details"][key][extraction_data[key]] += 1
+    for key, value in extraction_data.items():
+        counts = current_high_level_assistant_analytics_data["extraction_details"].setdefault(key, {})
+        counts[value] = counts.get(value, 0) + 1
     return current_high_level_assistant_analytics_data
 
 
