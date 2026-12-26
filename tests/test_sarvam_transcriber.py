@@ -154,3 +154,43 @@ async def test_rest_legacy_saaras_translates_as_v4(monkeypatch):
 
     assert form.fields["model"] == "saaras:v4"
     assert form.fields["mode"] == "translate"
+
+
+async def test_non_streaming_defers_http_session_until_request():
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def handle_stt(request):
+        return web.json_response({"transcript": "namaste"})
+
+    app = web.Application()
+    app.router.add_post("/speech-to-text", handle_stt)
+
+    t = SarvamTranscriber(
+        telephony_provider="twilio",
+        model="saaras:v4",
+        language="hi-IN",
+        stream=False,
+        transcriber_key="test-key",
+    )
+    assert t.session is None
+
+    async with TestServer(app) as server:
+        t.api_url = str(server.make_url("/speech-to-text"))
+        packet = await t._get_http_transcription(b"\xff" * 320)
+        assert packet["data"] == "namaste"
+        assert isinstance(t.session, aiohttp.ClientSession)
+        assert not t.session.closed
+        await t.cleanup()
+        assert t.session.closed
+
+
+def test_non_streaming_sync_init_has_no_running_loop_error():
+    t = SarvamTranscriber(
+        telephony_provider="twilio",
+        model="saaras:v4",
+        language="hi-IN",
+        stream=False,
+        transcriber_key="test-key",
+    )
+    assert t.session is None
