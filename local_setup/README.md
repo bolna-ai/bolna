@@ -1,12 +1,13 @@
 ## Local docker setup
 
-A basic local setup includes usage of [Twilio](local_setup/telephony_server/twilio_api_server.py) or [Plivo](local_setup/telephony_server/plivo_api_server.py) for telephony. We have dockerized the setup in `local_setup/`. One will need to populate an environment `.env` file from `.env.sample`.
+A basic local setup includes usage of [Twilio](telephony_server/twilio_api_server.py), [Plivo](telephony_server/plivo_api_server.py) or [Vonage](telephony_server/vonage_api_server.py) for telephony. We have dockerized the setup in `local_setup/`. One will need to populate an environment `.env` file from `.env.sample`.
 
 The setup consists of four containers:
 
 1. Telephony web server:
    * Choosing Twilio: for initiating the calls one will need to set up a [Twilio account](https://www.twilio.com/docs/usage/tutorials/how-to-use-your-free-trial-account)
    * Choosing Plivo: for initiating the calls one will need to set up a [Plivo account](https://www.plivo.com/)
+   * Choosing Vonage: for initiating the calls one will need to create a [Vonage application](https://dashboard.vonage.com/applications) with Voice enabled, link a number to it, and enable the `vonage-app` tunnel in `ngrok-config.yml`
 2. Bolna server: for creating and handling agents 
 3. `ngrok`: for tunneling. One will need to add the `authtoken` to `ngrok-config.yml`
 4. `redis`: for persisting agents & prompt data
@@ -69,6 +70,8 @@ To run specific services only:
 docker compose up -d bolna-app twilio-app
 # or
 docker compose up -d bolna-app plivo-app
+# or
+docker compose up -d bolna-app vonage-app
 ```
 
 Once the docker containers are up, you can now start to create your agents and instruct them to initiate calls.

@@ -57,7 +57,7 @@ graph LR;
 ```
 
 ## Supported providers and models
-1. Initiating a phone call using telephony providers like `Twilio`, `Plivo`, `Exotel` (coming soon), `Vonage` (coming soon) etc.
+1. Initiating a phone call using telephony providers like `Twilio`, `Plivo`, `Vonage`, `Exotel` (coming soon) etc.
 2. Transcribing the conversations using `Deepgram`, `Azure` etc.
 3. Using LLMs like `OpenAI`, `DeepSeek`, `Llama`, `Cohere`, `Mistral`,  etc to handle conversations
 4. Synthesizing LLM responses back to telephony using `AWS Polly`, `ElevenLabs`, `Deepgram`, `OpenAI`, `Azure`, `Cartesia`, `Smallest`, `Maya`, `Kalpa` etc.
@@ -67,13 +67,14 @@ Refer to the [docs](https://docs.bolna.ai/providers) for a deepdive into all sup
 
 
 ## Local example setup [will be moved to a different repository]
-A basic local setup includes usage of [Twilio](local_setup/telephony_server/twilio_api_server.py) or [Plivo](local_setup/telephony_server/plivo_api_server.py) for telephony. We have dockerized the setup in `local_setup/`. One will need to populate an environment `.env` file from `.env.sample`.
+A basic local setup includes usage of [Twilio](local_setup/telephony_server/twilio_api_server.py), [Plivo](local_setup/telephony_server/plivo_api_server.py) or [Vonage](local_setup/telephony_server/vonage_api_server.py) for telephony. We have dockerized the setup in `local_setup/`. One will need to populate an environment `.env` file from `.env.sample`.
 
 The setup consists of four containers:
 
 1. Telephony web server:
    * Choosing Twilio: for initiating the calls one will need to set up a [Twilio account](https://www.twilio.com/docs/usage/tutorials/how-to-use-your-free-trial-account)
    * Choosing Plivo: for initiating the calls one will need to set up a [Plivo account](https://www.plivo.com/)
+   * Choosing Vonage: for initiating the calls one will need to create a [Vonage application](https://dashboard.vonage.com/applications) with Voice enabled, link a number to it, and enable the `vonage-app` tunnel in `ngrok-config.yml`
 2. Bolna server: for creating and handling agents 
 3. `ngrok`: for tunneling. One will need to add the `authtoken` to `ngrok-config.yml`
 4. `redis`: for persisting agents & prompt data
@@ -117,6 +118,8 @@ To run specific services only:
 docker compose up -d bolna-app twilio-app
 # or
 docker compose up -d bolna-app plivo-app
+# or
+docker compose up -d bolna-app vonage-app
 ```
 
 Once the docker containers are up, you can now start to create your agents and instruct them to initiate calls.
@@ -352,6 +355,9 @@ These are the current supported Telephony Providers:
 |----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Twilio   | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`|
 | Plivo    | `PLIVO_AUTH_ID`, `PLIVO_AUTH_TOKEN`, `PLIVO_PHONE_NUMBER`|
+| Vonage   | `VONAGE_APPLICATION_ID`, `VONAGE_PRIVATE_KEY`, `VONAGE_PHONE_NUMBER`|
+
+A Vonage call reaches the agent through an NCCO `connect` action. If you write your own, the WebSocket endpoint needs `"content-type": "audio/l16;rate=8000"`, and `"headers": {"uuid": ...}` with the answer webhook's `uuid`, which is how the agent learns the call's id. See [vonage_api_server.py](local_setup/telephony_server/vonage_api_server.py).
 
 </details>
 
@@ -366,7 +372,7 @@ Though the repository is completely open source, you can connect with us if inte
 <a href="https://calendly.com/bolna/30min"><img alt="Schedule a meeting" src="https://cdn.cookielaw.org/logos/122ecfc3-4694-42f1-863f-2db42d1b1e68/0bcbbcf4-9b83-4684-ba59-bc913c0d5905/c21bea90-f4f1-43d1-8118-8938bbb27a9d/logo.png" /></a>
 
 ## Extending with other Telephony Providers
-In case you wish to extend and add some other Telephony like Vonage, Telnyx, etc. following the guidelines below:
+In case you wish to extend and add some other Telephony like Telnyx, etc. following the guidelines below:
 1. Make sure bi-directional streaming is supported by the Telephony provider
 2. Add the telephony-specific input handler file in [input_handlers/telephony_providers](https://github.com/bolna-ai/bolna/tree/master/bolna/input_handlers/telephony_providers) writing custom functions extending from the [telephony.py](https://github.com/bolna-ai/bolna/blob/master/bolna/input_handlers/telephony.py) class
    1. This file will mainly contain how different types of event packets are being ingested from the telephony provider
