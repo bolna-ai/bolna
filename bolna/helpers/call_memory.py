@@ -29,8 +29,14 @@ def _parse(variable: dict, raw):
             return None
         if isinstance(raw, int):
             return raw
+        if isinstance(raw, str):
+            raw = raw.replace(",", "")
+            try:
+                return int(raw)
+            except ValueError:
+                pass
         try:
-            number = float(raw.replace(",", "")) if isinstance(raw, str) else float(raw)
+            number = float(raw)
         except (TypeError, ValueError, OverflowError):
             return None
         if not math.isfinite(number):
