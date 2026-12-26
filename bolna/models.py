@@ -468,6 +468,9 @@ class Transcriber(BaseModel):
     zoom_scribe_config: Optional[ZoomScribeConfig] = None
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
+    # OpenAI realtime client-side VAD: RMS gate on resampled 24 kHz PCM16.
+    # Lower = more sensitive (soft speech); raise for noisy Twilio/mulaw lines.
+    speech_rms_threshold: Optional[int] = None
 
     @model_validator(mode="before")
     @classmethod
