@@ -18,7 +18,7 @@ from bolna.helpers.utils import (
 logger = configure_logger(__name__)
 
 # Stored clip bytes a worker process keeps across calls, least recently played evicted first.
-CLIP_MEMORY_BYTES = 32 * 1024 * 1024
+CLIP_MEMORY_BYTES = 64 * 1024 * 1024
 # Reply clip loads kept to judge whether waiting for one pays off.
 RECENT_LOADS = 20
 # Spoken length per character outside which a render is a bad take, not a clip worth storing.
