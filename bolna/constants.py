@@ -186,6 +186,11 @@ S2S_TURN_CLOSE_MAX_WAIT_S = 15.0
 # stream), so five minutes covers any lag with room to spare while the map stays bounded for a long call.
 S2S_AUDIO_FRAMES_KEPT_S = 300.0
 
+# Google ends a streaming recognition at 5 minutes (docs.cloud.google.com/speech-to-text/docs/quotas). Past the first
+# age its stream is renewed at the caller's next pause; at the second, mid-sentence if need be.
+GOOGLE_STREAM_RENEW_AFTER_S = 240
+GOOGLE_STREAM_MAX_S = 290
+
 # Soniox real-time STT
 SONIOX_WEBSOCKET_HOST = "stt-rt.soniox.com"
 # Regional real-time hosts; a region's key is read from SONIOX_<REGION>_API_KEY, since keys are region-bound.
