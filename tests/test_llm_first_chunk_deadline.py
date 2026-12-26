@@ -20,6 +20,7 @@ from tests.test_azure_stream_drop_overflow import (
     OVERFLOW_MODEL,
     POOL_MODEL,
     REPLY,
+    ROLE,
     Backend,
     Body,
     azure_llm,
@@ -111,8 +112,13 @@ async def test_a_stream_silent_after_its_headers_is_closed_and_reissued_on_the_s
     assert silent.closed
 
 
-async def test_a_stream_silent_after_the_prompt_filter_chunk_is_closed_and_reissued():
-    silent = SilentBody([PROMPT_FILTER])
+@pytest.mark.parametrize(
+    "preamble",
+    [[PROMPT_FILTER], [PROMPT_FILTER, ROLE, sse({}), sse({"content": " "})]],
+    ids=["filter", "filter-role-empty"],
+)
+async def test_a_stream_silent_after_metadata_is_closed_and_reissued(preamble):
+    silent = SilentBody(preamble)
     pool = Endpoint(silent, Body(HEALTHY))
     meta_info = {"sequence_id": 1}
 
@@ -131,6 +137,34 @@ async def test_a_reply_behind_the_prompt_filter_chunk_is_delivered_whole():
 
     assert words(chunks) == REPLY.split()
     assert len(pool.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        sse({"content": "Hello"}),
+        sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function"}]}),
+        sse({"function_call": {"name": "lookup"}}),
+        sse({"refusal": "I can't help with that."}),
+        sse(finish_reason="content_filter"),
+    ],
+    ids=["text", "tool-call", "legacy-function-call", "refusal", "finish"],
+)
+async def test_chat_stops_reading_at_output_and_replays_the_preamble(output):
+    body = SilentBody([PROMPT_FILTER, ROLE, output])
+    async with Endpoint(body).client() as client:
+        stream = await read_first_chunk(
+            lambda: client.chat.completions.create(model=POOL_MODEL, messages=MSGS, stream=True),
+            DEADLINE_S,
+            chat_chunk_has_output,
+        )
+        try:
+            chunks = aiter(stream)
+            assert not (await anext(chunks)).choices
+            assert (await anext(chunks)).choices[0].delta.role == "assistant"
+            assert chat_chunk_has_output(await anext(chunks))
+        finally:
+            await stream.close()
 
 
 async def test_a_stream_that_drops_before_its_first_chunk_still_overflows():
@@ -243,9 +277,10 @@ async def test_the_reissued_turn_is_not_cut_off_by_the_deadline():
     assert len(pool.requests) == 2
 
 
-async def test_a_turn_cancelled_while_waiting_is_not_reissued():
+@pytest.mark.parametrize("silence", [NO_HEADERS, SilentBody([ROLE])], ids=["before headers", "after role"])
+async def test_a_turn_cancelled_while_waiting_is_not_reissued(silence):
     """Barge-in during the wait cancels the turn; the deadline must not fire a second request after it."""
-    pool = Endpoint(NO_HEADERS, Body(HEALTHY))
+    pool = Endpoint(silence, Body(HEALTHY))
     overflow = Endpoint(Body(HEALTHY))
 
     turn = asyncio.create_task(run_turn(azure_llm(pool, overflow)))
@@ -256,6 +291,8 @@ async def test_a_turn_cancelled_while_waiting_is_not_reissued():
     await asyncio.sleep(DEADLINE_S * 2)
     assert len(pool.requests) == 1
     assert overflow.requests == []
+    if silence != NO_HEADERS:
+        assert silence.closed
 
 
 async def test_an_openai_turn_that_gets_no_response_is_reissued():
@@ -362,8 +399,9 @@ def openai_llm(backend, model="gpt-4.1-mini"):
     return llm
 
 
-async def test_in_a_fallback_chain_a_silent_turn_moves_to_the_next_model():
-    primary_backend, backup_backend = Endpoint(NO_HEADERS), Endpoint(Body(HEALTHY))
+@pytest.mark.parametrize("silence", [NO_HEADERS, SilentBody([ROLE])], ids=["before headers", "after role"])
+async def test_in_a_fallback_chain_a_silent_turn_moves_to_the_next_model(silence):
+    primary_backend, backup_backend = Endpoint(silence), Endpoint(Body(HEALTHY))
     backup = openai_llm(backup_backend, model="gpt-4o-mini")
     chain = FallbackLLM(openai_llm(primary_backend), [FallbackEntry("openai", "gpt-4o-mini", lambda: backup)])
 
@@ -371,6 +409,9 @@ async def test_in_a_fallback_chain_a_silent_turn_moves_to_the_next_model():
 
     assert words(chunks) == REPLY.split()
     assert len(primary_backend.requests) == 1
+    assert len(backup_backend.requests) == 1
+    if silence != NO_HEADERS:
+        assert silence.closed
     assert chain.model == "gpt-4o-mini"
 
 
