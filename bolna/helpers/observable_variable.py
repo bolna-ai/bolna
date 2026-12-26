@@ -9,6 +9,7 @@ class ObservableVariable:
     def __init__(self, value):
         self._value = value
         self._observers = []
+        self._background_tasks: set[asyncio.Task] = set()
 
     def add_observer(self, observer):
         """
@@ -39,7 +40,9 @@ class ObservableVariable:
                 try:
                     # If an event loop is already running, schedule the async observer
                     loop = asyncio.get_running_loop()
-                    loop.create_task(observer(new_value))
+                    task = loop.create_task(observer(new_value))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
                 except RuntimeError:
                     # No running loop; run the async function in a temporary event loop
                     asyncio.run(observer(new_value))
