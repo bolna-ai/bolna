@@ -6,6 +6,7 @@ import time
 import traceback
 import audioop
 from collections import deque
+from contextlib import suppress
 import numpy as np
 from scipy.signal import resample_poly
 from typing import Optional
@@ -216,14 +217,13 @@ class OpenAITranscriber(BaseTranscriber):
         headers = {
             "Authorization": f"Bearer {self.api_key}",
         }
+        ws = None
         try:
             logger.info(f"Attempting to connect to OpenAI Realtime transcription: {url}")
             ws = await asyncio.wait_for(
                 websockets.connect(url, additional_headers=headers, ssl=get_ssl_context(url)),
                 timeout=10.0,
             )
-            self.websocket_connection = ws
-            self.connection_authenticated = True
 
             audio_input_cfg = {
                 "transcription": {
@@ -240,18 +240,25 @@ class OpenAITranscriber(BaseTranscriber):
             }
 
             await ws.send(json.dumps({"type": "session.update", "session": session_cfg}))
+            self.websocket_connection = ws
+            self.connection_authenticated = True
             logger.info(f"Connected to OpenAI Realtime transcription (model={self.model}, language={self.language})")
             return ws
 
-        except asyncio.TimeoutError:
-            raise ConnectionError("Timeout connecting to OpenAI Realtime")
-        except InvalidHandshake as e:
-            err = str(e)
-            if "401" in err or "403" in err:
-                raise ConnectionError(f"OpenAI auth failed: {e}")
-            raise ConnectionError(f"OpenAI handshake failed: {e}")
-        except Exception as e:
-            raise ConnectionError(f"OpenAI connection error: {e}")
+        except BaseException as e:
+            if ws is not None and self.websocket_connection is not ws:
+                with suppress(Exception):
+                    await ws.close()
+            if isinstance(e, asyncio.TimeoutError):
+                raise ConnectionError("Timeout connecting to OpenAI Realtime")
+            if isinstance(e, InvalidHandshake):
+                err = str(e)
+                if "401" in err or "403" in err:
+                    raise ConnectionError(f"OpenAI auth failed: {e}")
+                raise ConnectionError(f"OpenAI handshake failed: {e}")
+            if isinstance(e, Exception):
+                raise ConnectionError(f"OpenAI connection error: {e}")
+            raise
 
     async def send_heartbeat(self, ws: ClientConnection):
         """Send WebSocket pings periodically to keep the connection alive."""
