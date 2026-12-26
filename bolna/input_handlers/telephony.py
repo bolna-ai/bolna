@@ -123,6 +123,7 @@ class TelephonyInputHandler(DefaultInputHandler):
 
     async def _listen(self):
         buffer = []
+        meta_info = {}
         while True:
             try:
                 message = await self.websocket.receive_text()
@@ -181,6 +182,9 @@ class TelephonyInputHandler(DefaultInputHandler):
 
                 elif packet["event"] == "stop":
                     logger.info("call stopping")
+                    if buffer:
+                        await self.ingest_audio(b"".join(buffer), meta_info)
+                        self.message_count = 0
                     self._end_input_stream("default")
                     break
 
