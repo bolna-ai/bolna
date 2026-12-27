@@ -114,6 +114,28 @@ async def test_collection_ends_when_the_block_raises():
     assert utils._usage_rows == {}
 
 
+async def test_a_tool_follow_up_does_not_repeat_the_first_response_usage():
+    """The follow-up runs on a copy of the turn's meta_info, so nothing one response adds may stay in it."""
+    meta_info = {"request_id": "leg-1", "sequence_id": 1, "llm_metadata": dict(RAG)}
+    first = {"reasoning_tokens": 4, "cached_tokens": 40_000}
+    with utils.collect_usage_rows("run-a") as rows:
+        for direction, usage in (
+            (LogDirection.RESPONSE, {"input_tokens": 41_000, "output_tokens": 9, **first}),
+            (LogDirection.REQUEST, {}),
+            (LogDirection.RESPONSE, {"input_tokens": 300, "output_tokens": 12}),
+        ):
+            utils.convert_to_request_log(
+                "text", meta_info, "gpt-4.1", LogComponent.LLM, direction=direction, run_id="run-a", **usage
+            )
+            await _flush_writes()
+
+    first_row, follow_up_request, follow_up_response = [json.loads(r[METADATA] or "{}") for r in rows]
+    assert first_row == {**first, "usage_source": "api_reported"}
+    assert follow_up_request == {}
+    assert follow_up_response == {"usage_source": "api_reported"}
+    assert meta_info["llm_metadata"] == RAG
+
+
 def test_s2s_modality_split_is_kept():
     assert set(S2SUsage().modality_split()) <= utils._USAGE_METADATA_KEYS
 
