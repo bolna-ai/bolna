@@ -86,7 +86,7 @@ _DETERMINISTIC_REASONING_PREFIX = "deterministic:"
 _ROUTER_REASONING_PREFIX = f"{_DETERMINISTIC_REASONING_PREFIX}router:"
 _OUTRANKING_INTENTS_TRACE = "intent edges ranked above it checked first"
 # Root identifier in either syntax, so {{prior.loans}} still validates against recipient_data["prior"].
-_PROMPT_VAR_PATTERN = re.compile(r"\{\{?\s*([a-zA-Z_][a-zA-Z0-9_]*)(?:\.[a-zA-Z0-9_]+|\[[^\[\]{}]+\])*\s*\}\}?")
+_PROMPT_VAR_PATTERN = re.compile(r"\{\{?\s*([a-zA-Z_][a-zA-Z0-9_]*)((?:\.[a-zA-Z0-9_]+|\[[^\[\]{}]+\])*)\s*\}\}?")
 _ROUTER_REASONING_DESC = "Brief explanation of why this routing decision was made"
 _ROUTER_CONFIDENCE_DESC = "Confidence score from 0.0 to 1.0 for this routing decision"
 _END_NODE_INSTRUCTION = (
@@ -1609,10 +1609,15 @@ class GraphAgent(BaseAgent):
         if not required:
             return []
 
-        prompt_vars = set(_PROMPT_VAR_PATTERN.findall(node.get("prompt", "") or ""))
-        referenced = prompt_vars & required
         variables = self._with_extracted_values(self.context_data).get("recipient_data") or {}
-        return sorted(v for v in referenced if not variables.get(v))
+
+        def has_value(name, path):
+            value = variables.get(name)
+            # 0 and False are values, but a path into them resolves to nothing.
+            return bool(value) or (value == 0 and not path)
+
+        references = _PROMPT_VAR_PATTERN.findall(node.get("prompt", "") or "")
+        return sorted({name for name, path in references if name in required and not has_value(name, path)})
 
     def _forced_function_already_called(self, fn: str, history: List[dict]) -> bool:
         node_history = history[self.current_node_entry_index :] if self.current_node_entry_index < len(history) else []
