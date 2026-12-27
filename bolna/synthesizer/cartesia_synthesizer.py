@@ -148,9 +148,9 @@ class CartesiaSynthesizer(StreamSynthesizer):
             generation_config["volume"] = self.volume
         return generation_config
 
-    def form_payload(self, text):
+    def form_payload(self, text, context_id=None):
         payload = {
-            "context_id": self.context_id,
+            "context_id": context_id if context_id is not None else self.context_id,
             "model_id": self.model,
             "transcript": text,
             "language": self.language,
@@ -173,7 +173,11 @@ class CartesiaSynthesizer(StreamSynthesizer):
     # sender / receiver
     # ------------------------------------------------------------------
 
-    async def sender(self, text, sequence_id, end_of_llm_stream=False):
+    def sender(self, text, sequence_id, end_of_llm_stream=False):
+        # Capture at push time, before the task runs. Even two fixed lines can share sequence_id -1.
+        return self._send_for_context(self.context_id, text, sequence_id, end_of_llm_stream)
+
+    async def _send_for_context(self, context_id, text, sequence_id, end_of_llm_stream):
         try:
             if self.conversation_ended:
                 return
@@ -182,33 +186,34 @@ class CartesiaSynthesizer(StreamSynthesizer):
                 return
 
             await self._wait_for_ws()
+            if self.conversation_ended or context_id in self.context_ids_to_ignore:
+                return
 
             if text != "":
                 try:
                     if self.ws_send_time is None:
                         self.ws_send_time = time.perf_counter()
-                    payload = self.form_payload(text)
+                    payload = self.form_payload(text, context_id)
                     logger.info(
-                        f"Cartesia sender context_id={self.context_id} text_len={len(text)} request_id={self.ws_request_id}"
+                        f"Cartesia sender context_id={context_id} text_len={len(text)} request_id={self.ws_request_id}"
                     )
                     await self._send_json(payload)
                 except Exception as e:
-                    logger.error(
-                        f"Error sending chunk context_id={self.context_id} request_id={self.ws_request_id}: {e}"
-                    )
+                    logger.error(f"Error sending chunk context_id={context_id} request_id={self.ws_request_id}: {e}")
                     self.connection_error = str(e)
                     return
 
-            if end_of_llm_stream:
+            # A barge-in can also land while the text send is blocked.
+            if end_of_llm_stream and context_id not in self.context_ids_to_ignore:
                 self.last_text_sent = True
                 logger.info(
-                    f"Cartesia sender end_of_llm_stream context_id={self.context_id} request_id={self.ws_request_id}"
+                    f"Cartesia sender end_of_llm_stream context_id={context_id} request_id={self.ws_request_id}"
                 )
                 try:
-                    await self._send_json(self.form_payload(""))
+                    await self._send_json(self.form_payload("", context_id))
                 except Exception as e:
                     logger.error(
-                        f"Error sending end-of-stream signal context_id={self.context_id} request_id={self.ws_request_id}: {e}"
+                        f"Error sending end-of-stream signal context_id={context_id} request_id={self.ws_request_id}: {e}"
                     )
                     self.connection_error = str(e)
 
