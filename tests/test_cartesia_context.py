@@ -267,6 +267,53 @@ async def test_connect_failure_drops_the_queue_and_preserves_the_original_error(
     assert not synth._pending_senders
 
 
+async def test_disconnect_between_queued_lines_skips_the_deferred_close():
+    synth = streaming_voice()
+    synth.websocket = AsyncMock(state=State.OPEN)
+
+    async def disconnect_after_first_line(raw):
+        synth.websocket.state = State.CLOSED
+        synth.connection_error = "Socket dropped"
+
+    synth.websocket.send.side_effect = disconnect_after_first_line
+    await synth.push(packet("First", -1))
+    first = synth.sender_task
+    await synth.push(packet("Second", 2))
+    await asyncio.wait_for(asyncio.gather(first, synth.sender_task), timeout=2)
+
+    synth.websocket.send.assert_awaited_once()
+    assert json.loads(synth.websocket.send.await_args.args[0])["transcript"] == "First"
+    assert not synth.last_text_sent
+
+
+async def test_reconnected_socket_sends_the_next_reply_despite_a_previous_send_error():
+    synth = streaming_voice()
+    synth.websocket = AsyncMock(state=State.OPEN)
+    synth.websocket.send.side_effect = ConnectionError("Socket dropped")
+    await synth.push(packet("Old", 1))
+    await synth.sender_task
+    assert synth.connection_error == "Socket dropped"
+
+    synth.websocket.state = State.CLOSED
+    replacement = AsyncMock(state=State.OPEN)
+    synth.establish_connection = AsyncMock(return_value=replacement)
+    monitor = asyncio.create_task(synth.monitor_connection())
+    try:
+        await asyncio.wait_for(synth.websocket_ready.wait(), timeout=2)
+        await synth.push(packet("New", 2))
+        await asyncio.wait_for(synth.sender_task, timeout=2)
+    finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+
+    sent = [json.loads(call.args[0]) for call in replacement.send.await_args_list]
+    assert [(p["context_id"], p["transcript"]) for p in sent] == [(synth.context_id, "New"), (synth.context_id, "")]
+    # The receiver still needs the original error to trigger fallback.
+    replacement.recv.return_value = json.dumps({"context_id": synth.context_id, "done": True})
+    with pytest.raises(Exception, match="Socket dropped"):
+        await asyncio.wait_for(anext(synth.generate()), timeout=2)
+
+
 async def test_barge_in_cancels_handoff_and_reply_but_skips_completed_context():
     synth = streaming_voice()
     synth.websocket = AsyncMock(state=State.OPEN)

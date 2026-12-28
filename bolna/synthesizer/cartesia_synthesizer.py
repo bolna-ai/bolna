@@ -192,7 +192,7 @@ class CartesiaSynthesizer(StreamSynthesizer):
         return self._send_in_order(context_id, pending, text, sequence_id, end_of_llm_stream)
 
     def _context_aborted(self, context_id):
-        return self.conversation_ended or bool(self.connection_error) or context_id in self.context_ids_to_ignore
+        return self.conversation_ended or context_id in self.context_ids_to_ignore
 
     async def _send_in_order(self, context_id, pending, text, sequence_id, end_of_llm_stream):
         try:
@@ -205,7 +205,12 @@ class CartesiaSynthesizer(StreamSynthesizer):
                     pending.close_when_drained = end_of_llm_stream
 
                 # A barge-in or another push can land while the text send is blocked.
-                if pending.remaining == 1 and pending.close_when_drained and not self._context_aborted(context_id):
+                if (
+                    pending.remaining == 1
+                    and pending.close_when_drained
+                    and not self._context_aborted(context_id)
+                    and self._is_ws_connected()
+                ):
                     # A push during the closing send must open a fresh context.
                     del self._pending_senders[context_id]
                     self.context_finalized = True
@@ -229,7 +234,11 @@ class CartesiaSynthesizer(StreamSynthesizer):
         if not self.should_synthesize_response(sequence_id):
             return False
         await self._wait_for_ws()
-        if self._context_aborted(context_id) or not self.should_synthesize_response(sequence_id):
+        if (
+            not self._is_ws_connected()
+            or self._context_aborted(context_id)
+            or not self.should_synthesize_response(sequence_id)
+        ):
             return False
 
         if text:
