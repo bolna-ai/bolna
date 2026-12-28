@@ -129,10 +129,20 @@ def _clean_rescue_answer(answer: str) -> str | None:
 
 
 # end_call written into the reply instead of called: its name in any form, or its reason argument as a JSON key.
-_END_CALL_AS_TEXT = re.compile(
+_END_CALL_NAME_AS_TEXT = re.compile(
     rf"(?:[\[(`][^\[\]()`\n]{{0,40}}?)?(?:\bdef\s+)?(?:\bfunctions\.|(?<![\w.]))(?:{END_CALL_FUNCTION_PREFIX}|endCall)(?!\w)"
-    r'|[{`]?\s*"reason"\s*:'
 )
+_END_CALL_AS_TEXT = re.compile(rf'{_END_CALL_NAME_AS_TEXT.pattern}|[{{`]?\s*"reason"\s*:')
+
+
+def _written_end_call(offered):
+    """How end_call reads when written as text: a bare "reason" key is end_call's only if no other tool takes one."""
+    for tool in offered:
+        function = tool.get("function") or {}
+        properties = (function.get("parameters") or {}).get("properties") or {}
+        if function.get("name") != END_CALL_FUNCTION_PREFIX and "reason" in properties:
+            return _END_CALL_NAME_AS_TEXT
+    return _END_CALL_AS_TEXT
 
 
 def _new_items_start(messages):
@@ -369,7 +379,7 @@ class OpenAICompatibleLLM(BaseLLM):
             # or a mangled wrapper. Recover by matching any offered tool name; fire only if it needs
             # no model args (the required-args gate below).
             func_name = self._find_offered_tool_name(text, offered)
-            if not func_name and _END_CALL_AS_TEXT.search(text):
+            if not func_name and _written_end_call(offered).search(text):
                 func_name = END_CALL_FUNCTION_PREFIX
             if not func_name:
                 return None
@@ -457,6 +467,7 @@ class OpenAICompatibleLLM(BaseLLM):
             async for chunk in chunks:
                 yield chunk
             return
+        written = _written_end_call(offered)
         spoken, held, turn_open, last, called = "", None, False, None, False
         async for chunk in chunks:
             if chunk.is_function_call and not called:
@@ -469,7 +480,7 @@ class OpenAICompatibleLLM(BaseLLM):
                 yield chunk
                 continue
             last, text = chunk, chunk.data
-            if held is None and (m := _END_CALL_AS_TEXT.search(text)):
+            if held is None and (m := written.search(text)):
                 held, text = text[m.start() :], text[: m.start()]
             elif held is not None:
                 held, text = f"{held} {text}", ""
@@ -484,7 +495,7 @@ class OpenAICompatibleLLM(BaseLLM):
             return
         end = self._find_tool_call_end(held)
         call, after = (held, "") if end == -1 else (held[:end], held[end:])
-        if m := _END_CALL_AS_TEXT.search(after):
+        if m := written.search(after):
             after = after[: m.start()]
         rescue = self._try_rescue_text_tool_call(call, {"tools": offered}, meta_info, f"{spoken} {after}", last.latency)
         if rescue is None:

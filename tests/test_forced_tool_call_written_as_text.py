@@ -202,6 +202,17 @@ async def test_another_tool_written_as_text_runs_instead_of_a_later_written_end_
     assert spoken == before.strip()
 
 
+async def test_another_tools_reason_written_as_text_is_spoken_and_does_not_hang_up():
+    tools = copy.deepcopy(BOTH_TOOLS)
+    tools["tools"][0]["function"]["parameters"]["properties"]["reason"] = {"type": "string"}
+    text = f'Sure, let me check. {{"order_id": "{ORDER}", "reason": "late delivery"}}'
+
+    calls, spoken = await end_call_turn(text, tools)
+
+    assert calls == []
+    assert spoken == text
+
+
 async def test_end_call_written_beside_a_real_end_call_is_not_spoken_or_kept():
     text = "Thank you, goodbye! end_call(reason='user_goodbye')"
     call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": END_CALL_FUNCTION_PREFIX}}
