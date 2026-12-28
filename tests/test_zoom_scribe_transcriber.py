@@ -334,6 +334,7 @@ async def test_language_switch_before_playback_supersedes_unheard_reply(monkeypa
     tm = MagicMock()
     tm.tools = {"input": MagicMock(), "transcriber": t}
     tm._speech_started_before_welcome = False
+    tm.answer_speech_over_welcome = False
     tm.voicemail_handler.detected = False
     tm.language_detector.collect_transcript = AsyncMock()
     tm.conversation_history = ConversationHistory()

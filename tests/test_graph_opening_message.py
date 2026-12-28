@@ -5,6 +5,7 @@ with that node's own message and keeps that node's settings from the first secon
 opens with its welcome message.
 """
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from bolna.agent_manager.assistant_manager import AssistantManager
@@ -126,6 +127,7 @@ class TestCallOpening:
 def _task_manager(task, welcome_sent=True):
     tm = TaskManager.__new__(TaskManager)
     tm.task_config = task
+    tm.answer_speech_over_welcome = False
     tm.repeat_after_silence_seconds = None
     tm.default_number_of_words_for_interruption = 3
     tm.number_of_words_for_interruption = 3
@@ -134,7 +136,7 @@ def _task_manager(task, welcome_sent=True):
     tm._end_call_in_progress = False
     tm.conversation_ended = False
     tm.tools = {
-        "input": MagicMock(welcome_message_played=MagicMock(return_value=True)),
+        "input": MagicMock(welcome_message_played=MagicMock(return_value=True), input_stream_ended=False),
         "output": MagicMock(get_welcome_message_sent_ts=MagicMock(return_value=1.0 if welcome_sent else None)),
     }
     return tm
@@ -167,6 +169,16 @@ class TestOpeningNodeSettings:
 
 
 async def _welcome_played(tm):
+    """The caller said "hello" over the welcome, on an account whose speech over the welcome is answered."""
+    tm.answer_speech_over_welcome = True
+    tm._welcome_sentence_ended = asyncio.Event()
+    tm._welcome_sentence_ended.set()
+    tm._collecting_welcome_speech = True
+    tm._held_welcome_meta = None
+    tm.has_transfer = False
+    tm._end_of_conversation_in_progress = False
+    tm._hangup_interruptible_window = None
+    tm.voicemail_handler = MagicMock(check_now=AsyncMock(return_value=False))
     tm.transcriber_message = "hello"
     tm.handle_accumulated_message_task = None
     with (
@@ -190,6 +202,12 @@ class TestOpeningNodeEndsCall:
         hang_up.assert_awaited_once()
         forward.assert_not_awaited()
 
+    async def test_a_barge_in_on_the_closing_line_is_a_fresh_turn_not_held_speech(self):
+        # An interruptible closing line can be cancelled by the caller; their words then go to the node.
+        tm = _end_call_opening()
+        await _welcome_played(tm)
+        assert tm._collecting_welcome_speech is False
+
     async def test_a_hangup_already_under_way_keeps_its_own_reason(self):
         tm = _end_call_opening()
         tm.hangup_triggered = True
@@ -199,7 +217,7 @@ class TestOpeningNodeEndsCall:
     async def test_an_opening_that_sent_no_audio_leaves_the_node_to_speak(self):
         hang_up, forward = await _welcome_played(_end_call_opening(welcome_sent=False))
         hang_up.assert_not_awaited()
-        forward.assert_awaited_once_with("hello")
+        forward.assert_awaited_once_with("hello", voicemail_checked=True)
 
     async def test_an_opening_node_with_transitions_hands_the_caller_on(self):
         node = _static("greeting", "Am I speaking with Priya?", function_call="end_call")
@@ -208,7 +226,7 @@ class TestOpeningNodeEndsCall:
         tm._arm_opening_node()
         hang_up, forward = await _welcome_played(tm)
         hang_up.assert_not_awaited()
-        forward.assert_awaited_once_with("hello")
+        forward.assert_awaited_once_with("hello", voicemail_checked=True)
 
 
 def _graph_agent(**config):

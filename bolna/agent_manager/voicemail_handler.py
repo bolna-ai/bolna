@@ -24,6 +24,7 @@ class VoicemailHandler:
             self.enabled = False
         self.detected: bool = False
         self.check_task: Optional[asyncio.Task] = None
+        self.checked_text: Optional[str] = None  # what check_task judges
         self.check_count: int = 0
         self.detection_start_time: Optional[float] = None
         self.last_check_time: Optional[float] = None
@@ -91,8 +92,25 @@ class VoicemailHandler:
         try:
             self.check_count += 1
             self.check_task = asyncio.create_task(self._background_check(transcriber_message, meta_info, is_final))
+            self.checked_text = transcriber_message
         except Exception as e:
             logger.error(f"Error starting voicemail check background task: {e}")
+
+    async def check_now(self, transcriber_message: str, meta_info: dict, timeout: float) -> bool:
+        """Judge this text, waiting up to `timeout` s, for speech answered only once it is known not to be a machine.
+        True when the call reached voicemail; a check still running at the timeout goes on and can still hang up."""
+        if self.detected:
+            return True
+        if self.check_task is None or (self.checked_text or "").strip() != transcriber_message.strip():
+            self.cancel_task()  # a running check judges only part of this text, and the gate skips while it runs
+            self.trigger_check(transcriber_message, meta_info, is_final=True)
+        task = self.check_task
+        if task is not None and not task.done():
+            done, _ = await asyncio.wait([task], timeout=timeout)
+            # A detected voicemail's hangup cancels its own check; any other cancel is the call ending.
+            if task in done and not self.detected:
+                task.result()  # raises CancelledError then, as awaiting the check would
+        return self.detected
 
     def _record_latency(
         self, meta_info: dict, latency_ms=None, metadata: Optional[dict] = None, cancelled: bool = False
