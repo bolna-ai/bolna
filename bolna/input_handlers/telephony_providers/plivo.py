@@ -2,7 +2,7 @@ import asyncio
 import os
 import plivo as plivosdk
 from dotenv import load_dotenv
-from bolna.input_handlers.telephony import TelephonyInputHandler
+from bolna.input_handlers.telephony import TelephonyInputHandler, plain_call_id
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -38,12 +38,15 @@ class PlivoInputHandler(TelephonyInputHandler):
 
     async def call_start(self, packet):
         start = packet["start"]
-        self.call_sid = start["callId"]
+        self.call_sid = plain_call_id(start["callId"])
         self.stream_sid = start["streamId"]
 
     async def disconnect_stream(self):
+        call_sid = self.get_call_sid()
+        if not call_sid:
+            return
         try:
-            await asyncio.to_thread(self.client.calls.delete_all_streams, self.get_call_sid())
+            await asyncio.to_thread(self.client.calls.delete_all_streams, call_sid)
         except Exception as e:
             logger.info("Error deleting plivo stream: {}".format(str(e)))
 

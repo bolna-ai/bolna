@@ -47,6 +47,7 @@ def test_quotes_escaped_in_the_template_do_not_end_its_string():
         ('{"flag": %(flag)s}', {"flag": "true"}),
         ('{"body": %(body)s}', {"body": '{"a": [1, "b"]}'}),
         ('{"n": "%(n)s", "none": "%(none)s", "yes": "%(yes)s"}', {"n": 4, "none": None, "yes": True}),
+        ('{"padded": "%(n)999d"}', {"n": 4}),
     ],
 )
 def test_ordinary_values_fill_as_the_percent_operator_fills_them(template, values):
@@ -83,3 +84,9 @@ def test_a_missing_value_still_fails_the_request():
 def test_a_filled_template_is_what_goes_out_as_the_body():
     prepared = prepare_api_request('{"note": "%(note)s"}', None, None, arguments={"note": 'a"b'})
     assert json.loads(prepared["request_body"]) == prepared["api_params"] == {"note": 'a"b'}
+
+
+@pytest.mark.parametrize("conversion", ["2000000000s", ".2000000000f", "01000d"])
+def test_a_width_or_precision_past_any_request_is_refused_before_it_allocates(conversion):
+    with pytest.raises(ValueError, match="note"):
+        _sent('{"note": "%(note)' + conversion + '"}', note=1)

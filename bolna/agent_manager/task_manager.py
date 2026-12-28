@@ -74,6 +74,7 @@ from bolna.helpers.function_calling_helpers import (
     ResponseTooLarge,
     SSRFError,
     declared_parameters,
+    field_names,
     outbound_connector,
     record_unresolved_tool_call,
     redact_urls,
@@ -1507,7 +1508,7 @@ class TaskManager(BaseManager):
                         target_url, json=payload, headers=headers, allow_redirects=False
                     ) as response:
                         response_text = await read_response_text(response)
-                        logger.info(f"pre_call_webhook response ({response.status}): {response_text}")
+                        logger.info(f"pre_call_webhook response ({response.status}): {len(response_text)} characters")
                         convert_to_request_log(
                             str(response_text),
                             meta_info,
@@ -2999,7 +3000,7 @@ class TaskManager(BaseManager):
                 if agent == self.task_config["tools_config"]["llm_agent"]["llm_config"]["default_agent"]:
                     self.system_prompt = {"role": "system", "content": prompt}
                 self.prompt_map[agent] = prompt
-            logger.info(f"Initialised prompt dict {self.prompt_map}, Set default prompt {self.system_prompt}")
+            logger.info(f"Initialised prompt dict for {list(self.prompt_map)}")
         else:
             self.prompts = self.__prefill_prompts(
                 self.task_config, prompt_responses.get(current_task, None), self.task_config["task_type"]
@@ -3897,9 +3898,9 @@ class TaskManager(BaseManager):
 
     async def _process_followup_task(self, message=None):
         if self.task_config["task_type"] == "webhook":
-            logger.info(f"Input patrameters {self.input_parameters}")
+            logger.info(f"Input patrameters {field_names(self.input_parameters)}")
             extraction_details = self.input_parameters.get("extraction_details", {})
-            logger.info(f"DOING THE POST REQUEST TO WEBHOOK {extraction_details}")
+            logger.info(f"DOING THE POST REQUEST TO WEBHOOK {field_names(extraction_details)}")
             self.webhook_response = await self.tools["webhook_agent"].execute(extraction_details)
             logger.info(f"Response from the server {self.webhook_response}")
         else:
@@ -4340,7 +4341,7 @@ class TaskManager(BaseManager):
             messages = self.conversation_history.get_copy()
             # TODO revisit this
             messages.append({"role": "user", "content": message["data"]})
-            logger.info(f"Starting LLM Agent {messages}")
+            logger.info(f"Starting LLM Agent with {len(messages)} messages")
             # Expose get current classification_response method from the agent class and use it for the response log
             convert_to_request_log(
                 message=format_messages(messages, use_system_prompt=True),
@@ -4365,7 +4366,7 @@ class TaskManager(BaseManager):
                         self._synthesize(create_ws_data_packet(next_state["audio"], meta_info, is_md5_hash=True))
                     )
                 )
-            logger.info(f"Interim history after the LLM task {messages}")
+            logger.info(f"Interim history after the LLM task: {len(messages)} messages")
             self.llm_response_generated = True
             self.conversation_history.sync_interim(messages)
 
@@ -6007,7 +6008,7 @@ class TaskManager(BaseManager):
                 logger.error(f"Error in __execute_function_call {e}")
 
         if param is not None:
-            logger.info(f"Gotten response {resp}")
+            logger.info(f"Gotten response fields {field_names(resp)}")
             arguments = self._transfer_arguments(called_fun, resp)
             # The call's own fields stand over an argument of the same name.
             payload = {**arguments, **payload}
@@ -6091,7 +6092,9 @@ class TaskManager(BaseManager):
             timeout_s = CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S.current()
             session_options = {"connector": outbound_connector(url), "timeout": aiohttp.ClientTimeout(total=timeout_s)}
         async with aiohttp.ClientSession(**session_options) as session:
-            logger.info(f"Sending the payload to stop the conversation {payload} url {redacted_url(url)}")
+            logger.info(
+                f"Sending the payload to stop the conversation, fields {field_names(payload)} url {redacted_url(url)}"
+            )
             while self.tools["input"].is_audio_being_played_to_user():
                 await asyncio.sleep(1)
             function_call_log = self._start_api_call_detail(
@@ -6131,7 +6134,10 @@ class TaskManager(BaseManager):
                     except ResponseTooLarge as exc:
                         # The transfer's outcome is in the status; an oversized body only loses its text.
                         response_text = str(exc)
-                    logger.info(f"Response from the server after call transfer: {response_text}")
+                    logger.info(
+                        f"Response from the server after call transfer ({response.status}): "
+                        f"{len(response_text)} characters"
+                    )
                     convert_to_request_log(
                         str(response_text),
                         meta_info,
@@ -10188,7 +10194,7 @@ class TaskManager(BaseManager):
             context data which needs to be injected in the prompt.
         """
         try:
-            logger.info(f"handle_init_event has been triggered with metadata = {init_meta_data}")
+            logger.info(f"handle_init_event has been triggered with metadata fields {field_names(init_meta_data)}")
             # The client may send init with no meta_data or no context_data, and a call can start
             # with no context_data at all (the local quickstart passes None). Indexing any of them
             # raised here, which skipped the welcome below and left the call silent.
@@ -10202,7 +10208,7 @@ class TaskManager(BaseManager):
                     **self._init_variables(init_context),
                     **self.context_data["recipient_data"],
                 }
-            logger.info(f"Context data updated - {self.context_data}")
+            logger.info(f"Context data updated, recipient fields {field_names(self.context_data['recipient_data'])}")
 
             # A graph agent has no system_prompt in its prompts.
             if "system_prompt" in self.prompts:
@@ -10832,7 +10838,7 @@ class TaskManager(BaseManager):
             args = {}
         args = with_own_call_ids(args, params.get("param"), partial(_own_call_id, self))
 
-        logger.info(f"S2S tool call: {tool_name} args={args}")
+        logger.info(f"S2S tool call: {tool_name} arg_names={field_names(args)}")
         convert_to_request_log(
             json.dumps({"called_fun": tool_name, **args}),
             meta_info,

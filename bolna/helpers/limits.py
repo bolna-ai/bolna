@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -13,6 +14,9 @@ logger = configure_logger(__name__)
 LIMIT_EXCEEDED = "INPUT_LIMIT_EXCEEDED"
 
 MIB = 1024 * 1024
+# A width or precision of four digits pads one value past any prompt's or request's need, and formatting allocates it
+# up front.
+OVERSIZED_FORMAT_NUMBER = re.compile(r"\d{4,}")
 # A web caller's audio is 16 kHz 16-bit mono: this many bytes a second when it arrives in real time.
 WEB_CALL_AUDIO_BYTES_PER_SECOND = 32_000
 
@@ -65,7 +69,8 @@ MAX_RESPONSE_BYTES = Limit("MAX_RESPONSE_BYTES", 2 * MIB)
 # A customer's LLM server decides how much it answers one request with. Counted decompressed.
 MAX_CUSTOM_LLM_RESPONSE_BYTES = Limit("MAX_CUSTOM_LLM_RESPONSE_BYTES", 32 * MIB)
 # A customer's speech server decides how much audio a request gets back and how slowly it arrives. Five minutes of
-# 48 kHz 16-bit mono, more bytes than any format the pipeline asks for spends on that long a clip.
+# 48 kHz 16-bit mono, more bytes than any format the pipeline asks for spends on that long a clip. A compressed clip
+# is counted again once decoded.
 CUSTOM_TTS_MAX_AUDIO_BYTES = Limit("CUSTOM_TTS_MAX_AUDIO_BYTES", 300 * 48_000 * 2)
 CUSTOM_TTS_DEADLINE_SECONDS = Limit("CUSTOM_TTS_DEADLINE_SECONDS", 300.0)
 # A web caller's client decides how much audio it sends and how fast. A frame past the frame cap, or audio arriving
