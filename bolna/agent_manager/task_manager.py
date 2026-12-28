@@ -151,7 +151,6 @@ from bolna.transcriber.transcriber_pool import TranscriberPool
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 from bolna.helpers.utils import (
     SERVER_OWNED_CALL_IDENTIFIERS,
-    echoes_text,
     spoken_word_count,
     word_tokens,
     structure_system_prompt,
@@ -6698,13 +6697,10 @@ class TaskManager(BaseManager):
         self.kickoff_llm_generation(transcriber_message, meta_info)
 
     def _hold_welcome_speech(self, transcriber_message, meta_info, welcome_playing):
-        """Keep caller speech over the welcome for __answer_speech_over_welcome, unless it is the welcome heard back."""
+        """Keep caller speech over the welcome for __answer_speech_over_welcome."""
         self._welcome_sentence_ended.set()
         self._collecting_welcome_speech = True
         text = (transcriber_message or "").strip()
-        if echoes_text(text, self.conversation_history.last_assistant_content()):
-            logger.info(f"Dropping speech over the welcome that repeats the welcome: {safe_log_text(text)}")
-            return
         self.transcriber_message = f"{self.transcriber_message} {text}".strip()
         self._held_welcome_meta = meta_info
         if welcome_playing:

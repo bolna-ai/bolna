@@ -216,12 +216,11 @@ async def test_speech_after_the_held_turn_is_answered_not_held(monkeypatch):
     assert _answered(tm)[-1].endswith("I wanted to book an appointment")
 
 
-async def test_the_welcome_heard_back_as_caller_speech_is_not_answered(monkeypatch):
+async def test_a_question_that_reuses_the_welcomes_words_is_answered(monkeypatch):
     tm = _tm(monkeypatch)
-    await _final(tm, " this is riya from acme clinic am i speaking")
-    await _final(tm, " hello?")
+    await _final(tm, " is this riya from acme clinic?")
     await _welcome_ends(tm)
-    assert _answered(tm) == ["hello?"]
+    assert _answered(tm) == ["is this riya from acme clinic?"]
 
 
 async def test_a_silent_caller_gets_no_reply_and_no_check(monkeypatch):
