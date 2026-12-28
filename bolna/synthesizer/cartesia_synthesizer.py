@@ -72,9 +72,12 @@ class CartesiaSynthesizer(StreamSynthesizer):
         self.context_id = None
         self.turn_id = 0
         self.sequence_id = 0
+        self.open_contexts = set()
         self.context_ids_to_ignore = set()
+        self.send_lock = asyncio.Lock()
+        self._pending_senders = {}
         self.ws_request_id = None
-        # end_of_llm_stream sent on the current context → the next push must open a fresh one.
+        # A queued final line can still be extended until its closing frame starts.
         self.context_finalized = False
 
     def get_sleep_time(self):
@@ -99,7 +102,7 @@ class CartesiaSynthesizer(StreamSynthesizer):
             meta_info["end_of_llm_stream"] = False
         if not self.context_id:
             self._update_context(meta_info)
-        elif self.context_finalized:
+        elif self.context_finalized and self.context_id not in self._pending_senders:
             self._update_context(meta_info)
         elif self.turn_id != meta_info.get("turn_id", 0) or self.sequence_id != meta_info.get("sequence_id", 0):
             self._update_context(meta_info)
@@ -123,20 +126,21 @@ class CartesiaSynthesizer(StreamSynthesizer):
     # ------------------------------------------------------------------
 
     async def handle_interruption(self):
-        try:
-            if self.context_id:
-                self.context_ids_to_ignore.add(self.context_id)
-                interrupt_message = {"context_id": self.context_id, "cancel": True}
-                logger.info(f"handle_interruption: {interrupt_message}")
-                # A socket still connecting has nothing to cancel; the ignore set above already drops this context.
-                if self._is_ws_connected():
-                    await self.websocket.send(json.dumps(interrupt_message))
-                self.context_id = None
-                # The interrupted context's end-of-stream is now dropped, so the
-                # next turn must be re-detected as new to clear stale queue entries.
-                self.current_turn_start_time = None
-        except Exception as e:
-            logger.error(f"Error in handle_interruption: {e}")
+        # Detach the whole turn before awaiting any cancel. A new push can arrive during send.
+        interrupted = self.open_contexts
+        self.open_contexts = set()
+        self.context_ids_to_ignore.update(interrupted)
+        # Queued text must also be dropped, but has no server context to cancel yet.
+        self.context_ids_to_ignore.update(self._pending_senders)
+        self.context_id = None
+        self.current_turn_start_time = None
+
+        if self._is_ws_connected():
+            for context_id in interrupted:
+                try:
+                    await self.websocket.send(json.dumps({"context_id": context_id, "cancel": True}))
+                except Exception as e:
+                    logger.error(f"Error cancelling Cartesia context_id={context_id}: {e}")
 
     # ------------------------------------------------------------------
     # Payload
@@ -148,9 +152,9 @@ class CartesiaSynthesizer(StreamSynthesizer):
             generation_config["volume"] = self.volume
         return generation_config
 
-    def form_payload(self, text, context_id=None):
+    def form_payload(self, text, context_id):
         payload = {
-            "context_id": context_id if context_id is not None else self.context_id,
+            "context_id": context_id,
             "model_id": self.model,
             "transcript": text,
             "language": self.language,
@@ -174,10 +178,21 @@ class CartesiaSynthesizer(StreamSynthesizer):
     # ------------------------------------------------------------------
 
     def sender(self, text, sequence_id, end_of_llm_stream=False):
-        # Capture at push time, before the task runs. Even two fixed lines can share sequence_id -1.
-        return self._send_for_context(self.context_id, text, sequence_id, end_of_llm_stream)
+        # Register synchronously so even pushes before the first task runs share a context.
+        context_id = self.context_id
+        token = object()
+        self._pending_senders[context_id] = token
+        return self._send_in_order(context_id, token, text, sequence_id, end_of_llm_stream)
 
-    async def _send_for_context(self, context_id, text, sequence_id, end_of_llm_stream):
+    async def _send_in_order(self, context_id, token, text, sequence_id, end_of_llm_stream):
+        try:
+            async with self.send_lock:
+                await self._send_for_context(context_id, token, text, sequence_id, end_of_llm_stream)
+        finally:
+            if self._pending_senders.get(context_id) is token:
+                del self._pending_senders[context_id]
+
+    async def _send_for_context(self, context_id, token, text, sequence_id, end_of_llm_stream):
         try:
             if self.conversation_ended:
                 return
@@ -186,7 +201,11 @@ class CartesiaSynthesizer(StreamSynthesizer):
                 return
 
             await self._wait_for_ws()
-            if self.conversation_ended or context_id in self.context_ids_to_ignore:
+            if (
+                self.conversation_ended
+                or context_id in self.context_ids_to_ignore
+                or not self.should_synthesize_response(sequence_id)
+            ):
                 return
 
             if text != "":
@@ -197,6 +216,7 @@ class CartesiaSynthesizer(StreamSynthesizer):
                     logger.info(
                         f"Cartesia sender context_id={context_id} text_len={len(text)} request_id={self.ws_request_id}"
                     )
+                    self.open_contexts.add(context_id)
                     await self._send_json(payload)
                 except Exception as e:
                     logger.error(f"Error sending chunk context_id={context_id} request_id={self.ws_request_id}: {e}")
@@ -204,12 +224,19 @@ class CartesiaSynthesizer(StreamSynthesizer):
                     return
 
             # A barge-in can also land while the text send is blocked.
-            if end_of_llm_stream and context_id not in self.context_ids_to_ignore:
+            if (
+                end_of_llm_stream
+                and self._pending_senders.get(context_id) is token
+                and context_id not in self.context_ids_to_ignore
+            ):
+                # A push during the closing send must open a fresh context.
+                del self._pending_senders[context_id]
                 self.last_text_sent = True
                 logger.info(
                     f"Cartesia sender end_of_llm_stream context_id={context_id} request_id={self.ws_request_id}"
                 )
                 try:
+                    self.open_contexts.add(context_id)
                     await self._send_json(self.form_payload("", context_id))
                 except Exception as e:
                     logger.error(
@@ -260,6 +287,8 @@ class CartesiaSynthesizer(StreamSynthesizer):
                             }
                         )
                     self.pronunciation_dict_id = None
+                if data.get("done"):
+                    self.open_contexts.discard(data.get("context_id"))
                 if data.get("context_id") in self.context_ids_to_ignore:
                     continue
 

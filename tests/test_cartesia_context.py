@@ -11,24 +11,12 @@ from websockets.protocol import State
 from bolna.synthesizer.cartesia_synthesizer import CartesiaSynthesizer
 
 
-def _synth():
-    s = MagicMock()
-    s.context_id = None
-    s.turn_id = 0
-    s.sequence_id = 0
-    s.context_finalized = False
-    s.ws_request_id = None
-    # Bind the real _update_context so it actually mints a uuid context_id on the mock.
-    s._update_context = CartesiaSynthesizer._update_context.__get__(s, CartesiaSynthesizer)
-    return s
-
-
 def _push(s, meta):
-    CartesiaSynthesizer._on_push.__get__(s, CartesiaSynthesizer)(meta, meta.get("text", "x"))
+    s._on_push(meta, meta.get("text", "x"))
 
 
 def test_handoff_defers_finalize_so_reply_continues_same_context():
-    s = _synth()
+    s = streaming_voice()
     handoff_meta = {"sequence_id": -1, "end_of_llm_stream": True, "message_category": "handoff"}
     _push(s, handoff_meta)
     ctx_handoff = s.context_id
@@ -40,7 +28,7 @@ def test_handoff_defers_finalize_so_reply_continues_same_context():
 
 
 def test_non_handoff_back_to_back_eot_gets_fresh_context():
-    s = _synth()
+    s = streaming_voice()
     _push(s, {"sequence_id": -1, "end_of_llm_stream": True})
     ctx_a = s.context_id
     _push(s, {"sequence_id": -1, "end_of_llm_stream": True})
@@ -51,7 +39,7 @@ def test_non_handoff_back_to_back_eot_gets_fresh_context():
 
 def test_reuses_context_within_a_streaming_turn():
     # A streaming turn (only the last chunk is end_of_llm_stream) keeps one context; next turn gets a new one.
-    s = _synth()
+    s = streaming_voice()
     _push(s, {"sequence_id": 1, "turn_id": 1, "end_of_llm_stream": False})
     c1 = s.context_id
     _push(s, {"sequence_id": 1, "turn_id": 1, "end_of_llm_stream": False})
@@ -64,7 +52,7 @@ def test_reuses_context_within_a_streaming_turn():
 
 def test_turn_change_still_opens_new_context_midstream():
     # A turn/sequence change still opens a new context even if the previous wasn't finalized.
-    s = _synth()
+    s = streaming_voice()
     _push(s, {"sequence_id": 1, "turn_id": 1, "end_of_llm_stream": False})
     c1 = s.context_id
     _push(s, {"sequence_id": 2, "turn_id": 2, "end_of_llm_stream": False})
@@ -72,10 +60,10 @@ def test_turn_change_still_opens_new_context_midstream():
 
 
 def interrupted_synth(websocket):
-    s = CartesiaSynthesizer.__new__(CartesiaSynthesizer)
+    s = streaming_voice()
     s.websocket = websocket
     s.context_id = "ctx-1"
-    s.context_ids_to_ignore = set()
+    s.open_contexts.add(s.context_id)
     s.current_turn_start_time = 1.0
     return s
 
@@ -152,18 +140,83 @@ async def test_interruption_during_a_text_send_cannot_end_the_next_reply():
     assert not synth.last_text_sent
 
 
-async def test_queued_fixed_lines_keep_the_context_each_push_opened():
+async def test_queued_fixed_lines_share_one_context_and_close_once_in_push_order():
     synth = streaming_voice()
-    synth.websocket = AsyncMock(state=State.OPEN)
     await synth.push(packet("First", -1))
-    first, first_context = synth.sender_task, synth.context_id
+    first, context = synth.sender_task, synth.context_id
+    await asyncio.sleep(0)
     await synth.push(packet("Second", -1))
-    await asyncio.gather(first, synth.sender_task)
+    synth.websocket = AsyncMock(state=State.OPEN)
+    synth.websocket_ready.set()
+    await asyncio.wait_for(asyncio.gather(first, synth.sender_task), timeout=2)
 
     sent = [json.loads(call.args[0]) for call in synth.websocket.send.await_args_list]
     assert [(p["context_id"], p["transcript"]) for p in sent] == [
-        (first_context, "First"),
-        (first_context, ""),
-        (synth.context_id, "Second"),
-        (synth.context_id, ""),
+        (context, "First"),
+        (context, "Second"),
+        (context, ""),
     ]
+    await synth.push(packet("Third", -1))
+    await synth.sender_task
+    assert synth.context_id != context
+
+
+async def test_later_line_waits_for_a_blocked_text_send():
+    synth = streaming_voice()
+    sending, release = asyncio.Event(), asyncio.Event()
+
+    async def send(raw):
+        if json.loads(raw)["transcript"] == "First":
+            sending.set()
+            await release.wait()
+
+    synth.websocket = AsyncMock(state=State.OPEN)
+    synth.websocket.send.side_effect = send
+    await synth.push(packet("First", -1))
+    first = synth.sender_task
+    await asyncio.wait_for(sending.wait(), timeout=2)
+    await synth.push(packet("Second", -1))
+    await asyncio.sleep(0)
+    assert synth.websocket.send.await_count == 1
+    release.set()
+    await asyncio.wait_for(asyncio.gather(first, synth.sender_task), timeout=2)
+    sent = [json.loads(call.args[0]) for call in synth.websocket.send.await_args_list]
+    assert [p["transcript"] for p in sent] == ["First", "Second", ""]
+
+
+async def test_sequence_retired_while_connecting_sends_nothing():
+    synth = streaming_voice()
+    await synth.push(packet("Eager reply", 1))
+    await asyncio.sleep(0)
+    synth.task_manager_instance.is_sequence_id_in_current_ids.return_value = False
+    synth.websocket = AsyncMock(state=State.OPEN)
+    synth.websocket_ready.set()
+    await asyncio.wait_for(synth.sender_task, timeout=2)
+    await synth.handle_interruption()
+    synth.websocket.send.assert_not_awaited()
+
+
+async def test_barge_in_cancels_handoff_and_reply_but_skips_completed_context():
+    synth = streaming_voice()
+    synth.websocket = AsyncMock(state=State.OPEN)
+    await synth.push(packet("Done", 1))
+    await synth.sender_task
+    synth.websocket.recv.return_value = json.dumps({"context_id": synth.context_id, "done": True})
+    assert await anext(synth.receiver()) == b"\x00"
+
+    handoff = packet("Switching", -1)
+    handoff["meta_info"]["message_category"] = "handoff"
+    await synth.push(handoff)
+    await synth.sender_task
+    first = synth.context_id
+    await synth.push(packet("Reply", 2))
+    await synth.sender_task
+    second = synth.context_id
+    assert first != second
+
+    synth.websocket.send.reset_mock()
+    await synth.handle_interruption()
+    cancelled = [json.loads(call.args[0]) for call in synth.websocket.send.await_args_list]
+    assert {p["context_id"] for p in cancelled if p["cancel"]} == {first, second}
+    assert synth.context_ids_to_ignore == {first, second}
+    assert not synth.open_contexts
