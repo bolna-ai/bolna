@@ -65,6 +65,28 @@ def test_check_outbound_url_returns_the_host_as_clients_dial_it():
     assert check_outbound_url("https://b\u00fccher.example.com/") == ("xn--bcher-kva.example.com", None)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://callback.example/",
+        "http://a.b.Callback.example./x",
+        "http://a.callback\u3002example/",
+        "http://rebind.test/",
+    ],
+)
+def test_check_outbound_url_rejects_a_blocked_domain_and_its_subdomains(url, monkeypatch):
+    monkeypatch.setattr(fch, "_BLOCKED_DOMAINS", fch._parse_blocked_domains(" Callback.example, ,*.rebind.test"))
+    with pytest.raises(SSRFError, match="blocked domain"):
+        check_outbound_url(url)
+
+
+@pytest.mark.parametrize("blocked", ["", " , ", "callback.example"])
+def test_check_outbound_url_allows_domains_that_are_not_blocked(blocked, monkeypatch):
+    monkeypatch.setattr(fch, "_BLOCKED_DOMAINS", fch._parse_blocked_domains(blocked))
+    assert check_outbound_url("https://notcallback.example/") == ("notcallback.example", None)
+    assert check_outbound_url("https://callback.example.com/") == ("callback.example.com", None)
+
+
 async def test_validate_rejects_a_single_label_host_before_resolving(monkeypatch):
     async def fake_getaddrinfo(*args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]

@@ -65,8 +65,17 @@ def _own_network():
 _BLOCKED_NETWORKS = _parse_blocked_networks(os.getenv("OUTBOUND_BLOCKED_CIDRS", "")) or _own_network()
 
 
+def _parse_blocked_domains(domains):
+    names = (entry.strip().lower().lstrip("*.") for entry in domains.split(","))
+    return tuple(f".{name}" for name in names if name)
+
+
+# Comma-separated public domains to refuse, each with its subdomains.
+_BLOCKED_DOMAINS = _parse_blocked_domains(os.getenv("OUTBOUND_BLOCKED_DOMAINS", ""))
+
+
 class SSRFError(ValueError):
-    """Raised when an outbound request targets a non-public address."""
+    """Raised when an outbound request targets a non-public address or a blocked domain."""
 
 
 _URL_CREDENTIALS = re.compile(r"//[^/?#@]*@")
@@ -388,9 +397,9 @@ def check_outbound_url(url):
     """The DNS-free half of the SSRF guard, also run when a URL is saved.
 
     Raises ``SSRFError`` for a URL that is blocked whatever its host resolves to: a non-http(s)
-    scheme, a malformed URL, a missing or undialable host, an invalid port, a non-public IP literal, or a
-    name that can only reach an internal host. Returns ``(host, port)``, the host as clients dial it, when
-    it still has to be resolved, else ``None``.
+    scheme, a malformed URL, a missing or undialable host, an invalid port, a non-public IP literal, a
+    name that can only reach an internal host, or a domain in OUTBOUND_BLOCKED_DOMAINS. Returns
+    ``(host, port)``, the host as clients dial it, when it still has to be resolved, else ``None``.
     """
     if not isinstance(url, str) or not url.strip():
         raise SSRFError("Missing or invalid request URL")
@@ -424,6 +433,8 @@ def check_outbound_url(url):
     name = host.rstrip(".")
     if "." not in name or name.endswith(_NON_PUBLIC_SUFFIXES):
         raise SSRFError(f"Host {host!r} is not a public domain name")
+    if f".{name}".endswith(_BLOCKED_DOMAINS):
+        raise SSRFError(f"Host {host!r} is on a blocked domain")
     return host, port
 
 
