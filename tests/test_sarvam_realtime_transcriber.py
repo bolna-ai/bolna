@@ -147,7 +147,8 @@ def test_only_a_fatal_error_marks_the_connection_failed():
     assert rejected.connection_error == "invalid_request: bad sample_rate"
 
 
-def test_auto_detect_hands_the_detected_language_to_bolna():
+@pytest.mark.parametrize(("language", "detected_language_code"), [("ta-IN", "ta-IN"), ("or-IN", "od-IN")])
+def test_auto_detect_hands_the_detected_language_to_bolna(language, detected_language_code):
     transcriber = _realtime(language="unknown")
     packets = _receive(
         transcriber,
@@ -156,14 +157,14 @@ def test_auto_detect_hands_the_detected_language_to_bolna():
                 "event": "transcript.final",
                 "utterance_idx": 0,
                 "text": "வணக்கம்",
-                "language": "ta-IN",
+                "language": language,
                 "language_confidence": 0.93,
             }
         ],
     )
 
     transcript = next(p for p in packets if isinstance(p["data"], dict) and p["data"]["type"] == "transcript")
-    assert transcript["meta_info"]["detected_language_code"] == "ta-IN"
+    assert transcript["meta_info"]["detected_language_code"] == detected_language_code
 
 
 @pytest.mark.parametrize("frame", ["not json", "[1, 2]"])

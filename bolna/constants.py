@@ -73,6 +73,7 @@ SARVAM_REALTIME_MODELS = {"saaras:v4"}
 SARVAM_REALTIME_SILENCE_DURATION_MS = 100
 # The legacy socket's names for these; every other language code is the same on both sockets.
 SARVAM_REALTIME_LANGUAGE_CODES = {"unknown": "auto", "od-IN": "or-IN"}
+SARVAM_LEGACY_LANGUAGE_CODES = {code: language for language, code in SARVAM_REALTIME_LANGUAGE_CODES.items()}
 SARVAM_REALTIME_SAMPLE_RATES = (8000, 16000)
 
 # Beyond this a phrase list costs Azure accuracy and latency rather than buying either.

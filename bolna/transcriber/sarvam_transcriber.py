@@ -23,6 +23,7 @@ from bolna.helpers.logger_config import configure_logger
 from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.constants import (
     SARVAM_END_SPEECH_DELAY_MS,
+    SARVAM_LEGACY_LANGUAGE_CODES,
     SARVAM_MAX_KEYTERM_CHARACTERS,
     SARVAM_MAX_KEYTERMS,
     SARVAM_REALTIME_LANGUAGE_CODES,
@@ -809,12 +810,13 @@ class SarvamRealtimeTranscriber(SarvamTranscriber):
         elif kind == "vad.speech_end":
             return {"type": "events", "data": {"signal_type": "END_SPEECH"}}
         elif kind == "transcript.final":
+            language = event.get("language")
             return {
                 "type": "data",
                 "data": {
                     "transcript": event.get("text", ""),
                     "request_id": self.session_request_id,
-                    "language_code": event.get("language"),
+                    "language_code": SARVAM_LEGACY_LANGUAGE_CODES.get(language, language),
                 },
             }
         elif kind == "session.end":
