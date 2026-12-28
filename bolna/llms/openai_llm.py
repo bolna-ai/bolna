@@ -333,22 +333,15 @@ class OpenAiLLM(OpenAICompatibleLLM):
         self, messages, synthesize=True, request_json=False, meta_info=None, tool_choice=None, tools=None
     ):
         await self._ensure_base_url_allowed()
-        if self.use_responses_api:
-            if self._ws_transport:
-                async for chunk in self._generate_stream_ws_responses(
-                    messages, synthesize, request_json, meta_info, tool_choice, tools
-                ):
-                    yield chunk
-            else:
-                async for chunk in self._generate_stream_responses(
-                    messages, synthesize, request_json, meta_info, tool_choice, tools
-                ):
-                    yield chunk
+        if not self.use_responses_api:
+            stream = self._generate_stream_chat
+        elif self._ws_transport:
+            stream = self._generate_stream_ws_responses
         else:
-            async for chunk in self._generate_stream_chat(
-                messages, synthesize, request_json, meta_info, tool_choice, tools
-            ):
-                yield chunk
+            stream = self._generate_stream_responses
+        chunks = stream(messages, synthesize, request_json, meta_info, tool_choice, tools)
+        async for chunk in self._hold_written_end_call(chunks, tools, synthesize, meta_info):
+            yield chunk
 
     async def _generate_stream_chat(
         self, messages, synthesize=True, request_json=False, meta_info=None, tool_choice=None, tools=None
