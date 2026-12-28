@@ -1,7 +1,7 @@
-"""Cartesia context_id rules: a finalized utterance closes its context, next push opens a fresh
-one — except the handoff doesn't finalize, so the reply continues it."""
+"""Cartesia keeps pending lines together and opens a fresh context after the closing frame."""
 
 import asyncio
+import base64
 import json
 from unittest.mock import AsyncMock, MagicMock
 
@@ -161,27 +161,84 @@ async def test_queued_fixed_lines_share_one_context_and_close_once_in_push_order
     assert synth.context_id != context
 
 
-async def test_later_line_waits_for_a_blocked_text_send():
+@pytest.mark.parametrize("handoff", [False, True], ids=["fixed", "handoff"])
+@pytest.mark.parametrize("turn_id", [0, 3], ids=["same-turn", "new-turn"])
+async def test_queued_line_and_next_sequence_share_context_through_later_reply_chunks(handoff, turn_id):
+    synth = streaming_voice()
+    line = packet("Switching", -1)
+    if handoff:
+        line["meta_info"]["message_category"] = "handoff"
+    await synth.push(line)
+    first, context = synth.sender_task, synth.context_id
+    await asyncio.sleep(0)  # The first line is waiting for the socket.
+
+    reply = packet("Hello", 2, final=False)
+    reply["meta_info"]["turn_id"] = turn_id
+    await synth.push(reply)
+    synth.websocket = AsyncMock(state=State.OPEN)
+    synth.websocket_ready.set()
+    await asyncio.wait_for(asyncio.gather(first, synth.sender_task), timeout=2)
+
+    # With no send pending, the reply's IDs must still identify the shared context.
+    last = packet("there", 2)
+    last["meta_info"]["turn_id"] = turn_id
+    await synth.push(last)
+    await synth.sender_task
+
+    sent = [json.loads(call.args[0]) for call in synth.websocket.send.await_args_list]
+    assert [(p["context_id"], p["transcript"]) for p in sent] == [
+        (context, "Switching"),
+        (context, "Hello"),
+        (context, "there"),
+        (context, ""),
+    ]
+
+
+@pytest.mark.parametrize("blocked_frame", ["First", ""], ids=["text", "close"])
+async def test_later_line_waits_for_a_blocked_send(blocked_frame):
     synth = streaming_voice()
     sending, release = asyncio.Event(), asyncio.Event()
 
     async def send(raw):
-        if json.loads(raw)["transcript"] == "First":
+        if json.loads(raw)["transcript"] == blocked_frame:
             sending.set()
             await release.wait()
 
     synth.websocket = AsyncMock(state=State.OPEN)
     synth.websocket.send.side_effect = send
     await synth.push(packet("First", -1))
-    first = synth.sender_task
+    first, context = synth.sender_task, synth.context_id
     await asyncio.wait_for(sending.wait(), timeout=2)
+    count = synth.websocket.send.await_count
     await synth.push(packet("Second", -1))
     await asyncio.sleep(0)
-    assert synth.websocket.send.await_count == 1
+    assert synth.websocket.send.await_count == count
     release.set()
     await asyncio.wait_for(asyncio.gather(first, synth.sender_task), timeout=2)
     sent = [json.loads(call.args[0]) for call in synth.websocket.send.await_args_list]
-    assert [p["transcript"] for p in sent] == ["First", "Second", ""]
+    if blocked_frame == "":
+        assert synth.context_id != context
+        assert [p["transcript"] for p in sent] == ["First", "", "Second", ""]
+    else:
+        assert synth.context_id == context
+        assert [p["transcript"] for p in sent] == ["First", "Second", ""]
+
+
+@pytest.mark.parametrize("retired", [1, 2])
+async def test_retiring_one_queued_sequence_preserves_the_other_line_and_its_close(retired):
+    synth = streaming_voice()
+    await synth.push(packet("First", 1))
+    first, context = synth.sender_task, synth.context_id
+    await asyncio.sleep(0)
+    await synth.push(packet("Second", 2))
+    synth.task_manager_instance.is_sequence_id_in_current_ids.side_effect = lambda seq: seq != retired
+    synth.websocket = AsyncMock(state=State.OPEN)
+    synth.websocket_ready.set()
+    await asyncio.wait_for(asyncio.gather(first, synth.sender_task), timeout=2)
+
+    sent = [json.loads(call.args[0]) for call in synth.websocket.send.await_args_list]
+    expected = "Second" if retired == 1 else "First"
+    assert [(p["context_id"], p["transcript"]) for p in sent] == [(context, expected), (context, "")]
 
 
 async def test_sequence_retired_while_connecting_sends_nothing():
@@ -194,6 +251,20 @@ async def test_sequence_retired_while_connecting_sends_nothing():
     await asyncio.wait_for(synth.sender_task, timeout=2)
     await synth.handle_interruption()
     synth.websocket.send.assert_not_awaited()
+
+
+async def test_connect_failure_drops_the_queue_and_preserves_the_original_error():
+    synth = streaming_voice()
+    await synth.push(packet("First", -1))
+    first = synth.sender_task
+    await asyncio.sleep(0)
+    await synth.push(packet("Second", 2))
+    synth.connection_error = "Connection failed"
+    synth.websocket_ready.set()
+    await asyncio.wait_for(asyncio.gather(first, synth.sender_task), timeout=2)
+    assert synth.connection_error == "Connection failed"
+    assert not synth.open_contexts
+    assert not synth._pending_senders
 
 
 async def test_barge_in_cancels_handoff_and_reply_but_skips_completed_context():
@@ -220,3 +291,13 @@ async def test_barge_in_cancels_handoff_and_reply_but_skips_completed_context():
     assert {p["context_id"] for p in cancelled if p["cancel"]} == {first, second}
     assert synth.context_ids_to_ignore == {first, second}
     assert not synth.open_contexts
+
+    # Late audio and done frames from either interrupted context must not leak into the new reply.
+    await synth.push(packet("New", 3))
+    await synth.sender_task
+    synth.websocket.recv.side_effect = [
+        json.dumps({"context_id": first, "data": base64.b64encode(b"old").decode()}),
+        json.dumps({"context_id": second, "done": True}),
+        json.dumps({"context_id": synth.context_id, "data": base64.b64encode(b"new").decode()}),
+    ]
+    assert await asyncio.wait_for(anext(synth.receiver()), timeout=2) == b"new"
