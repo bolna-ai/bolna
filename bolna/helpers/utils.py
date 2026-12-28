@@ -30,6 +30,7 @@ from bolna.constants import (
     CARTESIA_PRONUNCIATION_DICT_MODEL_PREFIXES,
     CONTENT_POLICY_ERROR_MARKERS,
     HAN_CHARACTER_RANGES,
+    MAX_RESPONSE_TOKENS,
     PREPROCESS_DIR,
     PRE_FUNCTION_CALL_MESSAGE,
     SONIOX_REGION_HOSTS,
@@ -1246,6 +1247,17 @@ def format_error_message(component, provider, error_str):
     return f"{display} service{provider_str} error: {truncated}"
 
 
+def token_count(count):
+    """count as a whole number of tokens, or 0 if it is negative, not a number or above MAX_RESPONSE_TOKENS; None stays None."""
+    if count is None:
+        return None
+    try:
+        tokens = float(count)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return int(tokens) if 0 <= tokens <= MAX_RESPONSE_TOKENS else 0
+
+
 def convert_to_request_log(
     message,
     meta_info,
@@ -1264,6 +1276,10 @@ def convert_to_request_log(
     latency=None,
     tool_name=None,
 ):
+    # Counts come from the endpoint and may be malformed.
+    input_tokens, output_tokens, reasoning_tokens, cached_tokens = map(
+        token_count, (input_tokens, output_tokens, reasoning_tokens, cached_tokens)
+    )
     log = dict()
     log["direction"] = direction.value if isinstance(direction, Enum) else direction
     log["data"] = message
@@ -1286,6 +1302,8 @@ def convert_to_request_log(
                 llm_metadata = log.get("llm_metadata") or {}
                 if not isinstance(llm_metadata, dict):
                     llm_metadata = {}
+                # A copy: meta_info's dict is shared with the turn's follow-up calls.
+                llm_metadata = {k: v for k, v in llm_metadata.items() if k not in ("reasoning_tokens", "cached_tokens")}
                 if reasoning_tokens:
                     llm_metadata["reasoning_tokens"] = reasoning_tokens
                 if cached_tokens:
