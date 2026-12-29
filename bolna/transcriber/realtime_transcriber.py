@@ -136,11 +136,14 @@ class RealtimeTranscriber(BaseTranscriber):
                 if event.get("type") == "error":
                     error = event.get("error") or {}
                     raise ConnectionError(f"session refused: {error.get('code')}: {error.get('message')}")
-        except (ConnectionClosed, asyncio.TimeoutError, ConnectionError) as e:
-            await ws.close()
-            if isinstance(e, ConnectionError):
-                raise
-            raise ConnectionError(f"session did not start: {e!r}") from e
+        except BaseException as e:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            if isinstance(e, (ConnectionClosed, asyncio.TimeoutError)):
+                raise ConnectionError(f"session did not start: {e!r}") from e
+            raise
 
     def _frame_seconds(self, num_bytes: int) -> float:
         return num_bytes / ((1 if self.encoding == "mulaw" else 2) * self.sampling_rate)
