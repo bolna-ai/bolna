@@ -151,6 +151,9 @@ class GraphAgent(BaseAgent):
         # an instance. Populated lazily; a graph with no overrides never allocates one.
         self._conversation_llm_cache: "OrderedDict[str, Any]" = OrderedDict()
         self._conversation_llm_cache_max_size = 20
+        # Eviction closes a client off the turn's critical path. Keep the close owned by this call
+        # until it settles so teardown can drain even clients no longer in the cache.
+        self._closing_conversation_llm_tasks: set[asyncio.Task] = set()
         # The model each cached override client serves, by the same key.
         self.conversation_llm_models: Dict[str, str] = {}
         # The client serving the active node; interruption hooks follow this, not self.llm.
@@ -407,8 +410,7 @@ class GraphAgent(BaseAgent):
 
         return llm_class(**kwargs), kwargs
 
-    @staticmethod
-    def _close_conversation_llm(llm, label=""):
+    def _close_conversation_llm(self, llm, label=""):
         """Release an override client. Responses-mode clients hold a socket only close() drops."""
         close = getattr(llm, "close", None)
         if close is None:
@@ -416,7 +418,24 @@ class GraphAgent(BaseAgent):
         try:
             result = close()
             if asyncio.iscoroutine(result):
-                asyncio.create_task(result)
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    # A graph can also be constructed synchronously; no task can own the close then.
+                    asyncio.run(result)
+                else:
+                    task = loop.create_task(result)
+                    self._closing_conversation_llm_tasks.add(task)
+                    task.add_done_callback(lambda done: self._conversation_llm_close_done(done, label))
+        except Exception as e:
+            logger.error(f"Error closing conversation LLM override {label}: {e}")
+
+    def _conversation_llm_close_done(self, task, label):
+        self._closing_conversation_llm_tasks.discard(task)
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
         except Exception as e:
             logger.error(f"Error closing conversation LLM override {label}: {e}")
 
@@ -433,6 +452,10 @@ class GraphAgent(BaseAgent):
                     await result
             except Exception as e:
                 logger.error(f"Error closing conversation LLM override {key}: {e}")
+        # Retired clients are no longer in the cache. Their close tasks may still be waiting
+        # for the provider (the Responses WebSocket already has a bounded close timeout).
+        if self._closing_conversation_llm_tasks:
+            await asyncio.gather(*self._closing_conversation_llm_tasks, return_exceptions=True)
 
     def current_conversation_llm(self):
         """The client actually serving the active node — interruption hooks must target this one."""
