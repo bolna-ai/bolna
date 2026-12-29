@@ -157,7 +157,11 @@ class OPENAISynthesizer(BaseSynthesizer):
             api_key = kwargs.get("synthesizer_key", os.getenv("OPENAI_API_KEY"))
         self.endpoint = endpoint
         # Only a customer's endpoint takes extra params; OpenAI's own API never gets them.
-        self.extra_body = extra_body if endpoint else None
+        extra_body = dict(extra_body) if endpoint and extra_body else None
+        # A format among them also decides how the audio is read, so the request and the reading agree.
+        if extra_body and "response_format" in extra_body:
+            response_format = extra_body.pop("response_format")
+        self.extra_body = extra_body or None
         # Only our own servers are told the language; a customer's server never asked for the field.
         self.platform_endpoint = platform_endpoint
         self.pcm_sample_rate = int(pcm_sample_rate)

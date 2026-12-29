@@ -409,7 +409,7 @@ LLM_VENDOR_ENDPOINTS = {
     LLMProvider.SARVAM.value: ("https://api.sarvam.ai/v1", "SARVAM_API_KEY"),
 }
 # Speech request fields that shape what bolna sends and gets back; a custom TTS's extra_body may not set them.
-RESERVED_TTS_REQUEST_KEYS = frozenset({"model", "voice", "input", "response_format", "stream_format"})
+RESERVED_TTS_REQUEST_KEYS = frozenset({"model", "voice", "input", "stream_format"})
 
 LLM_DEFAULT_CONFIGS = {
     "summarization": {"model": "gpt-4.1-mini", "provider": "openai"},

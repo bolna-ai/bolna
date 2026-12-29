@@ -257,6 +257,9 @@ def _no_reserved_tts_keys(extra_body):
     reserved = sorted(RESERVED_TTS_REQUEST_KEYS.intersection(extra_body))
     if reserved:
         raise ValueError(f"extra_body cannot override request fields: {', '.join(reserved)}")
+    # The synthesizer reads the audio in this format, and it can read only these two.
+    if extra_body.get("response_format", "mp3") not in ("mp3", "pcm"):
+        raise ValueError("extra_body response_format must be mp3 or pcm")
     return extra_body
 
 
