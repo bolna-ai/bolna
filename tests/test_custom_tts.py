@@ -157,6 +157,14 @@ class TestExtraBody:
             "instructions": "calm",
         }
 
+    async def test_a_format_among_them_also_sets_how_the_audio_is_read(self, monkeypatch):
+        sent = {}
+        synth = _streaming_tts(monkeypatch, [_A], sent, response_format="mp3", extra_body={"response_format": "pcm"})
+        await _push(synth)
+        packets = [p async for p in _take(synth.generate(), 1)]
+        assert packets[0]["meta_info"]["format"] == "pcm"
+        assert sent["response_format"] == "pcm"
+
     def test_the_openai_provider_never_sends_them(self):
         assert SUPPORTED_SYNTHESIZER_MODELS["openai"](voice="alloy", extra_body={"speed": 1.3}).extra_body is None
 
@@ -165,12 +173,18 @@ class TestExtraBody:
         with pytest.raises(ValueError, match=key):
             CustomTTSConfig(voice="voice-1", model="tts-model", extra_body={key: "x"})
 
+    @pytest.mark.parametrize("audio_format", ["mp3", "pcm"])
+    def test_an_audio_format_bolna_can_read_is_accepted(self, audio_format):
+        config = CustomTTSConfig(voice="voice-1", model="tts-model", extra_body={"response_format": audio_format})
+        assert config.extra_body == {"response_format": audio_format}
+
     def test_the_field_alone_rejects_them_too(self):
         # The agent PATCH checks each provider_config field against its own type, without building the config.
         extra_body = TypeAdapter(CustomTTSConfig.model_fields["extra_body"].annotation)
         with pytest.raises(ValidationError):
             extra_body.validate_python({"response_format": "wav"})
         assert extra_body.validate_python({"speed": 1.3}) == {"speed": 1.3}
+        assert extra_body.validate_python({"response_format": "pcm"}) == {"response_format": "pcm"}
 
 
 class TestErrors:
@@ -304,7 +318,8 @@ def _streaming_tts(monkeypatch, chunks, sent=None, **kwargs):
         lambda **k: DefaultAsyncHttpxClient(**{**k, "transport": httpx.MockTransport(server)}),
     )
     kwargs.setdefault("sampling_rate", 24000)
-    return _custom_tts(response_format="pcm", task_manager_instance=_Sequences(), **kwargs)
+    kwargs.setdefault("response_format", "pcm")
+    return _custom_tts(task_manager_instance=_Sequences(), **kwargs)
 
 
 # 10 ms of speech-level audio at 24 kHz, the unit the stream is passed on in; each differs so order shows.
