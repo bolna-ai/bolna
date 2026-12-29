@@ -7,6 +7,7 @@ from typing import List, Tuple, AsyncGenerator, Optional, Dict
 from bolna.models import *
 from bolna.agent_types.base_agent import BaseAgent
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.conversation_history import latest_user_message
 from bolna.helpers.rag_service_client import RAGServiceClientSingleton
 from bolna.helpers.function_calling_helpers import guard_llm_base_url
 from bolna.helpers.utils import format_messages
@@ -206,8 +207,7 @@ class KnowledgeBaseAgent(BaseAgent):
         try:
             client = await RAGServiceClientSingleton.get_client(self.rag_server_url)
 
-            # After a tool call the last message is its result, so search with the caller's own words.
-            latest_message = next((m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"), "")
+            latest_message = latest_user_message(messages)
 
             rag_response = await client.query_for_conversation(
                 query=latest_message,
