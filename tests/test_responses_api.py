@@ -219,6 +219,64 @@ class TestResponsesAPIStreaming:
         assert payload.model_response[0]["function"]["name"] == "get_weather"
         assert payload.model_response[0]["id"] == "call_xyz"
 
+    @pytest.mark.parametrize("required", [["city"], []])
+    @pytest.mark.parametrize("bad_args", ["null", "[]", "123", '"hello"', '[["city", "NYC"]]'])
+    async def test_function_call_non_object_json_arguments(self, required, bad_args):
+        llm = _make_llm(
+            use_responses_api=True,
+            trigger_function_call=True,
+            api_params={
+                "get_weather": {
+                    "url": "https://api.example.com/weather",
+                    "method": "POST",
+                    "param": None,
+                    "api_token": "token_123",
+                }
+            },
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": required,
+                        },
+                    },
+                }
+            ],
+        )
+
+        fc_item = MagicMock()
+        fc_item.type = "function_call"
+        fc_item.id = "fc_item_1"
+        fc_item.name = "get_weather"
+        fc_item.call_id = "call_xyz"
+
+        events = [
+            _FakeStreamEvent("response.created", response=_FakeResponse("resp_fc")),
+            _FakeStreamEvent("response.output_item.added", item=fc_item),
+            _FakeStreamEvent("response.function_call_arguments.delta", delta=bad_args, item_id="fc_item_1"),
+            _FakeStreamEvent("response.completed", response=_FakeResponse("resp_fc")),
+        ]
+        llm.async_client.responses.create = AsyncMock(return_value=_async_iter(events))
+
+        chunks = [
+            chunk
+            async for chunk in llm.generate_stream(
+                [{"role": "user", "content": "Weather in NYC?"}],
+                synthesize=True,
+                meta_info=_make_meta_info(),
+            )
+        ]
+
+        fc_chunks = [c for c in chunks if c.is_function_call is True]
+        assert len(fc_chunks) == 1
+        assert fc_chunks[0].data.arguments == {}
+        assert fc_chunks[0].data.resp is None
+
     async def test_latency_data_populated(self):
         llm = _make_llm(use_responses_api=True)
 

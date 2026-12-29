@@ -187,3 +187,14 @@ def test_a_configured_tool_not_offered_this_turn_is_dropped_without_a_filler():
     assert acc.get_pre_call_message({}) is None
     assert acc.build_api_payload({}, meta_info, "") is None
     assert meta_info["_non_fatal_errors"][0]["error"] == "lookup"
+
+
+@pytest.mark.parametrize("tool_name", ["book", "lookup"])
+@pytest.mark.parametrize("bad_args", ["null", "[]", "123", '"hello"', '[["date", "friday"]]'])
+def test_non_object_json_arguments_do_not_raise_or_apply(tool_name, bad_args):
+    acc = _accumulator()
+    acc.process_delta([_delta(0, tool_name, bad_args, call_id="call-1")])
+    payload = acc.build_api_payload({}, {}, "")
+    assert payload is not None
+    assert payload.arguments == {}
+    assert payload.resp is None

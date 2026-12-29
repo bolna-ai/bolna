@@ -159,6 +159,8 @@ class ToolCallAccumulator:
 
         try:
             parsed_args = json.loads(arguments_received)
+            if not isinstance(parsed_args, dict):
+                raise TypeError(f"Expected JSON object for function arguments, got {type(parsed_args).__name__}")
             required_keys = tool_spec["function"].get("parameters", {}).get("required", [])
             if tool_spec["function"].get("parameters") is not None and all(k in parsed_args for k in required_keys):
                 convert_to_request_log(
@@ -173,7 +175,7 @@ class ToolCallAccumulator:
                 api_call_payload.arguments = dict(parsed_args)
             else:
                 api_call_payload.resp = None
-        except (json.JSONDecodeError, KeyError) as e:
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
             logger.error(f"Error parsing function arguments: {e}")
             api_call_payload.resp = None
 
