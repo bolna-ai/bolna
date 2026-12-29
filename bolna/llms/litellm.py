@@ -189,9 +189,10 @@ class LiteLLM(BaseLLM):
                     data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True
                 )
 
-        if synthesize and buffer.strip():
+        # Sent even when the buffer is empty: the synthesizer flushes the turn on this marker.
+        if synthesize:
             yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
-        elif not synthesize:
+        else:
             yield LLMStreamChunk(data=answer, end_of_stream=True, latency=latency_data)
 
         self.started_streaming = False
