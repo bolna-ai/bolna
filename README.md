@@ -262,6 +262,7 @@ These are the current supported ASRs Providers:
 | Provider | Environment variable to be added in `.env` |
 | --- | --- |
 | Deepgram | `DEEPGRAM_AUTH_TOKEN` |
+| Azure | `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` |
 | Zoom Scribe Live | `ZOOM_AI_API_KEY` |
 | Bolna (self-hosted, OpenAI Realtime transcription protocol) | `REALTIME_TRANSCRIBER_URL` (`{model}` is replaced by the model), `REALTIME_TRANSCRIBER_KEY` |
 

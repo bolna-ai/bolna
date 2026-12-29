@@ -451,6 +451,8 @@ class Transcriber(BaseModel):
     deepgram_host: Optional[str] = None
     deepgram_flux_host: Optional[str] = None
     deepgram_host_protocol: Optional[str] = None
+    # Azure Speech region the key belongs to; unset falls back to AZURE_SPEECH_REGION env.
+    region: Optional[str] = None
     # Opt out of Deepgram's Model Improvement Program (zero retention after processing).
     mip_opt_out: Optional[bool] = None
     # Flux model parameters

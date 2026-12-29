@@ -31,8 +31,8 @@ class AzureTranscriber(BaseTranscriber):
         super().__init__(input_queue)
         # Never set: the SDK owns the socket, not a task — see is_connected() override.
         self.transcription_task = None
-        self.subscription_key = os.getenv("AZURE_SPEECH_KEY")
-        self.service_region = os.getenv("AZURE_SPEECH_REGION")
+        self.subscription_key = kwargs.get("transcriber_key") or os.getenv("AZURE_SPEECH_KEY")
+        self.service_region = kwargs.get("region") or os.getenv("AZURE_SPEECH_REGION")
         self.push_stream = None
         self.recognizer = None
         # Kept so the SDK's connected event stays subscribed; connection_time is measured from connect_started_at.
@@ -225,6 +225,11 @@ class AzureTranscriber(BaseTranscriber):
             # run() reads this as "connection dead", so it must describe only this attempt.
             self.connection_error = None
             self.reset_billed_audio()
+
+            if not self.subscription_key:
+                raise ConnectionError("No Azure Speech key: set AZURE_SPEECH_KEY or pass transcriber_key")
+            if not self.service_region:
+                raise ConnectionError("No Azure Speech region: set AZURE_SPEECH_REGION or pass region")
 
             speech_config = speechsdk.SpeechConfig(subscription=self.subscription_key, region=self.service_region)
             speech_config.speech_recognition_language = self.recognition_language

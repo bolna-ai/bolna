@@ -48,7 +48,13 @@ async def test_connection_time_runs_until_the_service_connects(monkeypatch):
     sdk = fake_sdk(clock)
     monkeypatch.setattr(azure_transcriber, "time", clock)
     monkeypatch.setattr(azure_transcriber, "speechsdk", sdk)
-    t = AzureTranscriber(telephony_provider="twilio", input_queue=asyncio.Queue(), output_queue=asyncio.Queue())
+    t = AzureTranscriber(
+        telephony_provider="twilio",
+        input_queue=asyncio.Queue(),
+        output_queue=asyncio.Queue(),
+        transcriber_key="test-key",
+        region="test-region",
+    )
 
     await t.initialize_connection()
     assert t.connection_time is None
@@ -65,7 +71,13 @@ async def test_a_later_sdk_reconnect_keeps_the_first_connection_time(monkeypatch
     sdk = fake_sdk(clock)
     monkeypatch.setattr(azure_transcriber, "time", clock)
     monkeypatch.setattr(azure_transcriber, "speechsdk", sdk)
-    t = AzureTranscriber(telephony_provider="twilio", input_queue=asyncio.Queue(), output_queue=asyncio.Queue())
+    t = AzureTranscriber(
+        telephony_provider="twilio",
+        input_queue=asyncio.Queue(),
+        output_queue=asyncio.Queue(),
+        transcriber_key="test-key",
+        region="test-region",
+    )
 
     await t.initialize_connection()
     clock.now_s += 0.25
