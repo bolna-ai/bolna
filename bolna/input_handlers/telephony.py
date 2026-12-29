@@ -194,6 +194,10 @@ class TelephonyInputHandler(DefaultInputHandler):
                         f"{self.io_provider} websocket disconnected abnormally: code={e.code}, "
                         f"reason={getattr(e, 'reason', None)}, stream_sid={self.stream_sid}, call_sid={self.call_sid}"
                     )
+                # The socket is gone: a further receive_text() would raise RuntimeError and land in the
+                # generic handler below with a misleading traceback. End the stream once and stop.
+                self._end_input_stream("default")
+                break
 
             except Exception as e:
                 traceback.print_exc()
