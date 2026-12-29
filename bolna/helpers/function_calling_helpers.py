@@ -65,15 +65,6 @@ def _own_network():
 _BLOCKED_NETWORKS = _parse_blocked_networks(os.getenv("OUTBOUND_BLOCKED_CIDRS", "")) or _own_network()
 
 
-def _parse_blocked_domains(domains):
-    names = (entry.strip().lower().lstrip("*.") for entry in domains.split(","))
-    return tuple(f".{name}" for name in names if name)
-
-
-# Comma-separated public domains to refuse, each with its subdomains.
-_BLOCKED_DOMAINS = _parse_blocked_domains(os.getenv("OUTBOUND_BLOCKED_DOMAINS", ""))
-
-
 class SSRFError(ValueError):
     """Raised when an outbound request targets a non-public address or a blocked domain."""
 
@@ -381,6 +372,29 @@ def _dialed_host(host):
     return dialed
 
 
+def _parse_blocked_domains(domains):
+    suffixes = []
+    for entry in filter(None, (d.strip() for d in domains.split(","))):
+        try:
+            name = _dialed_host(entry.lstrip("*."))
+        except SSRFError:
+            name = ""
+        if _HOSTNAME.fullmatch(name):
+            suffixes.append(f".{name.rstrip('.')}")
+        else:
+            logger.error(f"Ignoring invalid OUTBOUND_BLOCKED_DOMAINS entry {entry!r}")
+    return tuple(suffixes)
+
+
+# Comma-separated public domains to refuse, each with its subdomains.
+_BLOCKED_DOMAINS = _parse_blocked_domains(os.getenv("OUTBOUND_BLOCKED_DOMAINS", ""))
+
+
+def is_blocked_domain(host):
+    """Whether the host, as clients dial it, is in OUTBOUND_BLOCKED_DOMAINS or under a domain that is."""
+    return f".{host.rstrip('.').lower()}".endswith(_BLOCKED_DOMAINS)
+
+
 def _literal_ip(host):
     """The address a host names directly, including legacy IPv4 forms such as 127.1 or 2130706433."""
     try:
@@ -433,7 +447,7 @@ def check_outbound_url(url):
     name = host.rstrip(".")
     if "." not in name or name.endswith(_NON_PUBLIC_SUFFIXES):
         raise SSRFError(f"Host {host!r} is not a public domain name")
-    if f".{name}".endswith(_BLOCKED_DOMAINS):
+    if is_blocked_domain(name):
         raise SSRFError(f"Host {host!r} is on a blocked domain")
     return host, port
 

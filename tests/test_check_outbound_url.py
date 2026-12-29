@@ -87,6 +87,43 @@ def test_check_outbound_url_allows_domains_that_are_not_blocked(blocked, monkeyp
     assert check_outbound_url("https://callback.example.com/") == ("callback.example.com", None)
 
 
+@pytest.mark.parametrize(
+    "entry", ["callback.example.", "*.callback.example", "CALLBACK.example", "callback\u3002example"]
+)
+def test_blocked_domain_entries_are_normalised(entry):
+    assert fch._parse_blocked_domains(entry) == (".callback.example",)
+
+
+def test_blocked_domain_entry_is_idna_encoded_like_the_host(monkeypatch):
+    monkeypatch.setattr(fch, "_BLOCKED_DOMAINS", fch._parse_blocked_domains("b\u00fccher.example"))
+    with pytest.raises(SSRFError, match="blocked domain"):
+        check_outbound_url("https://a.b\u00fccher.example/")
+
+
+@pytest.mark.parametrize(
+    "entry", ["https://callback.example", "callback.example/", "callback.example:443", "a..b", "*"]
+)
+def test_invalid_blocked_domain_entry_is_logged_and_skipped(entry, monkeypatch):
+    errors = []
+    monkeypatch.setattr(fch.logger, "error", errors.append)
+    assert fch._parse_blocked_domains(f"{entry},rebind.test") == (".rebind.test",)
+    assert errors == [f"Ignoring invalid OUTBOUND_BLOCKED_DOMAINS entry {entry!r}"]
+
+
+@pytest.mark.parametrize(
+    "host, blocked",
+    [
+        ("callback.example", True),
+        ("A.Callback.example.", True),
+        ("notcallback.example", False),
+        ("93.184.216.34", False),
+    ],
+)
+def test_is_blocked_domain(host, blocked, monkeypatch):
+    monkeypatch.setattr(fch, "_BLOCKED_DOMAINS", (".callback.example",))
+    assert fch.is_blocked_domain(host) is blocked
+
+
 async def test_validate_rejects_a_single_label_host_before_resolving(monkeypatch):
     async def fake_getaddrinfo(*args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
