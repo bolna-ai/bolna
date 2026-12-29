@@ -11,6 +11,7 @@ import audioop
 import os
 import traceback
 from collections import deque
+from contextlib import suppress
 
 from bolna.helpers.ssl_context import get_ssl_context
 from .base_synthesizer import BaseSynthesizer
@@ -360,7 +361,13 @@ class PixaSynthesizer(BaseSynthesizer):
                 "top_p": self.top_p,
                 "repetition_penalty": self.repetition_penalty,
             }
-            await websocket.send(json.dumps(config_message))
+            try:
+                await websocket.send(json.dumps(config_message))
+            except (Exception, asyncio.CancelledError):
+                # The monitor only owns the socket after this method returns it.
+                with suppress(Exception):
+                    await websocket.close()
+                raise
 
             if not self.connection_time:
                 self.connection_time = round((time.perf_counter() - start_time) * 1000)
