@@ -6,6 +6,7 @@ unknown key that Pydantic dropped on save, and the engine only ever read one age
 Unset fields inherit; a node that overrides nothing reuses the agent's own LLM instance.
 """
 
+import asyncio
 import os
 from contextlib import contextmanager
 
@@ -472,6 +473,114 @@ async def test_overrides_are_closed_on_teardown():
 
     assert sorted(closed) == ["gpt-4o", "gpt-5"]
     assert agent._conversation_llm_cache == {}
+
+
+async def test_teardown_awaits_evicted_responses_clients():
+    # Prewarming a graph with more distinct overrides than the cache limit retires a
+    # Responses client while its WebSocket close handshake is still pending.
+    from bolna.llms.openai_llm import OpenAIWSConnection
+
+    eviction_started = asyncio.Event()
+    release_eviction = asyncio.Event()
+    eviction_finished = asyncio.Event()
+    resident_clients_closed = asyncio.Event()
+    closed = []
+    sockets = {}
+
+    def make(**kwargs):
+        client = MagicMock()
+        if kwargs.get("model") == "gpt-4.1-mini":
+            return client
+        assert kwargs["use_responses_api"]
+        max_tokens = kwargs["max_tokens"]
+        socket = MagicMock()
+
+        async def close_socket():
+            if max_tokens == 200:
+                eviction_started.set()
+                await release_eviction.wait()
+                eviction_finished.set()
+            closed.append(max_tokens)
+            if len([n for n in closed if n != 200]) == 20:
+                resident_clients_closed.set()
+
+        socket.close = close_socket
+        connection = OpenAIWSConnection(api_key="test-key", url="wss://example.invalid")
+        connection._ws = socket
+        sockets[max_tokens] = connection
+        client.close = connection.disconnect
+        return client
+
+    nodes = [
+        {"id": f"n{i}", "prompt": "hi", "edges": [], "llm_config": {"model": "gpt-5.4-mini", "max_tokens": 200 + i}}
+        for i in range(21)
+    ]
+    with _agent(real_registry={"openai": make}, nodes=nodes, current_node_id="n0") as agent:
+        await asyncio.wait_for(eviction_started.wait(), 2)
+        assert len(agent._conversation_llm_cache) == 20
+        teardown = asyncio.create_task(agent.close_conversation_llm_overrides())
+        try:
+            await asyncio.wait_for(resident_clients_closed.wait(), 2)
+            await asyncio.sleep(0)
+            assert not teardown.done(), "call teardown returned while a retired socket was still open"
+        finally:
+            release_eviction.set()
+            await asyncio.wait_for(teardown, 2)
+            await asyncio.wait_for(eviction_finished.wait(), 2)
+
+    assert len(closed) == 21
+    assert all(connection._ws is None for connection in sockets.values())
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("close failed"), asyncio.CancelledError()])
+async def test_evicted_close_failure_does_not_abort_other_closes(failure, caplog):
+    closed = []
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    def make(**kwargs):
+        client = MagicMock()
+        model = kwargs["model"]
+
+        async def close():
+            if model == "m1":
+                started.set()
+                await release.wait()
+                raise failure
+            closed.append(model)
+
+        client.close = close
+        return client
+
+    with _agent(real_registry={"openai": make}) as agent:
+        agent._conversation_llm_cache_max_size = 1
+        for model in ("m1", "m2", "m3"):
+            agent._conversation_llm_for({"id": model, "llm_config": {"model": model}})
+        await asyncio.wait_for(started.wait(), 2)
+        teardown = asyncio.create_task(agent.close_conversation_llm_overrides())
+        release.set()
+        await asyncio.wait_for(teardown, 2)
+        assert sorted(closed) == ["m2", "m3"]
+        assert not agent._closing_conversation_llm_tasks
+        if isinstance(failure, RuntimeError):
+            assert "close failed" in caplog.text
+
+
+def test_synchronous_eviction_closes_async_client():
+    closed = []
+
+    def make(**kwargs):
+        client = MagicMock()
+        client.close = AsyncMock(side_effect=lambda: closed.append(kwargs["model"]))
+        return client
+
+    with _agent(real_registry={"openai": make}) as agent:
+        agent._conversation_llm_cache_max_size = 1
+        for model in ("m1", "m2"):
+            agent._conversation_llm_for({"id": model, "llm_config": {"model": model}})
+        assert closed == ["m1"]
+        asyncio.run(agent.close_conversation_llm_overrides())
+    assert closed == ["m1", "m2"]
 
 
 def test_overrides_are_prewarmed_at_graph_load():
