@@ -266,6 +266,11 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
             except Exception:
                 pass
             self._ws = None
+        # The dropped session never sends response.done for the response it had open. Forget that
+        # response, or the next commit waits out the turn gate and the next reply reports its words.
+        self._response_done_event.set()
+        self.open_response_id = None
+        self._current_response_transcript = ""
         # OpenAI has no resumption handle like Gemini's, so state is restored by rebuilding
         # the session config, whose instructions carry the transcript so far.
         await self.connect()
