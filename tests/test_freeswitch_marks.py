@@ -1,12 +1,18 @@
 """In-band playback marks on the FreeSWITCH webcall path: echoes end the turn, estimator is the fallback."""
 
 import asyncio
+import base64
+import io
 import json
+import wave
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
+from scipy.io import wavfile
 
 from bolna.enums import AudioPlaybackReason
+from bolna.helpers.utils import wav_bytes_to_pcm
 from bolna.input_handlers.telephony_providers.freeswitch import FreeSwitchInputHandler
 from bolna.output_handlers.telephony_providers.freeswitch import FreeSwitchOutputHandler
 
@@ -44,6 +50,42 @@ async def test_mark_sent_in_band_after_audio_frames():
     assert types[-1] == "mark", types
     assert all(t == "streamAudio" for t in types[:-1])
     assert json.loads(ws.send_text.await_args_list[-1].args[0])["name"] == "m-1"
+
+
+@pytest.mark.parametrize(
+    ("sample_width", "frames"),
+    [
+        (1, bytes([0, 128, 255])),
+        (2, bytes.fromhex("00800000007f")),
+        (3, bytes.fromhex("00008000000000007f")),
+        (4, bytes.fromhex("00000080000000000000007f")),
+    ],
+)
+async def test_wav_samples_are_sent_as_l16_before_the_mark(sample_width, frames):
+    handler, ws, _ = _make_output()
+    wav = io.BytesIO()
+    with wave.open(wav, "wb") as audio_file:
+        audio_file.setnchannels(1)
+        audio_file.setsampwidth(sample_width)
+        audio_file.setframerate(handler.sampling_rate)
+        audio_file.writeframes(frames)
+    packet = _packet(mark_id="wav-mark")
+    packet["data"] = wav.getvalue()
+
+    await handler.handle(packet)
+
+    audio, mark = [json.loads(call.args[0]) for call in ws.send_text.await_args_list]
+    assert audio["type"] == "streamAudio"
+    assert base64.b64decode(audio["data"]["audioData"]) == bytes.fromhex("00800000007f")
+    assert mark == {"type": "mark", "name": "wav-mark"}
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_float_wav_samples_are_clipped_to_pcm16(dtype):
+    wav = io.BytesIO()
+    wavfile.write(wav, 24000, np.array([-1.5, 0, 1.5], dtype=dtype))
+
+    assert wav_bytes_to_pcm(wav.getvalue()) == bytes.fromhex("01800000ff7f")
 
 
 @pytest.mark.asyncio
