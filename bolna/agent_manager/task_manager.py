@@ -536,6 +536,8 @@ class TaskManager(BaseManager):
     lid_playback_gate = None
     # Also class-level: the live-transcript hooks run on every call's hot paths, before __init__ may have set it.
     live_transcript = None
+    # Also class-level: every tool call reads this when it settles.
+    _deferred_transcripts = ()
 
     def __init__(
         self,
@@ -799,6 +801,8 @@ class TaskManager(BaseManager):
         self.execute_function_call_task = None
         # Set while a tool call executes so a parallel LID switch won't truncate it.
         self.function_call_in_flight = False
+        # Final transcripts heard while a tool call executes, delivered once it settles.
+        self._deferred_transcripts = []
         self.synthesizer_tasks = []
         self.synthesizer_task = None
         self._component_error = None
@@ -5443,6 +5447,7 @@ class TaskManager(BaseManager):
                         await self.__execute_function_call(next_step=next_step, **data.model_dump())
                     finally:
                         self.function_call_in_flight = False
+                        self._release_deferred_transcripts()
                     return
 
                 if latency:
@@ -6981,6 +6986,25 @@ class TaskManager(BaseManager):
             return
         await set_language(detected)
 
+    def _release_deferred_transcripts(self):
+        """Hand speech held back during a tool call to _listen_transcriber as one turn, in spoken order."""
+        if not self._deferred_transcripts:
+            return
+        held, self._deferred_transcripts = self._deferred_transcripts, []
+        meta_info = dict(held[-1].get("meta_info") or {})
+        speech_start = (held[0].get("meta_info") or {}).get("user_energy_start_ts_wall")
+        if speech_start is not None:
+            meta_info["user_energy_start_ts_wall"] = speech_start
+        content = " ".join(message["data"].get("content", "").strip() for message in held)
+        logger.info(f"Tool call settled; delivering deferred transcript {safe_log_text(content)}")
+        # Ahead of anything already queued: these words were spoken first.
+        waiting = []
+        while not self.transcriber_output_queue.empty():
+            waiting.append(self.transcriber_output_queue.get_nowait())
+        data = {**held[-1]["data"], "content": content, "was_eager": False}
+        for message in [{**held[-1], "data": data, "meta_info": meta_info}, *waiting]:
+            self.transcriber_output_queue.put_nowait(message)
+
     async def _listen_transcriber(self):
         temp_transcriber_message = ""
         try:
@@ -7175,6 +7199,7 @@ class TaskManager(BaseManager):
                             and not self.tools["input"].is_audio_being_played_to_user()
                             and not self.response_in_pipeline
                             and not self.regen_settle_armed()
+                            and not (self.function_call_in_flight and self._hangup_interruptible_window is not True)
                         ):
                             logger.info(f"Starting speculative LLM task")
 
@@ -7200,7 +7225,7 @@ class TaskManager(BaseManager):
                                 eager_user_row["asr_turn_id"] = eager_asr_turn_id
                             self.history.append(eager_user_row)
                         else:
-                            logger.info(f"Skipping speculative LLM (audio playing or welcome not done)")
+                            logger.info(f"Skipping speculative LLM (audio playing, tool in flight or welcome not done)")
 
                     elif isinstance(message.get("data"), dict) and message["data"].get("type", "") == "turn_resumed":
                         logger.info(f"TurnResumed: Cancelling speculative LLM task")
@@ -7251,6 +7276,14 @@ class TaskManager(BaseManager):
                         if self.function_call_in_flight and self._hangup_interruptible_window is not True:
                             logger.info(f"Tool call in flight; deferring barge-in transcript {transcript_content!r}")
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
+                            # An eager turn's words are already in history; it is the turn calling the tool.
+                            in_eager_turn = (
+                                message["data"].get("was_eager", False)
+                                and self.eager_llm_task is not None
+                                and (self.eager_meta_info or {}).get("eager_transcript") == transcript_content.strip()
+                            )
+                            if transcript_content.strip() and not in_eager_turn:
+                                self._deferred_transcripts.append(message)
                             continue
 
                         _meta = message.get("meta_info") or {}
