@@ -103,6 +103,7 @@ def streaming_task_manager(generate):
     tm = row_task_manager()
     tm.hangup_triggered = False
     tm.conversation_ended = False
+    tm.eager_meta_info = None
     tm.stream = True
     tm.turn_based_conversation = False
     tm.language = "en"

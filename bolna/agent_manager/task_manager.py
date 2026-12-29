@@ -50,6 +50,7 @@ from bolna.constants import (
     REGEN_SETTLE_EXCLUDED_TRANSCRIBERS,
     NON_EVIDENCE_MARK_TYPES,
     SWITCH_LANGUAGE_TOOL_DEFINITION,
+    EAGER_TOOL_HOLD_MAX_S,
     END_CALL_FUNCTION_PREFIX,
     TRANSFER_CALL_FUNCTION_PREFIX,
     END_CALL_TOOL_DEFINITION,
@@ -791,6 +792,8 @@ class TaskManager(BaseManager):
         self.eager_llm_task = None
         self.eager_history_snapshot = None
         self.eager_meta_info = None
+        # Resolved when the early turn settles: whether its reply may run a tool.
+        self.eager_tool_allowed = None
         self.llm_queue_task = None
         self.chat_watchdog_task = None
         self._chat_turn_in_flight = False
@@ -5384,6 +5387,8 @@ class TaskManager(BaseManager):
                     actual_reasoning_content = llm_message.reasoning_content
 
                 if trigger_function_call:
+                    if not await self._eager_tool_may_run(meta_info):
+                        return
                     self.function_call_in_flight = True  # so a parallel LID switch won't truncate it
                     # Only the model's arguments are logged; the other fields carry the tool's
                     # api_token, its auth headers and the whole conversation history.
@@ -5594,6 +5599,37 @@ class TaskManager(BaseManager):
 
         if meta_info.pop(HANGUP_AFTER_REPLY, False):
             await self.__hang_up_after_reply()
+
+    async def _eager_tool_may_run(self, meta_info):
+        """Hold an early reply's tool call until the caller's turn is over; dropping the reply cancels the wait."""
+        if self.eager_meta_info is None or self.eager_meta_info["sequence_id"] != meta_info.get("sequence_id"):
+            return True
+        allowed = self.eager_tool_allowed
+        await asyncio.wait({allowed}, timeout=EAGER_TOOL_HOLD_MAX_S)
+        if allowed.done():
+            return allowed.result()
+        logger.warning(f"Early turn not settled after {EAGER_TOOL_HOLD_MAX_S}s")
+        return not (self.hangup_triggered or self.conversation_ended)
+
+    def _adopt_eager_reply(self):
+        """Make the early reply the turn's reply, free to run its tool call."""
+        if not self.eager_tool_allowed.done():
+            self.eager_tool_allowed.set_result(True)
+        self.llm_task = self.eager_llm_task
+        self.eager_llm_task = None
+        self.eager_meta_info = None
+        self.eager_history_snapshot = None
+
+    def _keep_eager_reply(self):
+        """Settle an early turn whose final starts no new turn. A second tool call never runs beside one in flight."""
+        if self.eager_llm_task is None:
+            return
+        if not self.function_call_in_flight:
+            self._adopt_eager_reply()
+            return
+        if not self.eager_tool_allowed.done():
+            self.eager_tool_allowed.set_result(False)
+        self.eager_history_snapshot = None
 
     def _append_eager_llm_stub(self, meta_info):
         """Record an LLM turn's start immediately (sequence_id/turn_id/asr_turn_id/llm_start_ms)
@@ -7188,6 +7224,7 @@ class TaskManager(BaseManager):
 
                             self.eager_history_snapshot = len(self.history)
                             self.eager_meta_info = meta_info
+                            self.eager_tool_allowed = asyncio.get_running_loop().create_future()
                             self.eager_llm_task = asyncio.create_task(
                                 self._run_llm_task(create_ws_data_packet(eager_transcript, meta_info))
                             )
@@ -7240,6 +7277,7 @@ class TaskManager(BaseManager):
                             logger.info(
                                 f"Continuing the loop and ignoring the transcript received ({transcript_content}) in speech final as it is false interruption"
                             )
+                            self._keep_eager_reply()
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                             self._speech_started_before_welcome = False
                             self._welcome_sentence_ended.set()
@@ -7250,6 +7288,7 @@ class TaskManager(BaseManager):
                         # The interruptible goodbye is exempt: its result is already recorded.
                         if self.function_call_in_flight and self._hangup_interruptible_window is not True:
                             logger.info(f"Tool call in flight; deferring barge-in transcript {transcript_content!r}")
+                            self._keep_eager_reply()
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                             continue
 
@@ -7325,10 +7364,7 @@ class TaskManager(BaseManager):
                                 # sequence_id the eager reply's audio plays under, and the playback
                                 # gate silently refuses to arm on a meta without one.
                                 self._spawn_language_switch_decision(transcriber_message, self.eager_meta_info)
-                            self.llm_task = self.eager_llm_task
-                            self.eager_llm_task = None
-                            self.eager_meta_info = None
-                            self.eager_history_snapshot = None
+                            self._adopt_eager_reply()
                         else:
                             meta_info = self.__get_updated_meta_info(meta_info)
                             await self._handle_transcriber_output(next_task, transcriber_message, meta_info)

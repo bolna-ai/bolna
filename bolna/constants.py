@@ -173,6 +173,10 @@ REGEN_SETTLE_EXCLUDED_TRANSCRIBERS = ("deepgram",)
 # Deepgram closes a healthy turn within utterance_end_ms (1s floor), so a real speaker stays inside it.
 STUCK_AUDIO_GATE_RELEASE_S = 2.0
 
+# How long an early reply's tool call waits for the caller's turn to settle. Above the realtime transcriber's
+# stuck-turn limit, which settles a turn the server never does.
+EAGER_TOOL_HOLD_MAX_S = 5.0
+
 # Above __await_stream_sid's own 10s timeout, so that path is what ends the call.
 S2S_STREAM_SID_TIMEOUT_S = 12.0
 # How long an armed goodbye gets before the call is closed without it.
