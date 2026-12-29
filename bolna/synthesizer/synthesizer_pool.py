@@ -135,6 +135,12 @@ class SynthesizerPool:
     def abandon_open_turn(self):
         self.synthesizers[self.active_label].abandon_open_turn()
 
+    async def stop_turn(self, sequence_id):
+        stopped = await self.synthesizers[self.active_label].stop_turn(sequence_id)
+        if stopped:
+            self.open_turn.clear()
+        return stopped
+
     async def set_target_language(self, language):
         """A single voice with fallbacks follows the detected language as it does outside a pool."""
         set_language = getattr(self.synthesizers[self.active_label], "set_target_language", None)

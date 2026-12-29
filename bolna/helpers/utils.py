@@ -1398,6 +1398,16 @@ def convert_to_request_log(
     asyncio.create_task(write_request_logs(log, run_id))
 
 
+async def wait_for_event(event, timeout):
+    """True once the event is set, False on timeout. A cancel is never lost, unlike asyncio.wait_for before Python 3.12."""
+    waiter = asyncio.ensure_future(event.wait())
+    try:
+        done, _ = await asyncio.wait({waiter}, timeout=timeout)
+        return bool(done)
+    finally:
+        waiter.cancel()
+
+
 async def process_task_cancellation(asyncio_task, task_name):
     if asyncio_task is not None:
         try:

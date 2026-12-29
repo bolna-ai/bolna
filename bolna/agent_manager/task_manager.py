@@ -186,6 +186,7 @@ from bolna.helpers.utils import (
     convert_to_request_log,
     yield_chunks_from_memory,
     process_task_cancellation,
+    wait_for_event,
     pcm_to_ulaw,
     ulaw_to_pcm,
     format_error_message,
@@ -3966,9 +3967,7 @@ class TaskManager(BaseManager):
     async def wait_for_current_message(self):
         if self._caller_disconnected():
             return
-        try:
-            await asyncio.wait_for(self._turn_audio_flushed.wait(), timeout=3.0)
-        except asyncio.TimeoutError:
+        if not await wait_for_event(self._turn_audio_flushed, timeout=3.0):
             logger.warning("wait_for_current_message: synth pipeline flush timed out after 3s")
 
         entry_time = time.time()
@@ -6619,17 +6618,29 @@ class TaskManager(BaseManager):
             reason,
         )
 
-    def _drop_eager_reply(self, reason):
+    async def _drop_eager_reply(self, reason):
         """Drop the speculative reply. Cancelling its task does nothing once the reply has finished:
         its audio is then already synthesized and held (WAIT while the caller speaks) under a
         sequence id that is still valid, so it would play once the caller stops. Retiring the
         sequence makes the output loop BLOCK that audio instead."""
+        # Before the first await, or the goodbye task resumes and commits the disconnect.
+        if self._hangup_interruptible_window:
+            self._cancel_pending_hangup()
         if self.eager_llm_task is not None:
             self.eager_llm_task.cancel()
             self.eager_llm_task = None
         if self.eager_meta_info is not None:
-            self._retire_dropped_response(self.eager_meta_info, reason)
-            self.eager_meta_info = None
+            dropped, self.eager_meta_info = self.eager_meta_info, None
+            self._retire_dropped_response(dropped, reason)
+            # A reply already being heard is left to the barge-in, which also clears what is playing.
+            if self.tools["input"].is_audio_being_played_to_user():
+                return
+            flush_claim = self.turn_audio_flush_claims
+            stopped = await self.tools["synthesizer"].stop_turn(dropped["sequence_id"])
+            # A stopped turn sends no end of its own to settle these, unless a newer turn has claimed them.
+            if stopped and flush_claim == self.turn_audio_flush_claims:
+                self._turn_audio_flushed.set()
+                self._synthesis_awaiting_first_audio = False
 
     def kickoff_llm_generation(self, transcriber_message, meta_info):
         """Start the LLM turn for a final transcript (immediate path and settle-window path)."""
@@ -7206,7 +7217,7 @@ class TaskManager(BaseManager):
                         logger.info(f"TurnResumed: Cancelling speculative LLM task")
 
                         if self.eager_llm_task is not None:
-                            self._drop_eager_reply("eager_turn_resumed")
+                            await self._drop_eager_reply("eager_turn_resumed")
 
                             snapshot = getattr(self, "eager_history_snapshot", None)
                             if snapshot is not None and len(self.history) > snapshot:
@@ -7284,7 +7295,7 @@ class TaskManager(BaseManager):
                             # A regen is owed the merged turn, so drop the eager reply built without it.
                             logger.info("EagerEOT reply dropped: settle window armed — merging final into regen")
                             eager_stub_text = (self.eager_meta_info or {}).get("eager_transcript")
-                            self._drop_eager_reply("eager_regen_settle")
+                            await self._drop_eager_reply("eager_regen_settle")
                             self.eager_history_snapshot = None
                             # Pop only the stub: a merged turn reads differently and the regen answers it.
                             last_row = self.history[-1] if self.history else None

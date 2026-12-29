@@ -64,6 +64,8 @@ class StreamSynthesizer(BaseSynthesizer):
         self.current_turn_start_time = None
         self.current_turn_id = None
         self.current_sequence_id = None
+        # True when more than one sequence was pushed into the open turn, so stopping it would cut them all.
+        self.open_turn_is_shared = False
         # Canned speech (handoff, goodbye, ...) has no turn_id; the category is the only
         # way downstream can attribute its latency entry to the message that was spoken.
         self.current_message_category = None
@@ -275,6 +277,7 @@ class StreamSynthesizer(BaseSynthesizer):
                 self.text_queue = kept
                 logger.info(f"Dropped {dropped} stale text_queue entries on new turn start (seq={new_seq})")
             self.current_turn_start_time = time.perf_counter()
+            self.open_turn_is_shared = False
             self.ws_send_time = None
             self.current_turn_ttfb = None
             self.current_turn_socket = None
@@ -284,6 +287,8 @@ class StreamSynthesizer(BaseSynthesizer):
             self.current_tts_start_ms = meta_info.get("tts_start_ms")
             self.last_text_sent = False
             logger.info(f"Push new_turn text_len={len(meta_info.get('text', '') or '')}")
+        elif meta_info.get("sequence_id") != self.current_sequence_id:
+            self.open_turn_is_shared = True
         self.current_turn_id = meta_info.get("turn_id")
         self.current_sequence_id = meta_info.get("sequence_id")
         self.current_message_category = meta_info.get("message_category")
@@ -470,6 +475,13 @@ class StreamSynthesizer(BaseSynthesizer):
         self._upsert_turn_latency(entry)
         logger.info(f"{self.provider_name}: abandoned open turn seq={self.current_sequence_id}")
         self.reset_turn_state()
+
+    async def stop_turn(self, sequence_id):
+        if self.current_turn_start_time is None or self.current_sequence_id != sequence_id or self.open_turn_is_shared:
+            return False
+        self.abandon_open_turn()
+        await self.handle_interruption()
+        return True
 
     # ------------------------------------------------------------------
     # monitor_connection() — shared reconnect loop
