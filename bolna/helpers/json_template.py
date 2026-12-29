@@ -17,11 +17,13 @@ def _loads_or_none(text):
         return None
 
 
-def _placeholder_text(match, values):
+def _placeholder_text(match, values, unquoted=False):
     if OVERSIZED_FORMAT_NUMBER.search(match["conversion"]):
         raise ValueError(f"the width or precision of {match['name']} is too large")
     value = values[match["name"]]
-    if isinstance(value, (list, dict)):
+    # Outside quotes %s must write true, false and null, not Python's True, False and None.
+    literal = unquoted and match["conversion"].endswith("s") and (value is None or isinstance(value, bool))
+    if literal or isinstance(value, (list, dict)):
         value = json.dumps(value)
     return ("%" + match["conversion"]) % (value,)
 
@@ -61,7 +63,7 @@ def fill_json_template(template, values):
             return _fill_json_string(match["string"], values)
         if match["name"] is None:
             return "%"
-        value = _placeholder_text(match, values)
+        value = _placeholder_text(match, values, unquoted=True)
         # Outside quotes a value may be any JSON value, or several of them for a list the template opened.
         if _loads_or_none(f"[{value}]") is None:
             raise ValueError(f"the value of {match['name']} is not valid JSON where the template uses it")

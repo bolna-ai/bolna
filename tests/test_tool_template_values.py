@@ -76,6 +76,12 @@ def test_a_list_or_dict_value_stays_structured():
     assert _sent('{"items": %(items)s}', items=items) == {"items": items}
 
 
+@pytest.mark.parametrize("value", [True, False, None])
+def test_an_unquoted_boolean_or_null_is_sent_as_json(value):
+    template = '{"flag": %(flag)s, "list": [%(flag)s], "text": "%(flag)s"}'
+    assert _sent(template, flag=value) == {"flag": value, "list": [value], "text": str(value)}
+
+
 def test_a_missing_value_still_fails_the_request():
     with pytest.raises(KeyError):
         _sent('{"name": "%(name)s"}')
