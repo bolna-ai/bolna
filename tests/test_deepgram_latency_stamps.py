@@ -44,7 +44,7 @@ async def test_http_transcriber_latency_is_in_seconds(monkeypatch):
     t.input_queue.put_nowait(create_ws_data_packet(None, {"eos": True}))
 
     results = [packet async for packet in t.sender()]
-    await t.session.close()
+    await t.cleanup()
 
     meta_info = results[0]["meta_info"]
     assert meta_info["transcriber_latency"] == 0.25

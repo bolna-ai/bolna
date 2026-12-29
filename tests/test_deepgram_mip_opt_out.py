@@ -36,12 +36,9 @@ def test_streaming_url_omits_param_by_default(model):
     assert "mip_opt_out" not in _query(_transcriber(model=model).get_deepgram_ws_url())
 
 
-async def test_prerecorded_url_has_opt_out():
+def test_prerecorded_url_has_opt_out():
     t = _transcriber(stream=False, mip_opt_out=True)
-    try:
-        assert _query(t.api_url)["mip_opt_out"] == ["true"]
-    finally:
-        await t.session.close()
+    assert _query(t.api_url)["mip_opt_out"] == ["true"]
 
 
 def test_env_default_applies_when_unset(monkeypatch):

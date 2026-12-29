@@ -80,6 +80,7 @@ class DeepgramTranscriber(BaseTranscriber):
         self.interruption_signalled = False
         self.run_id = kwargs.get("run_id")
         self.mip_opt_out = resolve_deepgram_mip_opt_out(kwargs.get("mip_opt_out"))
+        self.session: aiohttp.ClientSession | None = None
         if not self.stream:
             self.api_url = f"https://{self.deepgram_host}/v1/listen?" + urlencode(
                 {"model": self.model, "language": self.language}
@@ -90,7 +91,6 @@ class DeepgramTranscriber(BaseTranscriber):
                 self.api_url += f"&tag={quote(self.run_id)}&extra={quote(f'run_id:{self.run_id}')}"
             if self.mip_opt_out:
                 self.api_url += "&mip_opt_out=true"
-            self.session = aiohttp.ClientSession()
             if self.keywords is not None:
                 keyword_list = [quote(entry) for entry in keyword_entries(self.keywords)]
                 if keyword_list:
@@ -555,7 +555,7 @@ class DeepgramTranscriber(BaseTranscriber):
         logger.info("Cleaning up Deepgram transcriber resources")
 
         # Close HTTP session (for non-streaming mode)
-        if hasattr(self, "session") and self.session and not self.session.closed:
+        if self.session is not None and not self.session.closed:
             try:
                 await self.session.close()
                 logger.info("Deepgram HTTP session closed")
@@ -605,12 +605,11 @@ class DeepgramTranscriber(BaseTranscriber):
 
         self.current_request_id = self.generate_request_id()
         self.meta_info["request_id"] = self.current_request_id
-        async with self.session as session:
-            async with session.post(self.api_url, data=audio_data, headers=headers) as response:
-                response_data = await response.json()
-                transcript = response_data["results"]["channels"][0]["alternatives"][0]["transcript"]
-                self.meta_info["transcriber_duration"] = response_data["metadata"]["duration"]
-                return create_ws_data_packet(transcript, self.meta_info)
+        async with self.session.post(self.api_url, data=audio_data, headers=headers) as response:
+            response_data = await response.json()
+            transcript = response_data["results"]["channels"][0]["alternatives"][0]["transcript"]
+            self.meta_info["transcriber_duration"] = response_data["metadata"]["duration"]
+            return create_ws_data_packet(transcript, self.meta_info)
 
     async def _check_and_process_end_of_stream(self, ws_data_packet, ws):
         if "eos" in ws_data_packet["meta_info"] and ws_data_packet["meta_info"]["eos"] is True:

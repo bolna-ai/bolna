@@ -1,6 +1,8 @@
-"""Unit tests for DeepgramTranscriber.deepgram_connect handshake-rejection messages."""
+"""Tests for Deepgram handshake errors and prerecorded HTTP transcription."""
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer as LocalTestServer
 from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
@@ -46,3 +48,43 @@ async def test_rejection_message_without_reason_is_unchanged(monkeypatch):
     assert str(exc.value) == (
         "Invalid handshake during Deepgram websocket connection: server rejected WebSocket connection: HTTP 400"
     )
+
+
+def test_prerecorded_transcriber_can_be_constructed_without_event_loop():
+    transcriber = DeepgramTranscriber(telephony_provider="playground", stream=False)
+    assert transcriber.session is None
+
+
+async def test_prerecorded_transcription_reuses_connection_until_cleanup():
+    transports = []
+
+    async def listen(request):
+        audio = (await request.read()).decode()
+        transports.append(request.transport)
+        return web.json_response(
+            {
+                "results": {"channels": [{"alternatives": [{"transcript": audio}]}]},
+                "metadata": {"duration": 1.0},
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/listen", listen)
+    transcriber = DeepgramTranscriber(telephony_provider="playground", stream=False, transcriber_key="test-key")
+    transcriber.meta_info = {}
+    try:
+        async with LocalTestServer(app) as server:
+            transcriber.api_url = str(server.make_url("/v1/listen"))
+            first = await transcriber._get_http_transcription(b"first")
+            session = transcriber.session
+            second = await transcriber._get_http_transcription(b"second")
+
+            assert first["data"] == "first"
+            assert second["data"] == "second"
+            assert transcriber.session is session
+            assert not session.closed
+            assert transports[0] is transports[1]
+    finally:
+        await transcriber.cleanup()
+
+    assert session.closed
