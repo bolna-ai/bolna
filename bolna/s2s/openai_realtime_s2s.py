@@ -106,19 +106,37 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
         started = time.time()
-        self._ws = await websockets.connect(url, additional_headers=headers, max_size=None)
-        # audio_start_ms / audio_end_ms count from the start of this session's audio.
-        self.reset_audio_frame_state()
+        ws = await websockets.connect(url, additional_headers=headers, max_size=None)
+        self._ws = ws
+        try:
+            # audio_start_ms / audio_end_ms count from the start of this session's audio.
+            self.reset_audio_frame_state()
 
-        event = json.loads(await self._ws.recv())
-        if event.get("type") != "session.created":
-            error = event.get("error", {})
-            raise ConnectionError(
-                f"OpenAI Realtime handshake failed: {error.get('message', event.get('type', 'unknown'))}"
-            )
+            event = json.loads(await ws.recv())
+            if event.get("type") != "session.created":
+                error = event.get("error", {})
+                raise ConnectionError(
+                    f"OpenAI Realtime handshake failed: {error.get('message', event.get('type', 'unknown'))}"
+                )
 
-        await self._send({"type": "session.update", "session": self._build_session_config()})
-        await self._await_session_updated()
+            await self._send({"type": "session.update", "session": self._build_session_config()})
+            await self._await_session_updated()
+        except BaseException:
+            if self._ws is ws:
+                self._ws = None
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            raise
+        if self._closed:
+            if self._ws is ws:
+                self._ws = None
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            return
         self.connection_time = (time.time() - started) * 1000
         logger.info(f"OpenAI Realtime connected in {self.connection_time:.0f}ms | model={self.model}")
 
@@ -260,6 +278,8 @@ class OpenAIRealtimeS2S(BaseS2SProvider):
                 return
 
     async def _reconnect(self) -> None:
+        if self._closed:
+            return
         if self._ws:
             try:
                 await self._ws.close()
