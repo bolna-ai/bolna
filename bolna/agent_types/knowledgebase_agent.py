@@ -134,7 +134,8 @@ class KnowledgeBaseAgent(BaseAgent):
         return {
             "collections": collections,
             "similarity_top_k": rag_config.get("similarity_top_k", 10),
-            "used_sources": used_sources,
+            # Unset when a config names its vector ids directly; retrieval matches each context against this list.
+            "used_sources": used_sources or [],
         }
 
     async def check_for_completion(self, messages, check_for_completion_prompt, meta_info=None):
