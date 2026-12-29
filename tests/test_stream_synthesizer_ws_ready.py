@@ -169,3 +169,38 @@ async def test_elevenlabs_v3_close_stops_the_redial_and_keep_alive():
     assert redial.cancelled() and keep_alive.cancelled()
     assert socket.closed and v3.websocket is None
     assert v3.conversation_ended is False
+
+
+async def test_monitor_connection_stops_once_conversation_ended():
+    synth = SlowConnectSynth(connect_delay_s=0)
+    synth.conversation_ended = True
+
+    await asyncio.wait_for(synth.monitor_connection(), timeout=1)
+
+    assert synth.connects == 0
+    assert synth.websocket is None
+
+
+async def test_monitor_connection_closes_socket_if_cleanup_ran_during_connect():
+    created = []
+
+    class RecordingSlowSynth(StreamSynthesizer):
+        def __init__(self):
+            super().__init__(provider_name="fake")
+
+        async def establish_connection(self):
+            await asyncio.sleep(0.05)
+            ws = FakeSocket()
+            created.append(ws)
+            return ws
+
+    synth = RecordingSlowSynth()
+    monitor = asyncio.create_task(synth.monitor_connection())
+    await asyncio.sleep(0.01)
+    await synth.cleanup()
+    await asyncio.wait_for(monitor, timeout=1)
+
+    assert len(created) == 1
+    assert created[0].closed
+    assert synth.websocket is None
+    assert not synth.websocket_ready.is_set()

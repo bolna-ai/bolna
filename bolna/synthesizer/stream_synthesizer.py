@@ -478,10 +478,17 @@ class StreamSynthesizer(BaseSynthesizer):
     async def monitor_connection(self):
         consecutive_failures = 0
 
-        while consecutive_failures < MAX_CONNECTION_FAILURES:
+        while consecutive_failures < MAX_CONNECTION_FAILURES and not self.conversation_ended:
             if not self._is_ws_connected():
                 logger.info(f"Re-establishing {self.provider_name} connection...")
                 result = await self.establish_connection()
+                if self.conversation_ended:
+                    if result is not None:
+                        try:
+                            await result.close()
+                        except Exception as e:
+                            logger.info(f"Error closing post-cleanup {self.provider_name} WebSocket: {e}")
+                    break
                 if result is None:
                     consecutive_failures += 1
                     logger.warning(
