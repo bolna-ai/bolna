@@ -299,8 +299,8 @@ async def test_elevenlabs_one_shot_renders_send_the_dictionaries(posted_bodies, 
 @pytest.mark.parametrize("model", ["sonic-3", "sonic-3.5", "sonic-3.6-2026-08-27", "sonic-preview"])
 async def test_cartesia_sends_the_dictionary_on_every_message(posted_bodies, model):
     synth = _cartesia(model, pronunciation_dict_id="pdict_1")
-    assert synth.form_payload("Welcome to Bolna")["pronunciation_dict_id"] == "pdict_1"
-    assert synth.form_payload("")["pronunciation_dict_id"] == "pdict_1"  # the closing message
+    assert synth.form_payload("Welcome to Bolna", "ctx-1")["pronunciation_dict_id"] == "pdict_1"
+    assert synth.form_payload("", "ctx-1")["pronunciation_dict_id"] == "pdict_1"  # the closing message
     await synth.synthesize("Welcome to Bolna")
     assert posted_bodies[0]["pronunciation_dict_id"] == "pdict_1"
 
@@ -308,7 +308,7 @@ async def test_cartesia_sends_the_dictionary_on_every_message(posted_bodies, mod
 @pytest.mark.parametrize("model", ["sonic-english", "sonic-2"])
 async def test_cartesia_older_models_do_not_receive_the_dictionary(posted_bodies, model):
     synth = _cartesia(model, pronunciation_dict_id="pdict_1")
-    assert "pronunciation_dict_id" not in synth.form_payload("hello")
+    assert "pronunciation_dict_id" not in synth.form_payload("hello", "ctx-1")
     await synth.synthesize("hello")
     assert "pronunciation_dict_id" not in posted_bodies[0]
 
@@ -546,7 +546,7 @@ async def test_cartesia_drops_a_rejected_dictionary_for_the_rest_of_the_call():
     # The turn that hit it ends on the frame's done, as before; later turns speak without it.
     assert await asyncio.wait_for(anext(synth.receiver()), 1) == b"\x00"
     assert synth.pronunciation_dict_id is None
-    assert "pronunciation_dict_id" not in synth.form_payload("Hello")
+    assert "pronunciation_dict_id" not in synth.form_payload("Hello", "ctx-1")
     assert record.call_args.args[0]["dictionaries"] == ["pdict_1"]
 
 
