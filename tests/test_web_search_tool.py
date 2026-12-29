@@ -316,3 +316,225 @@ async def test_cancelled_search_is_recorded_and_reraised():
     [detail] = tm.function_tool_api_call_details
     assert detail["status"] == "error"
     assert "cancelled" in detail["error"]
+
+
+# --- youcom provider ---
+
+
+class _FakeResponse:
+    def __init__(self, status=200, body="", json_body=None):
+        self.status = status
+        self._body = body
+        self._json = json_body
+
+    async def text(self):
+        return self._body
+
+    async def json(self, content_type=None):
+        return self._json
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeSession:
+    """Stands in for aiohttp.ClientSession and records the requests made through it."""
+
+    calls: list = []
+    timeouts: list = []
+    response: _FakeResponse = None
+
+    def __init__(self, timeout=None):
+        _FakeSession.timeouts.append(timeout)
+
+    def post(self, url, headers=None, json=None):
+        _FakeSession.calls.append({"method": "POST", "url": url, "headers": headers, "json": json})
+        return _FakeSession.response
+
+    def get(self, url, headers=None, params=None):
+        _FakeSession.calls.append({"method": "GET", "url": url, "headers": headers, "params": params})
+        return _FakeSession.response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _fake_http(monkeypatch, response):
+    _FakeSession.calls = []
+    _FakeSession.timeouts = []
+    _FakeSession.response = response
+    monkeypatch.setattr(web_search.aiohttp, "ClientSession", _FakeSession)
+    return _FakeSession
+
+
+YOUCOM_PAYLOAD = {
+    "results": {
+        "web": [
+            {
+                "title": "Bitcoin price today",
+                "url": "https://www.coindesk.com/price/bitcoin",
+                "description": "BTC is up.",
+                "snippets": ["ignored when description exists"],
+            }
+        ],
+        "news": [{"title": "BTC news", "url": "https://news.example.com/btc", "snippets": ["n1", "n2"]}],
+    },
+    "metadata": {},
+}
+
+
+def _mcp_result(payload=YOUCOM_PAYLOAD, structured=True):
+    result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
+    if structured:
+        result["structuredContent"] = payload
+    return {"jsonrpc": "2.0", "id": 1, "result": result}
+
+
+def _sse(*messages):
+    return "".join(f"event: message\ndata: {json.dumps(m)}\n\n" for m in messages)
+
+
+MCP_NOTIFICATION = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "ok"}}
+
+
+def test_youcom_provider_is_accepted_and_default_stays_openai():
+    assert WebSearchConfig(provider="youcom").provider == "youcom"
+    assert ToolsConfig(web_search={"enabled": True, "provider": "youcom"}).web_search.provider == "youcom"
+    assert WebSearchConfig().provider == "openai"
+    assert ToolsConfig(web_search={"enabled": True}).web_search.provider == "openai"
+
+
+async def test_youcom_keyed_rest_request_and_results():
+    get = AsyncMock(return_value=YOUCOM_PAYLOAD)
+    mcp = AsyncMock()
+    with patch(f"{MOD}._get_json", get), patch(f"{MOD}._search_youcom_mcp", mcp):
+        out = await run_web_search(
+            "btc price", _cfg(provider="youcom", api_key="ydc-key", max_results=4, timeout_seconds=6)
+        )
+
+    url, headers, params, timeout_s = get.await_args.args
+    assert url == web_search.YOUCOM_SEARCH_URL == "https://ydc-index.io/v1/search"
+    assert headers == {"X-API-Key": "ydc-key"}
+    assert params == {"query": "btc price", "count": 4}
+    assert timeout_s == 6
+    mcp.assert_not_awaited()
+    assert "1. Bitcoin price today - BTC is up. (source: coindesk.com)" in out
+    assert "2. BTC news - n1 n2 (source: news.example.com)" in out
+
+
+async def test_youcom_keyed_rest_uses_env_key_over_mcp(monkeypatch):
+    monkeypatch.setenv("YDC_API_KEY", "env-ydc")
+    get = AsyncMock(return_value={"results": {"web": []}})
+    mcp = AsyncMock()
+    with patch(f"{MOD}._get_json", get), patch(f"{MOD}._search_youcom_mcp", mcp):
+        out = await run_web_search("q", _cfg(provider="youcom"))
+    assert get.await_args.args[1] == {"X-API-Key": "env-ydc"}
+    mcp.assert_not_awaited()
+    assert out == NO_RESULTS
+
+
+async def test_youcom_keyed_rest_http_error_and_timeout(monkeypatch):
+    _fake_http(monkeypatch, _FakeResponse(status=401, body="invalid api key"))
+    assert await run_web_search("q", _cfg(provider="youcom", api_key="bad")) == SEARCH_UNAVAILABLE
+    [call] = _FakeSession.calls
+    assert call["method"] == "GET"
+    assert call["url"] == web_search.YOUCOM_SEARCH_URL
+
+    with patch(f"{MOD}._get_json", AsyncMock(side_effect=RuntimeError("HTTP 500: boom"))):
+        assert await run_web_search("q", _cfg(provider="youcom", api_key="k")) == SEARCH_UNAVAILABLE
+
+    async def slow(*_args):
+        await asyncio.sleep(1)
+
+    with patch(f"{MOD}._get_json", slow):
+        assert (
+            await run_web_search("q", _cfg(provider="youcom", api_key="k", timeout_seconds=0.01)) == SEARCH_UNAVAILABLE
+        )
+
+
+async def test_youcom_keyed_rest_sends_query_params_over_http(monkeypatch):
+    _fake_http(monkeypatch, _FakeResponse(json_body=YOUCOM_PAYLOAD))
+    out = await run_web_search("btc price", _cfg(provider="youcom", api_key="ydc-key", timeout_seconds=7))
+    [call] = _FakeSession.calls
+    assert call == {
+        "method": "GET",
+        "url": "https://ydc-index.io/v1/search",
+        "headers": {"X-API-Key": "ydc-key"},
+        "params": {"query": "btc price", "count": 3},
+    }
+    assert _FakeSession.timeouts[0].total == 7
+    assert "(source: coindesk.com)" in out
+
+
+async def test_youcom_keyless_mcp_sse_request_and_results(monkeypatch):
+    _fake_http(monkeypatch, _FakeResponse(body=_sse(MCP_NOTIFICATION, _mcp_result())))
+    get = AsyncMock()
+    with patch(f"{MOD}._get_json", get):
+        out = await run_web_search("btc price", _cfg(provider="youcom", max_results=2), fallback_openai_key="sk-agent")
+
+    get.assert_not_awaited()
+    [call] = _FakeSession.calls
+    assert call["url"] == web_search.YOUCOM_MCP_URL == "https://api.you.com/mcp/free"
+    assert call["headers"] == {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    assert "X-API-Key" not in call["headers"]
+    assert call["json"] == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "you-search", "arguments": {"query": "btc price", "count": 2}},
+    }
+    assert "1. Bitcoin price today - BTC is up. (source: coindesk.com)" in out
+
+
+async def test_youcom_keyless_mcp_json_body(monkeypatch):
+    _fake_http(monkeypatch, _FakeResponse(body=json.dumps(_mcp_result())))
+    out = await run_web_search("btc price", _cfg(provider="youcom"))
+    assert "1. Bitcoin price today - BTC is up. (source: coindesk.com)" in out
+
+
+async def test_youcom_keyless_mcp_falls_back_to_text_content(monkeypatch):
+    _fake_http(monkeypatch, _FakeResponse(body=json.dumps(_mcp_result(structured=False))))
+    out = await run_web_search("btc price", _cfg(provider="youcom"))
+    assert "1. Bitcoin price today - BTC is up. (source: coindesk.com)" in out
+
+
+async def test_youcom_keyless_mcp_multiline_sse_data(monkeypatch):
+    raw = json.dumps(_mcp_result(), indent=1)
+    body = "event: message\n" + "\n".join(f"data: {line}" for line in raw.splitlines()) + "\n\n"
+    _fake_http(monkeypatch, _FakeResponse(body=body))
+    out = await run_web_search("btc price", _cfg(provider="youcom"))
+    assert "(source: coindesk.com)" in out
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "bad arguments"}}),
+        _sse(MCP_NOTIFICATION, {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "internal"}}),
+        json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"isError": True, "content": [{"type": "text", "text": "nope"}]}}
+        ),
+        _sse(MCP_NOTIFICATION),
+        "not json at all",
+        json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "<html>"}]}}),
+    ],
+)
+async def test_youcom_keyless_mcp_errors_become_unavailable(monkeypatch, body):
+    _fake_http(monkeypatch, _FakeResponse(body=body))
+    assert await run_web_search("q", _cfg(provider="youcom")) == SEARCH_UNAVAILABLE
+
+
+async def test_youcom_keyless_mcp_http_error_becomes_unavailable(monkeypatch):
+    _fake_http(monkeypatch, _FakeResponse(status=429, body="rate limited"))
+    assert await run_web_search("q", _cfg(provider="youcom")) == SEARCH_UNAVAILABLE
+
+
+async def test_youcom_keyless_mcp_empty_results(monkeypatch):
+    _fake_http(monkeypatch, _FakeResponse(body=_sse(_mcp_result({"results": {"web": []}}))))
+    assert await run_web_search("q", _cfg(provider="youcom")) == NO_RESULTS
