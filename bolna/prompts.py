@@ -654,3 +654,6 @@ unbiased_user_transcript: "{detector_transcript}"
 live_user_transcript: "{active_transcript}"
 
 Respond with raw JSON only."""
+
+
+DEFAULT_ASSISTANT_PROMPT = "You are a helpful, friendly voice assistant. Keep your replies short and conversational."

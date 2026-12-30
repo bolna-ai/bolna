@@ -13,14 +13,23 @@ logger = configure_logger(__name__)
 
 
 class StreamingContextualAgent(BaseAgent):
-    def __init__(self, llm):
+    def __init__(self, llm, allow_voicemail_degradation=False):
         super().__init__()
         self.llm = llm
         self.conversation_completion_llm = OpenAiLLM(model=os.getenv("CHECK_FOR_COMPLETION_LLM", llm.model))
-        self.voicemail_llm = AzureLLM(
-            model=os.getenv("VOICEMAIL_DETECTION_LLM", "gpt-4.1-mini"),
-            base_url=os.getenv("AZURE_OPENAI_BASE_URL") or os.getenv("AZURE_OPENAI_ENDPOINT"),
-        )
+        try:
+            self.voicemail_llm = AzureLLM(
+                model=os.getenv("VOICEMAIL_DETECTION_LLM", "gpt-4.1-mini"),
+                base_url=os.getenv("AZURE_OPENAI_BASE_URL") or os.getenv("AZURE_OPENAI_ENDPOINT"),
+            )
+        except Exception as e:
+            # Voicemail detection needs Azure credentials that a turn-based (text-only)
+            # agent never does; only there may setup degrade to a no-op. Hosted agents
+            # keep failing fast so a broken Azure config never silently drops detection.
+            if not allow_voicemail_degradation:
+                raise
+            logger.warning(f"Voicemail detection disabled, Azure LLM not configured: {e}")
+            self.voicemail_llm = None
         self.history = [{"content": ""}]
 
     async def check_for_completion(self, messages, check_for_completion_prompt, meta_info=None):
@@ -55,6 +64,8 @@ class StreamingContextualAgent(BaseAgent):
         Returns:
             dict with 'is_voicemail': 'Yes' or 'No', 'latency_ms': float
         """
+        if self.voicemail_llm is None:
+            return {"is_voicemail": "No"}, {}
         try:
             detection_prompt = voicemail_detection_prompt or VOICEMAIL_DETECTION_PROMPT
             prompt = [
