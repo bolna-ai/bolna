@@ -126,6 +126,11 @@ def test_env_api_key_is_used(monkeypatch):
     assert llm.client.api_key == "env-ant-key"
 
 
+def test_strips_anthropic_prefix_for_backwards_compat():
+    llm = AnthropicLLM(model="anthropic/claude-sonnet-5-6", llm_key="test")
+    assert llm.model == "claude-sonnet-5-6"
+
+
 def test_request_shape_and_history_conversion():
     llm = _make_llm(api_tools=API_TOOLS, max_tokens=150, temperature=0.2)
     messages = [
