@@ -68,6 +68,7 @@ def test_a_sync_pattern_inside_the_audio_is_not_taken_for_a_frame():
 def test_audio_with_no_mp3_frame_has_no_mp3_length(data):
     assert mp3_duration_s(data) is None
 
+
 def test_a_xing_header_frame_states_the_whole_clip_length():
     """LAME writes its header at 64 kbps ahead of 32 kbps audio, so the header frame's own bitrate reports a quarter
     of the clip. Its frame count is the length that counts."""
