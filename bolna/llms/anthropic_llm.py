@@ -159,9 +159,7 @@ async def _anthropic_events_as_chat_chunks(events):
                 usage = getattr(event, "usage", None)
                 if usage is not None:
                     output_tokens = getattr(usage, "output_tokens", None)
-                prompt_details = (
-                    SimpleNamespace(cached_tokens=cached_tokens) if cached_tokens is not None else None
-                )
+                prompt_details = SimpleNamespace(cached_tokens=cached_tokens) if cached_tokens is not None else None
                 yield SimpleNamespace(
                     choices=[],
                     usage=SimpleNamespace(
