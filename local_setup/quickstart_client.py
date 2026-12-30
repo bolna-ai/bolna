@@ -150,9 +150,6 @@ async def receiver(ws):
             logging.error(e)
 
 
-stream = start_audio_stream()
-
-
 async def main():
     api_key = os.getenv("BOLNA_API_KEY", None)
     if api_key is not None:
@@ -161,13 +158,14 @@ async def main():
         }
     else:
         headers = None
-    async with websockets.connect(uri, open_timeout=None, extra_headers=headers) as ws:
+    async with websockets.connect(uri, open_timeout=None, additional_headers=headers) as ws:
         global play_audio_task
         tasks = [microphone(), emitter(ws), receiver(ws)]
         play_audio_task = asyncio.create_task(play_audio())
         await asyncio.gather(*tasks)
 
 
-print("Starting with the loop")
-# Run the asyncio event loop
-asyncio.run(main())
+if __name__ == "__main__":
+    stream = start_audio_stream()
+    print("Starting with the loop")
+    asyncio.run(main())
