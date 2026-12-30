@@ -989,25 +989,61 @@ MP3_BITRATES_KBPS = (
 MP3_SAMPLE_RATES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
 
 
+# Bytes of side information between a frame's header and the Xing/Info tag an encoder writes in its first frame,
+# by version (3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5) and mono/stereo.
+MP3_SIDE_INFO_BYTES = {(3, True): 17, (3, False): 32, (2, True): 9, (2, False): 17, (0, True): 9, (0, False): 17}
+
+
+def _mp3_frame_header(data: bytes, i: int):
+    """The Layer III frame header at i as (bitrate, sample_rate, samples_per_frame, frame_bytes, version, mono), or
+    None when the bytes there are not one."""
+    if data[i] != 0xFF or data[i + 1] & 0xE0 != 0xE0:
+        return None
+    version, layer = (data[i + 1] >> 3) & 0x3, (data[i + 1] >> 1) & 0x3
+    bitrate_index, rate_index = data[i + 2] >> 4, (data[i + 2] >> 2) & 0x3
+    if version == 1 or layer != 1 or bitrate_index in (0, 15) or rate_index == 3:
+        return None
+    bitrate = MP3_BITRATES_KBPS[0 if version == 3 else 1][bitrate_index] * 1000
+    sample_rate = MP3_SAMPLE_RATES[version][rate_index]
+    frame_bytes = (144 if version == 3 else 72) * bitrate // sample_rate
+    samples = 1152 if version == 3 else 576
+    return bitrate, sample_rate, samples, frame_bytes, version, (data[i + 3] >> 6) == 3
+
+
+def _declared_frame_count(data: bytes, i: int, version: int, mono: bool):
+    """The whole clip's frame count, when the frame at i is the Xing/Info header an encoder writes first, else None."""
+    tag = i + 4 + MP3_SIDE_INFO_BYTES[(version, mono)]
+    if len(data) < tag + 12 or data[tag : tag + 4] not in (b"Xing", b"Info"):
+        return None
+    # The frame count is optional: a tag may carry only a byte count or a seek table.
+    if not int.from_bytes(data[tag + 4 : tag + 8], "big") & 0x1:
+        return None
+    return int.from_bytes(data[tag + 8 : tag + 12], "big")
+
+
 def mp3_duration_s(data: bytes) -> float | None:
     """Seconds of MP3 audio in data, from the bitrate in its first Layer III frame header: exact for the
-    constant-bitrate MP3 TTS providers return, approximate for variable bitrate. None when no frame is found."""
+    constant-bitrate MP3 TTS providers return, approximate for variable bitrate. None when no frame is found.
+
+    A clip whose first frame is an encoder's Xing/Info header is read from the frame count that header carries.
+    That frame describes the whole file and its own bitrate is not the stream's - LAME writes one at 64 kbps ahead
+    of 32 kbps audio - so reading its bitrate would report a quarter of the clip's real length, and no single
+    frame's bitrate speaks for a variable-bitrate file at all."""
     start = 0
     if data[:3] == b"ID3" and len(data) >= 10:
         start = 10 + ((data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14 | (data[8] & 0x7F) << 7 | (data[9] & 0x7F))
     for i in range(start, len(data) - 3):
-        if data[i] != 0xFF or data[i + 1] & 0xE0 != 0xE0:
+        header = _mp3_frame_header(data, i)
+        if header is None:
             continue
-        version, layer = (data[i + 1] >> 3) & 0x3, (data[i + 1] >> 1) & 0x3
-        bitrate_index, rate_index = data[i + 2] >> 4, (data[i + 2] >> 2) & 0x3
-        if version == 1 or layer != 1 or bitrate_index in (0, 15) or rate_index == 3:
-            continue
-        bitrate = MP3_BITRATES_KBPS[0 if version == 3 else 1][bitrate_index] * 1000
-        frame_bytes = (144 if version == 3 else 72) * bitrate // MP3_SAMPLE_RATES[version][rate_index]
+        bitrate, sample_rate, samples, frame_bytes, version, mono = header
         following = i + frame_bytes + ((data[i + 2] >> 1) & 0x1)
         # A sync pattern inside audio data is not a frame: the next frame must start where this one ends.
         if following + 1 < len(data) and (data[following] != 0xFF or data[following + 1] & 0xE0 != 0xE0):
             continue
+        frames = _declared_frame_count(data, i, version, mono)
+        if frames is not None:
+            return frames * samples / sample_rate
         return (len(data) - i) * 8 / bitrate
     return None
 
