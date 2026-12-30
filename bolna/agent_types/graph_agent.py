@@ -235,6 +235,7 @@ class GraphAgent(BaseAgent):
                 "reasoning_effort",
                 "verbosity",
                 "reasoning_summary",
+                "thinking_budget",
                 "service_tier",
                 "use_responses_api",
                 "compact_threshold",

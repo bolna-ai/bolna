@@ -310,6 +310,11 @@ Bolna uses LiteLLM package to support multiple LLM integrations.
 These are the current supported LLM Provider Family:
 https://github.com/bolna-ai/bolna/blob/10fa26e5985d342eedb5a8985642f12f1cf92a4b/bolna/providers.py#L30-L47
 
+Anthropic (Claude) has a native provider over the Messages API, alongside OpenAI, Azure, Gemini
+and Bedrock. Set `ANTHROPIC_API_KEY` in the `.env` file and configure an agent with
+`"provider": "anthropic"` and a Claude model (e.g. `claude-haiku-4-5-20251001`). Extended thinking
+is opt-in via `thinking_budget` on the LLM config.
+
 For LiteLLM based LLMs, add either of the following to the `.env` file depending on your use-case:<br><br>
 `LITELLM_MODEL_API_KEY`: API Key of the LLM<br>
 `LITELLM_MODEL_API_BASE`: URL of the hosted LLM<br>
