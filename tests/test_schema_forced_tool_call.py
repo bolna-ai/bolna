@@ -245,3 +245,10 @@ async def test_a_call_the_server_streams_natively_passes_through_untouched():
 
     calls = [c.data for c in chunks if isinstance(c.data, FunctionCallPayload)]
     assert [(p.called_fun, p.arguments["user_id"]) for p in calls] == [(FETCH, "u-7")]
+
+
+async def test_a_decision_that_is_not_an_object_routes_nowhere():
+    # An unenforced server may answer with a decision that is a bare string, not the {"name": ...}
+    # object the schema asks for. That must route nowhere, not crash the routing read.
+    reply = '{"reasoning": "r", "decision": "transition_to_no_data"}'
+    assert await bolna_llm(Backend(constrained_reply(reply))).route(MSGS, ROUTING_TOOLS) is None
