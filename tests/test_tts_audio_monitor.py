@@ -57,6 +57,23 @@ def test_chunk_boundaries_do_not_change_the_result():
     assert only_reply(split) == only_reply(whole)
 
 
+@pytest.mark.parametrize("audio_format", ["mulaw", "pcm"])
+@pytest.mark.parametrize("end", [True, False])
+@pytest.mark.parametrize("extra", [0, 37])
+def test_carry_does_not_keep_the_last_chunk_alive(audio_format, end, extra):
+    monitor = TtsAudioMonitor(8000)
+    samples = np.arange(4 * 8000 + extra, dtype=np.int16)
+    data = mulaw(samples) if audio_format == "mulaw" else samples.tobytes()
+    observe_all(monitor, [data], audio_format=audio_format, end=end)
+
+    carry = monitor.replies[1].carry
+    decoded = audioop.ulaw2lin(data, 2) if audio_format == "mulaw" else data
+    assert carry.tobytes() == (b"" if end else decoded[4 * 8000 * 2 :])
+    # Even a zero-length NumPy view would pin the decoded audio for the rest of the call.
+    assert carry.base is None
+    assert only_reply(monitor)["audio_ms"] == 4000
+
+
 def test_silence_before_the_first_word_and_after_the_last_is_not_counted():
     monitor = TtsAudioMonitor(8000)
     observe_all(monitor, [mulaw(silence(1.5, 8000), speech(1, 8000), silence(2, 8000))])
