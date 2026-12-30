@@ -184,7 +184,7 @@ class _ReasonFirst:
             decision = reply["decision"]
             arguments = {**(decision.get("arguments") or {}), REASONING_KEY: reply.get(REASONING_KEY)}
             return decision["name"], json.dumps(arguments)
-        except (json.JSONDecodeError, KeyError, TypeError):
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
             logger.error(f"Reason-first routing reply was not a valid decision: {self.buffer[:200]!r}")
             return None, ""
 
