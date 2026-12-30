@@ -3,6 +3,7 @@ from typing import Optional
 from pydantic import BaseModel
 
 from bolna.enums import ChatRole, ResponseItemType
+from bolna.helpers.utils import strip_internal_tool_call_keys
 
 
 class ChatToolCallFunction(BaseModel):
@@ -43,9 +44,14 @@ INTERNAL_MESSAGE_KEYS = frozenset(
 
 def strip_internal_keys(messages: list[dict]) -> list[dict]:
     """Drop bolna's own bookkeeping keys, leaving every other key untouched."""
-    return [
-        {k: v for k, v in m.items() if k not in INTERNAL_MESSAGE_KEYS} if isinstance(m, dict) else m for m in messages
-    ]
+    stripped = []
+    for message in messages:
+        if isinstance(message, dict):
+            message = {k: v for k, v in message.items() if k not in INTERNAL_MESSAGE_KEYS}
+            if message.get("tool_calls"):
+                message["tool_calls"] = strip_internal_tool_call_keys(message["tool_calls"])
+        stripped.append(message)
+    return stripped
 
 
 class ChatToolFunction(BaseModel):

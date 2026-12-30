@@ -168,6 +168,7 @@ from bolna.helpers.utils import (
     is_valid_md5,
     get_required_input_types,
     format_messages,
+    strip_internal_tool_call_keys,
     normalized_similarity,
     restates_previous_text,
     safe_log_text,
@@ -3168,6 +3169,11 @@ class TaskManager(BaseManager):
     def __output_messages(self, history):
         """The call's messages for the transcript; with expressive tags on, the agent's lines without their tags."""
         messages = self._prepare_precise_transcript_messages(history)
+        for message in messages:
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    # The thought_signature stays: Gemini refuses a call replayed from these messages without it.
+                    call.pop("gemini_thoughts", None)
         if self.expressive_tags:
             for message in messages:  # copies: the LLM's own history keeps the tags it wrote
                 if message.get("role") == "assistant" and isinstance(message.get("content"), str):
@@ -5941,6 +5947,8 @@ class TaskManager(BaseManager):
             (self.kwargs.get("api_tools") or {}).get("tools"), called_fun
         ):
             arguments.pop("call_transfer_number", None)
+        if arguments.get("model_response"):
+            arguments["model_response"] = strip_internal_tool_call_keys(arguments["model_response"])
         return arguments
 
     def _transfer_webhook_arguments(self, called_fun, arguments, param):
