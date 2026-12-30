@@ -265,8 +265,21 @@ def test_explicit_litellm_routing_prefixes_bare_model():
 
 
 def test_already_prefixed_litellm_model_not_doubled():
-    agent = _real_agent(routing_provider="anthropic", routing_model="anthropic/claude-3-5-sonnet")
-    assert agent.routing_model == "anthropic/claude-3-5-sonnet"
+    from bolna.llms import LiteLLM
+
+    agent = _real_agent(routing_provider="groq", routing_model="groq/llama-3.3-70b-versatile")
+    assert agent.routing_model == "groq/llama-3.3-70b-versatile"
+    assert isinstance(agent.routing_llm, LiteLLM)
+
+
+def test_anthropic_routing_uses_the_native_provider():
+    # anthropic is a native provider now, so a bare claude model is not prefixed the way a
+    # LiteLLM backend's would be, and routing builds the Messages-API client directly.
+    from bolna.llms import AnthropicLLM
+
+    agent = _real_agent(routing_provider="anthropic", routing_model="claude-3-5-sonnet", routing_llm_key="ant-key")
+    assert agent.routing_model == "claude-3-5-sonnet"
+    assert isinstance(agent.routing_llm, AnthropicLLM)
 
 
 AZURE_ROUTING = {"routing_provider": "azure", "routing_model": "azure/gpt-4.1-mini"}

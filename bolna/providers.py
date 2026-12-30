@@ -51,7 +51,7 @@ from .output_handlers import (
     SipTrunkOutputHandler,
     FreeSwitchOutputHandler,
 )
-from .llms import OpenAiLLM, LiteLLM, AzureLLM, GeminiLLM, BedrockLLM
+from .llms import OpenAiLLM, LiteLLM, AzureLLM, GeminiLLM, BedrockLLM, AnthropicLLM
 from .s2s import GeminiLiveS2S, OpenAIRealtimeS2S
 from .enums import TelephonyProvider, SynthesizerProvider, TranscriberProvider, LLMProvider, S2SProvider
 from .constants import ELEVENLABS_DIALOGUE_MODEL_PREFIXES
@@ -144,7 +144,7 @@ SUPPORTED_LLM_PROVIDERS = {
     LLMProvider.CUSTOM.value: OpenAiLLM,
     LLMProvider.OLA.value: OpenAiLLM,
     LLMProvider.GROQ.value: LiteLLM,
-    LLMProvider.ANTHROPIC.value: LiteLLM,
+    LLMProvider.ANTHROPIC.value: AnthropicLLM,
     LLMProvider.DEEPSEEK.value: LiteLLM,
     LLMProvider.OPENROUTER.value: LiteLLM,
     LLMProvider.AZURE.value: AzureLLM,

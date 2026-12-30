@@ -24,6 +24,15 @@ def gemini_chunk_has_output(chunk):
     return bool(getattr(chunk, "candidates", None))
 
 
+# Anthropic's message_start and content_block_start carry no model output yet; the first delta does.
+_ANTHROPIC_PREAMBLE = ("message_start", "content_block_start", "content_block_stop")
+
+
+def anthropic_event_has_output(event):
+    """False for the events a Messages stream sends before the model produces anything."""
+    return getattr(event, "type", None) not in _ANTHROPIC_PREAMBLE
+
+
 async def close_stream(stream):
     """Close an SDK stream, or the async generator a Gemini stream is."""
     close = getattr(stream, "close", None) or stream.aclose

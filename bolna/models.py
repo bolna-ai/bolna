@@ -662,6 +662,8 @@ class Llm(BaseModel):
     use_responses_api: Optional[bool] = False
     compact_threshold: Optional[int] = None
     extra_body: Optional[Dict[str, Any]] = None
+    # Extended thinking budget for the anthropic provider; None leaves thinking off.
+    thinking_budget: Optional[int] = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def validate_reasoning_effort_for_model(self):
