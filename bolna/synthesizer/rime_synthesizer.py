@@ -13,7 +13,7 @@ from .stream_synthesizer import StreamSynthesizer
 from bolna.constants import RIME_TIME_SCALE_FACTOR_MAX, RIME_TIME_SCALE_FACTOR_MIN, RIME_TIME_SCALE_MODELS
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import convert_audio_to_wav
+from bolna.helpers.utils import convert_audio_to_wav, url_part
 from bolna.memory.cache.inmemory_scalar_cache import InmemoryScalarCache
 
 logger = configure_logger(__name__)
@@ -56,7 +56,7 @@ class RimeSynthesizer(StreamSynthesizer):
         self.use_mulaw = True
         self.caching = caching
 
-        self.ws_url = f"wss://users.rime.ai/ws2?speaker={self.voice_id}&modelId={self.model}&audioFormat=mulaw&samplingRate={self.sample_rate}"
+        self.ws_url = f"wss://users.rime.ai/ws2?speaker={url_part(self.voice_id)}&modelId={url_part(self.model)}&audioFormat=mulaw&samplingRate={self.sample_rate}"
         if self.supports_time_scale:
             self.ws_url += f"&timeScaleFactor={self.time_scale_factor}"
         self.api_url = "https://users.rime.ai/v1/rime-tts"

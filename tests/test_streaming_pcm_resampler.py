@@ -59,3 +59,20 @@ def test_same_rate_passes_through():
 def test_odd_byte_count_raises_like_one_shot_resample():
     with pytest.raises(ValueError):
         StreamingPcmResampler(24000, 8000).process(b"\x01")
+
+
+@pytest.mark.parametrize("source,target", [(8000, 16000), (16000, 16000), (22050, 8000), (44100, 16000)])
+@pytest.mark.parametrize("size", [1, 13, 1601])
+def test_flush_emits_only_pending_samples_and_resets(source, target, size):
+    pcm = _signal(source)[:size]
+    r = StreamingPcmResampler(source, target)
+    assert r.flush() == b""
+    expected = (
+        resample(pcm.tobytes(), target, format="pcm", original_sample_rate=source)
+        if source != target
+        else pcm.tobytes()
+    )
+    for _ in range(2):
+        actual = _stream(r, pcm, [1, 7, 127]).tobytes() + r.flush()
+        np.testing.assert_allclose(np.frombuffer(actual, np.int16), np.frombuffer(expected, np.int16), atol=1)
+        assert r.flush() == b""

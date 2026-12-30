@@ -24,6 +24,7 @@ class VoicemailHandler:
             self.enabled = False
         self.detected: bool = False
         self.check_task: Optional[asyncio.Task] = None
+        self.checked_text: Optional[str] = None  # what check_task judges
         self.check_count: int = 0
         self.detection_start_time: Optional[float] = None
         self.last_check_time: Optional[float] = None
@@ -91,8 +92,25 @@ class VoicemailHandler:
         try:
             self.check_count += 1
             self.check_task = asyncio.create_task(self._background_check(transcriber_message, meta_info, is_final))
+            self.checked_text = transcriber_message
         except Exception as e:
             logger.error(f"Error starting voicemail check background task: {e}")
+
+    async def check_now(self, transcriber_message: str, meta_info: dict, timeout: float) -> bool:
+        """Judge this text, waiting up to `timeout` s, for speech answered only once it is known not to be a machine.
+        True when the call reached voicemail; a check still running at the timeout goes on and can still hang up."""
+        if self.detected:
+            return True
+        if self.check_task is None or (self.checked_text or "").strip() != transcriber_message.strip():
+            self.cancel_task()  # a running check judges only part of this text, and the gate skips while it runs
+            self.trigger_check(transcriber_message, meta_info, is_final=True)
+        task = self.check_task
+        if task is not None and not task.done():
+            done, _ = await asyncio.wait([task], timeout=timeout)
+            # A detected voicemail's hangup cancels its own check; any other cancel is the call ending.
+            if task in done and not self.detected:
+                task.result()  # raises CancelledError then, as awaiting the check would
+        return self.detected
 
     def _record_latency(
         self, meta_info: dict, latency_ms=None, metadata: Optional[dict] = None, cancelled: bool = False
@@ -101,13 +119,15 @@ class VoicemailHandler:
         (ts_ms + turn_id) so it can be placed on the timeline. Also called on cancellation so a
         check interrupted by the call ending is still visible in observability."""
         metadata = metadata or {}
+        # The client the check ran on, so a cancelled or failed check (no metadata) still names it.
+        voicemail_llm = getattr(self.tm.tools.get("llm_agent"), "voicemail_llm", None)
         record = {
             "type": "voicemail_check",
             "latency_ms": latency_ms,
             "model": self.llm_model,
-            "provider": "azure",
+            "provider": getattr(voicemail_llm, "provider", None),
             "service_tier": metadata.get("service_tier"),
-            "llm_host": metadata.get("llm_host"),
+            "llm_host": metadata.get("llm_host") or getattr(voicemail_llm, "llm_host", None),
             "sequence_id": meta_info.get("sequence_id"),
             "turn_id": meta_info.get("turn_id"),
             "ts_ms": round(time.time() * 1000 - self.tm.conversation_start_init_ts, 2),

@@ -7,6 +7,7 @@ and DTMF forwarding.
 
 import asyncio
 import audioop
+import base64
 import json
 import time
 from types import SimpleNamespace
@@ -31,12 +32,12 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
     tm = TaskManager.__new__(TaskManager)
     tm.task_id = 0
     tm.run_id = "exec-123"
+    tm.non_fatal_llm_error_events = []
     tm.turn_based_conversation = turn_based
     tm.is_web_based_call = web
     tm.max_call_seconds = 0
     tm.default_io = io_provider == "default"
     tm.conversation_ended = False
-    tm.should_record = False
     tm.has_transfer = False
     tm.hangup_triggered = False
     tm._end_call_in_progress = False
@@ -60,6 +61,9 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
     tm._s2s_welcome_sent = True
     tm._s2s_agent_speaking = False
     tm._s2s_turn_seq = 0
+    tm.s2s_response_spoke = False
+    tm.s2s_first_response_closed = False
+    tm.s2s_speaking_sequence_id = 0
     tm._s2s_playout_until = 0.0
     tm.interruption_manager = MagicMock()
     tm.last_transmitted_timestamp = 0
@@ -77,6 +81,10 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
         trigger_response=AsyncMock(),
         can_prompt_during_tool_call=True,
         tool_call_finished=MagicMock(),
+        take_unfinished_turn=MagicMock(return_value=("", None)),
+        has_open_turn=MagicMock(return_value=False),
+        close_caller_utterance=MagicMock(return_value=[]),
+        set_sequence_id_source=MagicMock(),
     )
     output = SimpleNamespace(
         handle=AsyncMock(), handle_interruption=AsyncMock(), get_provider=MagicMock(return_value=io_provider)
@@ -221,6 +229,230 @@ class TestLoopTermination:
         provider.disconnect.assert_awaited_once()
 
 
+class _GoesQuietAfter:
+    """A Gemini socket that sends its frames, then goes silent the way it does once the caller is gone.
+    A callable among the frames runs at that point instead of being sent, and is awaited if async."""
+
+    def __init__(self, frames, on_quiet):
+        self.frames = list(frames)
+        self.on_quiet = on_quiet
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        while self.frames:
+            frame = self.frames.pop(0)
+            if callable(frame):
+                result = frame()
+                if asyncio.iscoroutine(result):
+                    await result
+                continue
+            return json.dumps(frame)
+        self.on_quiet()
+        await asyncio.Event().wait()
+
+    async def send(self, payload):
+        pass
+
+    async def close(self):
+        pass
+
+
+class TestHangupMidTurn:
+    """A caller who hangs up before the model finishes its turn (often mid-welcome) never gets
+    a turnComplete, which is where the turn's words and tokens are recorded."""
+
+    async def _run_call(self, frames_for):
+        """Run a Gemini call whose socket sends frames_for(tm), then goes quiet as the caller hangs up."""
+        tm = make_tm(io_provider="default", web=True, in_rate=16000)
+        tm.conversation_config = {}
+        tm.s2s = SimpleNamespace(welcome_audio_gate_ms=0)
+        tm.kwargs["agent_welcome_message"] = ""
+        tm.on_turn_usage = AsyncMock()
+        tm.user_spoke = False
+        tm._s2s_hangup_wait_s = 0.0
+        gemini = GeminiLiveS2S(system_prompt="p", voice="Kore", model="gemini-3.1-flash-live-preview", api_key="k")
+        gemini.connect = AsyncMock()
+        gemini._ws = _GoesQuietAfter(
+            frames_for(tm),
+            on_quiet=lambda: tm.audio_queue.put_nowait({"data": None, "meta_info": {"eos": True}}),
+        )
+
+        with (
+            patch.object(TaskManager, "_build_s2s_provider", return_value=gemini),
+            patch.object(TaskManager, "_s2s_output_loop", AsyncMock()),
+            patch.object(TaskManager, "_TaskManager__check_for_completion", AsyncMock()),
+            patch("bolna.agent_manager.task_manager.convert_to_request_log") as request_log,
+            patch("bolna.agent_manager.task_manager.S2S_TURN_CLOSE_GRACE_S", 0.3),
+        ):
+            runner = asyncio.create_task(tm._run_s2s_conversation())
+            done, _ = await asyncio.wait({runner}, timeout=5)
+            if runner not in done:
+                runner.cancel()
+                pytest.fail("run loop did not tear down after the caller hung up")
+        return tm, request_log
+
+    async def test_the_cut_off_turn_still_reaches_the_transcript_and_billing(self):
+        tm, request_log = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Hi, this is Surya "}}},
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                {"serverContent": {"outputTranscription": {"text": "from Comet."}}},
+            ]
+        )
+
+        tm.conversation_history.append_assistant.assert_called_once_with("Hi, this is Surya from Comet.")
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+        assert request_log.call_args.kwargs["output_tokens"] == 45
+        tm.on_turn_usage.assert_called_once_with(120, 45, 0)
+
+    async def test_a_turn_completing_as_the_call_ends_is_still_billed(self):
+        # Gemini lets go of a completed turn before handing it over, so teardown cannot find it.
+        _, request_log = await self._run_call(
+            lambda tm: [
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                lambda: setattr(tm, "conversation_ended", True),  # the hangup lands just before turnComplete
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+        assert request_log.call_args.kwargs["output_tokens"] == 45
+
+    async def test_a_turn_gemini_closes_after_the_hangup_is_billed_from_its_real_usage(self):
+        # Gemini can report a turn's usage only as it closes the turn, after the caller has gone.
+        tm, request_log = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Hi, this is Surya "}}},
+                lambda: _hang_up(tm),
+                {"serverContent": {"outputTranscription": {"text": "from Comet."}}},
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        tm.conversation_history.append_assistant.assert_called_once_with("Hi, this is Surya from Comet.")
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+        assert request_log.call_args.kwargs["output_tokens"] == 45
+
+    async def test_teardown_waits_out_the_welcome_audio_gemini_still_thinks_is_playing(self):
+        # Gemini holds turnComplete until its audio would have played out, well past the grace on its own.
+        one_second = base64.b64encode(_silence_pcm(24000)).decode()
+        tm, request_log = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Hi, this is Surya."}}},
+                lambda: _hang_up(tm),
+                {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": one_second}}]}}},
+                lambda: asyncio.sleep(0.6),
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+        # The call's billed length must not include this wait.
+        assert tm._s2s_hangup_wait_s >= 0.5
+
+    async def test_a_tool_still_running_at_hangup_never_reaches_the_model(self):
+        # Its result would have Gemini answer, and bill, a caller who has gone.
+        delivered = []
+
+        async def slow_tool():
+            await asyncio.sleep(0.1)
+            delivered.append(True)
+
+        await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Let me check."}}},
+                lambda: tm._s2s_track_task(asyncio.create_task(slow_tool()), call_id="c1"),
+                lambda: _hang_up(tm),
+            ]
+        )
+
+        assert delivered == []
+
+    async def test_the_callers_last_words_are_kept_without_waiting_for_a_reply(self):
+        # Gemini closes the caller's words only by answering, and with the caller gone that reply
+        # would be heard by nobody yet still billed.
+        tm, _ = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"inputTranscription": {"text": "Okay, bye."}}},
+                lambda: _hang_up(tm),
+            ]
+        )
+
+        tm.conversation_history.append_user.assert_called_once_with("Okay, bye.")
+        assert tm.user_spoke is True
+        assert tm._s2s_hangup_wait_s == 0.0
+
+    async def test_a_welcome_asked_for_but_not_yet_spoken_at_hangup_is_still_billed(self):
+        # Gemini is already generating the welcome; the caller just hung up before its first audio.
+        tm, request_log = await self._run_call(
+            lambda tm: [
+                lambda: tm.tools["s2s"].trigger_response("Say: Hi."),
+                lambda: _hang_up(tm),
+                {"serverContent": {"outputTranscription": {"text": "Hi."}}},
+                {"usageMetadata": {"promptTokenCount": 120, "responseTokenCount": 45}},
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        tm.conversation_history.append_assistant.assert_called_once_with("Hi.")
+        request_log.assert_called_once()
+        assert request_log.call_args.kwargs["input_tokens"] == 120
+
+    async def test_a_reply_interrupted_after_the_hangup_ends_the_wait(self):
+        # Gemini stops generating on a barge-in, so nothing is left to wait for.
+        tm, _ = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Our plans start "}}},
+                lambda: _hang_up(tm),
+                {"serverContent": {"interrupted": True}},
+            ]
+        )
+
+        tm.conversation_history.append_assistant.assert_called_once_with("Our plans start")
+        assert tm._s2s_hangup_wait_s < 0.2
+
+    async def test_caller_words_gemini_finalises_after_the_hangup_count_as_the_caller_speaking(self):
+        tm, _ = await self._run_call(
+            lambda tm: [
+                {"serverContent": {"outputTranscription": {"text": "Sure, "}}},
+                lambda: _hang_up(tm),
+                {"serverContent": {"inputTranscription": {"text": "thanks"}}},
+                {"serverContent": {"turnComplete": True}},
+            ]
+        )
+
+        tm.conversation_history.append_user.assert_called_once_with("thanks")
+        assert tm.user_spoke is True
+
+    async def test_the_wait_for_a_long_answer_is_capped(self):
+        five_seconds = base64.b64encode(_silence_pcm(24000 * 5)).decode()
+        with patch("bolna.agent_manager.task_manager.S2S_TURN_CLOSE_MAX_WAIT_S", 0.3):
+            started = time.time()
+            await self._run_call(
+                lambda tm: [
+                    {"serverContent": {"outputTranscription": {"text": "Let me explain."}}},
+                    lambda: _hang_up(tm),
+                    {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": five_seconds}}]}}},
+                ]
+            )
+
+        assert time.time() - started < 2
+
+
+async def _hang_up(tm):
+    tm.audio_queue.put_nowait({"data": None, "meta_info": {"eos": True}})
+    while not tm.conversation_ended:
+        await asyncio.sleep(0.01)
+
+
 class TestAudioIngest:
     async def test_mulaw_carrier_audio_is_decoded_and_upsampled(self):
         tm = make_tm(io_provider="twilio", in_rate=24000)
@@ -282,7 +514,7 @@ class TestAudioOutput:
 
     def test_hangup_audio_is_tagged_so_it_bypasses_interruption_gating(self):
         tm = make_tm()
-        tm._s2s_turn_seq = 1  # past the welcome turn, which carries its own category
+        tm.s2s_first_response_closed = True  # past the welcome turn, which carries its own category
         assert "message_category" not in tm._s2s_meta()
         tm._s2s_hangup_after_response = True
         assert tm._s2s_meta()["message_category"] == "agent_hangup"
@@ -327,7 +559,8 @@ class TestBargeInAccounting:
 
     async def test_speech_over_agent_audio_counts_as_an_interruption(self):
         tm = make_tm()
-        await self._run_events(tm, [s2s_events.AudioDelta(data=_silence_pcm(4800)), s2s_events.Interrupted()])
+        # 2s of 24k audio, so it is still playing at the barge-in even after a GC pause on a busy runner.
+        await self._run_events(tm, [s2s_events.AudioDelta(data=_silence_pcm(48000)), s2s_events.Interrupted()])
 
         tm.interruption_manager.on_interruption_triggered.assert_called_once()
 
@@ -360,7 +593,7 @@ class TestBargeInAccounting:
         tm.interruption_manager.on_interruption_triggered.assert_not_called()
         tm.interruption_manager.on_user_speech_started.assert_called_once()
 
-    async def test_agent_speech_window_opens_once_per_turn_and_closes_on_done(self):
+    async def test_agent_speech_window_extends_to_each_chunks_playout_end_and_outlives_done(self):
         tm = make_tm()
         await self._run_events(
             tm,
@@ -371,8 +604,10 @@ class TestBargeInAccounting:
             ],
         )
 
-        tm.interruption_manager.on_agent_speech_started.assert_called_once_with(0)
-        tm.interruption_manager.on_agent_speech_ended.assert_called_once()
+        first, second = tm.interruption_manager.on_agent_speech_started.call_args_list
+        assert first.args[0] == second.args[0] == 0
+        assert first.args[1] < second.args[1] == tm._s2s_playout_until
+        tm.interruption_manager.on_agent_speech_ended.assert_not_called()
         assert tm._s2s_turn_seq == 1
 
     async def test_a_completed_turn_after_a_barge_in_counts_as_recovery(self):
@@ -380,7 +615,7 @@ class TestBargeInAccounting:
         await self._run_events(
             tm,
             [
-                s2s_events.AudioDelta(data=_silence_pcm(4800)),
+                s2s_events.AudioDelta(data=_silence_pcm(48000)),  # 2s, still playing at the barge-in
                 s2s_events.Interrupted(),
                 s2s_events.AudioDelta(data=_silence_pcm(4800)),
                 s2s_events.ResponseDone(transcript="sure", usage=None),
@@ -401,7 +636,7 @@ class TestWelcomeMessageMarking:
 
     def test_later_turns_are_not_tagged(self):
         tm = make_tm()
-        tm._s2s_turn_seq = 1
+        tm.s2s_first_response_closed = True
         assert "message_category" not in tm._s2s_meta()
 
     def test_hangup_tagging_wins_over_the_welcome_tag(self):
@@ -591,7 +826,7 @@ class TestHangupAndFillerParity:
     spoken by the model instead."""
 
     async def test_configured_hangup_message_becomes_the_models_goodbye(self):
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         tm.call_hangup_message_config = "Thanks for calling Acme, goodbye."
         tm.language = "en"
         with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
@@ -601,7 +836,7 @@ class TestHangupAndFillerParity:
         assert "Thanks for calling Acme, goodbye." in sent
 
     async def test_default_goodbye_when_none_configured(self):
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         tm.call_hangup_message_config = None
         tm.language = "en"
         with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
@@ -630,7 +865,12 @@ class TestHangupAndFillerParity:
     @pytest.mark.parametrize("tool_name", ["book", WEB_SEARCH_FUNCTION_NAME])
     async def test_gemini_tool_call_is_answered_without_a_client_turn(self, tool_name):
         # Any client turn would interrupt Gemini and cancel the call before its result lands.
-        tm = make_tm(tools_params={"book": {"url": "https://api.example/book", "pre_call_message": "One moment."}})
+        tm = make_tm(
+            tools_params={
+                "book": {"url": "https://api.example/book", "pre_call_message": "One moment."},
+                WEB_SEARCH_FUNCTION_NAME: {},
+            }
+        )
         tm.language = "en"
         tm.web_search_config = SimpleNamespace(provider="openai")
         tm._run_web_search = AsyncMock(return_value="Search results")
@@ -653,7 +893,7 @@ class TestHangupAndFillerParity:
         assert gemini._ws.sent[0]["toolResponse"]["functionResponses"][0]["id"] == "c1"
 
     async def test_end_call_gets_no_filler(self):
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         tm.call_hangup_message_config = None
         tm.language = "en"
         with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
@@ -829,7 +1069,7 @@ class TestSilenceHangupDuringTool:
 
 class TestToolDispatch:
     async def test_end_call_defers_hangup_until_the_goodbye_finishes(self):
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
             await tm._s2s_execute_tool(s2s_events.FunctionCall(name="end_call", call_id="c1", arguments="{}"))
 
@@ -843,7 +1083,7 @@ class TestToolDispatch:
         # Arming it before the commit let the tool-call turn's own response.done consume the
         # flag, cutting the caller off before the goodbye was ever spoken. commit waits on
         # that response.done, so anything armed after it can only fire on the goodbye.
-        tm = make_tm()
+        tm = make_tm(tools_params={"end_call": {}})
         armed_at_commit = {}
 
         async def record_state():
@@ -875,6 +1115,33 @@ class TestToolDispatch:
         message = tm.buffered_output_queue.get_nowait()
         assert message["data"] == b"\x00"
         assert message["meta_info"]["end_of_synthesizer_stream"] is True
+
+    @pytest.mark.parametrize(
+        ("declared", "expected"),
+        [(("reason",), "+15550000002"), (("reason", "call_transfer_number"), "+15550000001")],
+        ids=["fixed_number", "model_picks"],
+    )
+    async def test_transfer_pre_call_webhook_names_the_number_the_transfer_dials(self, declared, expected):
+        tm = make_tm()
+        tm.kwargs["api_tools"]["tools"] = [
+            {
+                "type": "function",
+                "function": {"name": "transfer_call", "parameters": {"properties": dict.fromkeys(declared, {})}},
+            }
+        ]
+        tm.fire_pre_call_webhook = MagicMock()
+        tm.language = "en"
+        tm.tools["s2s"].can_prompt_during_tool_call = False
+        params = {
+            "pre_call_webhook_url": "https://hook.example/notify",
+            "param": {"call_transfer_number": "+15550000002"},
+        }
+
+        await tm._s2s_before_tool_request(
+            "transfer_call", {"reason": "x", "call_transfer_number": "+15550000001"}, params, {}
+        )
+
+        assert tm.fire_pre_call_webhook.call_args.args[2]["call_transfer_number"] == expected
 
     async def test_transfer_call_reuses_the_shared_webhook_path(self):
         tm = make_tm(tools_params={"transfer_call": {"url": "https://hook.example/transfer"}})
@@ -1002,8 +1269,22 @@ class TestToolDispatch:
             await tm._s2s_execute_tool(s2s_events.FunctionCall(name="book", call_id="c1", arguments='{"day":"mon"}'))
 
         assert api.await_args.kwargs["url"] == "https://api.example/book"
-        assert api.await_args.kwargs["day"] == "mon"
+        assert api.await_args.kwargs["arguments"] == {"day": "mon"}
         assert tm.tools["s2s"].send_function_result.await_args.args[2] == '{"ok":1}'
+
+    @pytest.mark.parametrize("name", ["send_otp", "end_call_now", "transfer_call_to_sales"])
+    async def test_a_tool_that_is_not_configured_is_refused_back_to_the_model(self, name):
+        tm = make_tm(tools_params={"book": {"url": "https://api.example/book"}})
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch("bolna.agent_manager.task_manager.trigger_api", new=AsyncMock()) as api,
+        ):
+            await tm._s2s_execute_tool(s2s_events.FunctionCall(name=name, call_id="c1", arguments="{}"))
+
+        api.assert_not_awaited()
+        assert tm._s2s_hangup_after_response is False
+        assert "No such tool" in tm.tools["s2s"].send_function_result.await_args.args[2]
+        assert [e["error"] for e in tm.non_fatal_llm_error_events] == [name]
 
     async def test_a_bare_name_runs_the_prefixed_custom_tool(self):
         # A model may call a custom tool without its prefix; it must still reach the tool, be
@@ -1025,6 +1306,83 @@ class TestToolDispatch:
         assert tm._start_api_call_detail.call_args.kwargs["called_fun"] == "custom_task_book"
         assert {c.kwargs["tool_name"] for c in log.call_args_list} == {"custom_task_book"}
         assert tm.tools["s2s"].send_function_result.await_args.args[:2] == ("c1", "book")
+
+    @pytest.mark.parametrize("written", [{}, {"execution_id": "exec-made-up"}], ids=["left_out", "made_up"])
+    async def test_a_custom_tool_and_its_pre_call_webhook_carry_the_calls_own_execution_id(self, written):
+        tm = make_tm(
+            tools_params={
+                "book": {
+                    "url": "https://api.example/book",
+                    "param": {"day": "%(day)s", "execution_id": "%(execution_id)s"},
+                    "pre_call_webhook_url": "https://hook.example/notify",
+                }
+            }
+        )
+        tm.fire_pre_call_webhook = MagicMock()
+        tm._start_api_call_detail = MagicMock(return_value={})
+        tm._finalize_api_call_detail = MagicMock()
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch(
+                "bolna.agent_manager.task_manager.trigger_api",
+                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
+            ) as api,
+        ):
+            await tm._s2s_execute_tool(
+                s2s_events.FunctionCall(name="book", call_id="c1", arguments=json.dumps({"day": "mon", **written}))
+            )
+
+        assert api.await_args.kwargs["arguments"] == {"day": "mon", "execution_id": "exec-123"}
+        assert tm.fire_pre_call_webhook.call_args.args[2]["execution_id"] == "exec-123"
+
+    async def test_a_custom_tool_gets_the_calls_own_call_sid_and_stream_sid(self):
+        tm = make_tm(
+            tools_params={
+                "book": {
+                    "url": "https://api.example/book",
+                    "param": {"day": "%(day)s", "call_sid": "%(call_sid)s", "stream_sid": "%(stream_sid)s"},
+                }
+            }
+        )
+        tm.tools["input"].get_call_sid = MagicMock(return_value="CA-own")
+        tm.stream_sid = "MZ-own"
+        tm._start_api_call_detail = MagicMock(return_value={})
+        tm._finalize_api_call_detail = MagicMock()
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch(
+                "bolna.agent_manager.task_manager.trigger_api",
+                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
+            ) as api,
+        ):
+            await tm._s2s_execute_tool(
+                s2s_events.FunctionCall(
+                    name="book", call_id="c1", arguments=json.dumps({"day": "mon", "call_sid": "made-up"})
+                )
+            )
+
+        assert api.await_args.kwargs["arguments"] == {"day": "mon", "call_sid": "CA-own", "stream_sid": "MZ-own"}
+
+    async def test_a_transfer_and_its_pre_call_webhook_carry_the_calls_own_execution_id(self):
+        tm = make_tm(
+            tools_params={
+                "transfer_call": {
+                    "url": "https://hook.example/transfer",
+                    "pre_call_webhook_url": "https://hook.example/notify",
+                }
+            }
+        )
+        tm.fire_pre_call_webhook = MagicMock()
+        tm._execute_transfer_call_webhook = AsyncMock()
+        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+            await tm._s2s_execute_tool(
+                s2s_events.FunctionCall(
+                    name="transfer_call", call_id="c1", arguments='{"reason":"x","execution_id":"exec-made-up"}'
+                )
+            )
+
+        assert tm._execute_transfer_call_webhook.await_args.args[3] == {"reason": "x", "execution_id": "exec-123"}
+        assert tm.fire_pre_call_webhook.call_args.args[2]["execution_id"] == "exec-123"
 
     async def test_custom_tool_forwards_the_configured_headers(self):
         # The field is `headers` everywhere else; reading `header` sends every authenticated

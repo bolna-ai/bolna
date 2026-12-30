@@ -464,7 +464,7 @@ async def test_tool_call_becomes_a_function_call_chunk():
     assert len(fc) == 1
     payload = fc[0].data
     assert payload.called_fun == "book_slot"
-    assert payload.slot == "3pm"
+    assert payload.arguments == {"slot": "3pm"}
     assert payload.tool_call_id == "toolu_1"
     assert payload.model_response[0]["function"]["arguments"] == '{"slot":"3pm"}'
 

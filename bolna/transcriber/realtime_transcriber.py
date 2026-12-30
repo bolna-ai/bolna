@@ -9,10 +9,10 @@ import time
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
-from bolna.enums import TelephonyProvider
+from bolna.enums import TelephonyProvider, TranscriberProvider
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
+from bolna.helpers.utils import create_ws_data_packet, model_endpoint, timestamp_ms
 
 from .base_transcriber import BaseTranscriber
 
@@ -29,7 +29,10 @@ class RealtimeTranscriber(BaseTranscriber):
     STUCK_TURN_S = 4.0
     # The server's end-of-turn silence when a session sets none; STUCK_TURN_S was sized for it.
     SERVER_SILENCE_MS = 500
+    TRANSCRIBER_PROVIDER = TranscriberProvider.BOLNA.value
     EOS_DRAIN_S = 5.0
+    SUBPROTOCOLS = None
+    SESSION_READY_EVENTS = SESSION_READY
     # Read by task_manager: this transcriber starts speculative replies.
     eager_end_of_turn = True
 
@@ -53,7 +56,7 @@ class RealtimeTranscriber(BaseTranscriber):
         self.stream = stream
         self.encoding = encoding
         self.sampling_rate = int(sampling_rate)
-        self.url = os.getenv("REALTIME_TRANSCRIBER_URL", "").replace("{model}", model)
+        self.url = model_endpoint(os.getenv("REALTIME_TRANSCRIBER_URL", ""), model)
         self.api_key = kwargs.get("transcriber_key") or os.getenv("REALTIME_TRANSCRIBER_KEY", "")
         # Only the provider-specific setting: the generic `vad_threshold` defaults to 0.5 for every agent.
         bolna_config = kwargs.get("bolna_config") or {}
@@ -95,16 +98,23 @@ class RealtimeTranscriber(BaseTranscriber):
         }
         return {"type": "session.update", "session": {"type": "transcription", "audio": {"input": audio_input}}}
 
+    def validate_session(self, event):
+        pass
+
+    def request_headers(self):
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+
     async def connect(self):
         """Open the session; a refusal surfaces here, before any audio is sent."""
         if not self.url:
             raise ConnectionError("REALTIME_TRANSCRIBER_URL is not set")
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        headers = self.request_headers()
         try:
             ws = await asyncio.wait_for(
                 websockets.connect(
                     self.url,
                     additional_headers=headers,
+                    subprotocols=self.SUBPROTOCOLS,
                     ssl=get_ssl_context(self.url),
                     max_size=None,
                     compression=None,
@@ -120,7 +130,8 @@ class RealtimeTranscriber(BaseTranscriber):
                 pass  # a refusing server closes at once; its error event is still read below
             while True:
                 event = json.loads(await asyncio.wait_for(ws.recv(), self.CONNECT_TIMEOUT_S))
-                if event.get("type") in SESSION_READY:
+                if event.get("type") in self.SESSION_READY_EVENTS:
+                    self.validate_session(event)
                     return ws
                 if event.get("type") == "error":
                     error = event.get("error") or {}
@@ -154,6 +165,7 @@ class RealtimeTranscriber(BaseTranscriber):
             self.record_audio_frame(self._frame_seconds(len(data)), timestamp_ms())
             await ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(data).decode()}))
             self.count_audio_sent(len(data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+            self.observe_caller_frame(packet, self.encoding == "mulaw", time.time())
 
     def _audio_position_wall_s(self, position_s: float):
         """Wall time the audio at `position_s` was spoken: its frame's send time less the audio after it."""
@@ -173,6 +185,7 @@ class RealtimeTranscriber(BaseTranscriber):
                 "interims": [],
                 "start_ms": timestamp_ms(),
                 "stopped_at": None,
+                "speech_end_wall": None,
             }
         return self.items[item_id]
 
@@ -191,10 +204,20 @@ class RealtimeTranscriber(BaseTranscriber):
         if item["eager"] is not None and transcript != item["eager"]:
             packets.append(create_ws_data_packet({"type": "turn_resumed"}, self.meta_info))
         if not transcript:
+            if not item["text"]:
+                stopped_at = item["stopped_at"]
+                self.speech_without_transcript_events.append(
+                    {
+                        "start_epoch_ms": item["start_ms"],
+                        "end_epoch_ms": stopped_at * 1000 if stopped_at is not None else timestamp_ms(),
+                        "provider": self.TRANSCRIBER_PROVIDER,
+                    }
+                )
             packets.append(create_ws_data_packet({"type": "speech_ended"}, self.meta_info))
             return packets
         self._mark_last_interim_final(item)
         first_ms, last_ms = self.calculate_interim_to_final_latencies(item["interims"])
+        speech_end_stamp = self.stamp_caller_speech_end(item["start_ms"], provider_end_wall=item["speech_end_wall"])
         latency = {
             "turn_id": item["turn_id"],
             "sequence_id": item["turn_id"],
@@ -205,9 +228,8 @@ class RealtimeTranscriber(BaseTranscriber):
             "asr_turn_start_epoch_ms": item["start_ms"],
             "asr_finalized_epoch_ms": timestamp_ms(),
             "final_transcript": transcript,
+            **speech_end_stamp,
         }
-        if self.meta_info.get("user_stop_ts_wall"):
-            latency["user_speech_end_epoch_ms"] = self.meta_info["user_stop_ts_wall"] * 1000
         self._upsert_turn_latency(latency)
         data = {"type": "transcript", "content": transcript, "was_eager": transcript == item["eager"], **flags}
         packets.append(create_ws_data_packet(data, self.meta_info))
@@ -266,6 +288,7 @@ class RealtimeTranscriber(BaseTranscriber):
             # speech_end_ms (an extension) is where speech stopped; audio_end_ms includes the end padding.
             stopped_ms = event.get("speech_end_ms", event.get("audio_end_ms", 0))
             stopped_wall = self._audio_position_wall_s(stopped_ms / 1000)
+            item["speech_end_wall"] = stopped_wall
             if stopped_wall is not None:
                 self.meta_info["user_stop_ts_wall"] = stopped_wall
                 self.meta_info["user_stop_offset_ms"] = round((time.time() - stopped_wall) * 1000)

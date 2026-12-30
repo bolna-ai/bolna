@@ -26,14 +26,14 @@ from bolna.constants import (
     default_reasoning_effort,
     is_reasoning_model,
 )
-from bolna.enums import Verbosity
+from bolna.enums import LLMProvider, Verbosity
 from bolna.helpers.utils import convert_to_request_log, compute_function_pre_call_message, now_ms
 from .first_chunk_deadline import chat_chunk_has_output
-from .openai_base import OpenAICompatibleLLM
+from .openai_base import NarratedCallEnd, OpenAICompatibleLLM
 from .tool_call_accumulator import ToolCallAccumulator
 from .types import LLMStreamChunk, LatencyData
 from .message_models import strip_internal_keys
-from bolna.helpers.function_calling_helpers import tool_names
+from bolna.helpers.function_calling_helpers import environment_key, tool_names
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
@@ -142,7 +142,12 @@ class AzureLLM(OpenAICompatibleLLM):
                 f"Azure OpenAI endpoint must be an https URL on {', '.join(azure_openai_allowed_domains())}; "
                 "set AZURE_OPENAI_ALLOWED_DOMAINS to allow others"
             )
-        api_key = kwargs.get("llm_key", os.getenv("AZURE_OPENAI_API_KEY"))
+        api_key = kwargs.get("llm_key") or environment_key(
+            os.getenv("AZURE_OPENAI_API_KEY"),
+            azure_endpoint,
+            os.getenv("AZURE_OPENAI_ENDPOINT"),
+            os.getenv("AZURE_OPENAI_BASE_URL"),
+        )
         api_version = kwargs.get("api_version", os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"))
 
         http_client = get_shared_http_client(base_url=azure_endpoint, http2=False)
@@ -161,6 +166,9 @@ class AzureLLM(OpenAICompatibleLLM):
 
         self.run_id = kwargs.get("run_id", None)
         self.llm_host = urlparse(azure_endpoint).netloc
+        self.provider = kwargs.get("provider") or LLMProvider.AZURE.value
+        # Azure traces a routing request by its own id header; OpenAI's stays for a turn that overflows to OpenAI.
+        self._client_request_id_headers = ("x-ms-client-request-id", "X-Client-Request-Id")
 
         # Fallback backend for turns the provisioned deployment cannot serve.
         self._overflow_client = None
@@ -195,16 +203,10 @@ class AzureLLM(OpenAICompatibleLLM):
     async def generate_stream(
         self, messages, synthesize=True, request_json=False, meta_info=None, tool_choice=None, tools=None
     ):
-        if self.use_responses_api:
-            async for chunk in self._generate_stream_responses(
-                messages, synthesize, request_json, meta_info, tool_choice, tools
-            ):
-                yield chunk
-        else:
-            async for chunk in self._generate_stream_chat(
-                messages, synthesize, request_json, meta_info, tool_choice, tools
-            ):
-                yield chunk
+        stream = self._generate_stream_responses if self.use_responses_api else self._generate_stream_chat
+        chunks = stream(messages, synthesize, request_json, meta_info, tool_choice, tools)
+        async for chunk in self._hold_written_end_call(chunks, tools, synthesize, meta_info):
+            yield chunk
 
     async def _route_completion(self, model_args):
         return await self._create_completion(model_args)
@@ -225,7 +227,8 @@ class AzureLLM(OpenAICompatibleLLM):
             return await self._overflow_completion(model_args), True
 
     async def _open_turn_stream(self, model_args, meta_info):
-        """(stream, overflowed); a turn that sends nothing in time is re-issued, on the overflow target if there is one.
+        """(stream, overflowed, opened_at); a turn that sends nothing in time is re-issued, on the overflow target if
+        there is one.
 
         In a fallback chain a silent turn still spills to the overflow, as a saturated one does, before the chain
         moves the call; one already on the overflow goes to the chain.
@@ -247,14 +250,14 @@ class AzureLLM(OpenAICompatibleLLM):
                 return await self._overflow_completion(model_args)
             return await first_attempt()
 
-        stream = await self._open_stream_with_deadline(
+        stream, opened_at = await self._open_stream_with_deadline(
             first_attempt,
             reissue,
             meta_info,
             chat_chunk_has_output,
             has_spare=lambda: self._overflow_client is not None and not overflowed,
         )
-        return stream, overflowed
+        return stream, overflowed, opened_at
 
     async def _overflow_completion(self, model_args):
         overflow_args = {
@@ -330,7 +333,7 @@ class AzureLLM(OpenAICompatibleLLM):
         finish_reason = None
 
         try:
-            completion_stream, turn_overflowed = await self._open_turn_stream(model_args, meta_info)
+            completion_stream, turn_overflowed, opened_at = await self._open_turn_stream(model_args, meta_info)
         except BadRequestError as e:
             logger.error(f"Azure OpenAI bad request: {e}")
             raise
@@ -364,6 +367,8 @@ class AzureLLM(OpenAICompatibleLLM):
         async for chunk in chunks:
             if isinstance(chunk, ReissuedStream):
                 completion_stream, turn_overflowed = chunk.stream, True
+                # The overflow stream was opened just before it was handed over.
+                opened_at = now_ms()
                 first_token_time = latency_data = None
                 # The dropped stream's unspoken text and half tool call must not leak into the new answer.
                 answer, buffer = "", ""
@@ -392,6 +397,7 @@ class AzureLLM(OpenAICompatibleLLM):
                 latency_data = LatencyData(
                     sequence_id=meta_info.get("sequence_id"),
                     first_token_latency_ms=first_token_time - start_time,
+                    connection_latency_ms=round(opened_at - start_time, 2),
                 )
                 self._log_llm_request_id(completion_stream, getattr(chunk, "id", None))
 
@@ -401,6 +407,7 @@ class AzureLLM(OpenAICompatibleLLM):
             if hasattr(delta, "tool_calls") and delta.tool_calls and accumulator:
                 if buffer:
                     delivered = delivered or bool(buffer.strip())
+                    accumulator.note_sent(buffer)
                     yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                     buffer = ""
 
@@ -425,7 +432,7 @@ class AzureLLM(OpenAICompatibleLLM):
 
                 if text_tool_buffer is not None:
                     text_tool_buffer += content
-                    end_pos = self._find_tool_call_end(text_tool_buffer)
+                    end_pos = narrated_call.feed(content)
                     if end_pos != -1:
                         if captured_tool_text is not None:
                             logger.warning(
@@ -445,7 +452,8 @@ class AzureLLM(OpenAICompatibleLLM):
                         if synthesize:
                             delivered = delivered or bool(before.strip())
                             yield LLMStreamChunk(data=before, end_of_stream=False, latency=latency_data)
-                    end_pos = self._find_tool_call_end(after)
+                    narrated_call = NarratedCallEnd()
+                    end_pos = narrated_call.feed(after)
                     if end_pos != -1:
                         if captured_tool_text is not None:
                             logger.warning(
@@ -464,6 +472,8 @@ class AzureLLM(OpenAICompatibleLLM):
                     if synthesize and len(buffer) >= self.buffer_size:
                         split = buffer.rsplit(" ", 1)
                         delivered = delivered or bool(split[0].strip())
+                        if accumulator:
+                            accumulator.note_sent(split[0])
                         yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
                         buffer = split[1] if len(split) > 1 else ""
 
@@ -489,6 +499,10 @@ class AzureLLM(OpenAICompatibleLLM):
         if accumulator and accumulator.final_tool_calls:
             api_call_payload = accumulator.build_api_payload(model_args, meta_info, answer)
             if api_call_payload:
+                words = accumulator.words_after_call(buffer) if synthesize else None
+                if words:
+                    yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
+                    buffer = ""
                 fc_chunk = LLMStreamChunk(
                     data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True
                 )

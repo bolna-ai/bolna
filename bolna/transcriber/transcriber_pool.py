@@ -218,6 +218,15 @@ class TranscriberPool:
         return all_latencies
 
     @property
+    def speech_without_transcript_events(self):
+        """Unheard caller speech from every leg, in call order, like turn_latencies."""
+        events = []
+        for t in (*self.retired, *self.transcribers.values()):
+            events.extend(t.speech_without_transcript_events)
+        events.sort(key=lambda event: event["start_epoch_ms"])
+        return events
+
+    @property
     def labels(self):
         return list(self.transcribers.keys())
 

@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import time
+import uuid
 from dotenv import load_dotenv
 import json
 import math
@@ -23,6 +24,7 @@ from bolna.helpers.utils import (
     select_message_by_language,
     static_node_ends_call,
 )
+from bolna.helpers import expression_tags
 from bolna.helpers.expression_evaluator import evaluate_edge_expression, describe_edge_expression
 from bolna.enums import (
     ChatRole,
@@ -46,7 +48,9 @@ from bolna.constants import (
     HANGUP_AFTER_REPLY,
     LANGUAGE_NAMES,
     LLM_VENDOR_ENDPOINTS,
+    NODE_LLM_MODEL,
     RESPONSES_API_MODEL_PREFIXES,
+    ROUTING_CANCEL_WARN_AFTER_S,
     canonical_model,
     default_routing_reasoning_effort,
     is_reasoning_model,
@@ -107,6 +111,7 @@ class GraphAgent(BaseAgent):
     def __init__(self, config: GraphAgentConfig, wrap_llm=None):
         super().__init__()
         self.config = config
+        self.expression_guide = ""  # the voice's tag guide, set by the task manager when expressive tags are on
         self.agent_information = self.config.get("agent_information")
         self.current_node_id = self.config.get("current_node_id")
         self.context_data = self.config.get("context_data") or {}
@@ -118,8 +123,8 @@ class GraphAgent(BaseAgent):
         self.variable_types = self.config.get("variable_types") or {}
         self.llm_model = self.config.get("model")
 
-        # Get credentials from config (injected by task_manager) or fall back to env vars
-        self.llm_key = self.config.get("llm_key") or os.getenv("OPENAI_API_KEY")
+        # From task_manager only; an env key here would reach a custom provider's endpoint.
+        self.llm_key = self.config.get("llm_key")
         self.base_url = self.config.get("base_url")
         self._base_url_validated = False
 
@@ -136,7 +141,7 @@ class GraphAgent(BaseAgent):
         self._frozen_time_vars: Optional[Dict[str, Any]] = None
         self.rag_configs = self.initialize_rag_configs()
         self.global_rag_config = self._initialize_global_rag_config()
-        self.rag_server_url = os.getenv("RAG_SERVER_URL", "http://localhost:8000")
+        self.rag_server_url = self.config.get("rag_server_url") or os.getenv("RAG_SERVER_URL", "http://localhost:8000")
 
         # Cache transition tools per node for faster routing (bounded to prevent unbounded growth)
         self._transition_tools_cache: Dict[str, List[dict]] = {}
@@ -146,8 +151,12 @@ class GraphAgent(BaseAgent):
         # an instance. Populated lazily; a graph with no overrides never allocates one.
         self._conversation_llm_cache: "OrderedDict[str, Any]" = OrderedDict()
         self._conversation_llm_cache_max_size = 20
+        # The model each cached override client serves, by the same key.
+        self.conversation_llm_models: Dict[str, str] = {}
         # The client serving the active node; interruption hooks follow this, not self.llm.
         self._active_conversation_llm = None
+        # The active node's own model, None while the agent's LLM serves it.
+        self.active_conversation_model: Optional[str] = None
 
         # Routing runs on its own LLM, built from the same registry as the conversation model.
         self.routing_provider = self.config.get("routing_provider")
@@ -272,7 +281,7 @@ class GraphAgent(BaseAgent):
         cache_key = self._conversation_cache_key(node, override)
         llm = self._conversation_llm_cache.get(cache_key)
         if llm is not None:
-            return self._activate_conversation_llm(llm)
+            return self._activate_conversation_llm(llm, self.conversation_llm_models.get(cache_key))
 
         node_id = (node or {}).get("id")
         try:
@@ -290,20 +299,24 @@ class GraphAgent(BaseAgent):
             llm = self._join_fallback_chain(llm, kwargs.get("provider"), kwargs.get("model"))
         if len(self._conversation_llm_cache) >= self._conversation_llm_cache_max_size:
             evicted_key, evicted = self._conversation_llm_cache.popitem(last=False)
+            self.conversation_llm_models.pop(evicted_key, None)
             self._close_conversation_llm(evicted, evicted_key)
         self._conversation_llm_cache[cache_key] = llm
+        self.conversation_llm_models[cache_key] = kwargs.get("model")
         logger.info(
             f"Conversation LLM override ready: {kwargs.get('model')} on {kwargs.get('provider')} "
             f"(effort={kwargs.get('reasoning_effort')}, responses_api={kwargs.get('use_responses_api', False)}) "
             f"for node {node_id!r}"
         )
-        return self._activate_conversation_llm(llm)
+        return self._activate_conversation_llm(llm, kwargs.get("model"))
 
-    def _activate_conversation_llm(self, llm):
-        """Make llm the serving client. One that did not serve the previous turn cannot chain onto it."""
+    def _activate_conversation_llm(self, llm, model: Optional[str] = None):
+        """Make llm the serving client; model is the node's own, None for the agent's LLM.
+        One that did not serve the previous turn cannot chain onto it."""
         if llm is not self._active_conversation_llm:
             llm.invalidate_response_chain()
         self._active_conversation_llm = llm
+        self.active_conversation_model = model
         return llm
 
     def _conversation_cache_key(self, node: Optional[dict], override: dict) -> str:
@@ -332,6 +345,7 @@ class GraphAgent(BaseAgent):
             self._conversation_llm_for(node)
         # Prewarming resolves nodes that are not active yet; the first turn re-resolves its own.
         self._active_conversation_llm = self.llm
+        self.active_conversation_model = None
 
     def _build_conversation_llm(self, override: dict, node_id=None):
         """Derive a client from the override's (provider, model), not by patching the agent's.
@@ -685,6 +699,15 @@ class GraphAgent(BaseAgent):
         if spec.get("allowed_values"):
             schema["enum"] = list(spec["allowed_values"])
         return schema
+
+    @staticmethod
+    def _declared_edge_params(edge: dict, arguments: dict) -> dict:
+        """The routing call's arguments that the edge declares; the call's variables take no others."""
+        declared = edge.get("parameters") or {}
+        undeclared = sorted(name for name in arguments if name not in declared)
+        if undeclared:
+            logger.warning(f"Dropping routing arguments the edge does not declare: {undeclared}")
+        return {name: value for name, value in arguments.items() if name in declared}
 
     def _build_transition_tools_for_edges(self, edges: list, allow_stay: bool = True) -> list:
         """allow_stay=False omits stay_on_current_node so the model must pick a real edge."""
@@ -1296,7 +1319,7 @@ class GraphAgent(BaseAgent):
                     if msg.get("tool_calls"):
                         messages.append({"role": "assistant", "content": None, "tool_calls": msg["tool_calls"]})
                     elif msg.get("content"):
-                        messages.append({"role": "assistant", "content": msg["content"]})
+                        messages.append({"role": "assistant", "content": self._without_tags(msg["content"])})
                 elif role == "tool":
                     content = msg.get("content", "")
                     messages.append({"role": "tool", "tool_call_id": msg.get("tool_call_id", ""), "content": content})
@@ -1307,17 +1330,26 @@ class GraphAgent(BaseAgent):
                 role = msg.get("role")
                 content = msg.get("content")
                 if role in ("user", "assistant") and content:
-                    messages.append({"role": role, "content": content})
+                    messages.append(
+                        {"role": role, "content": self._without_tags(content) if role == "assistant" else content}
+                    )
 
         if len(messages) == 1:
             user_message = history[-1].get("content", "") if history else ""
             if user_message:
                 messages.append({"role": "user", "content": user_message})
 
+        client_request_id = str(uuid.uuid4())
         try:
             routing_llm, self._last_routing_model, self._last_routing_effort = self._routing_llm_for(node)
             self._last_routing_provider = self.routing_provider
-            result = await routing_llm.route(messages, tools)
+            request = (
+                f"provider={self._last_routing_provider} model={self._last_routing_model} "
+                f"node={node.get('id')} client_request_id={client_request_id}"
+            )
+            logger.info(f"Routing request sent {request}")
+            sent_at = time.perf_counter()
+            result = await routing_llm.route(messages, tools, meta_info={"client_request_id": client_request_id})
             latency_ms = (time.perf_counter() - start_time) * 1000
 
             if result is None:
@@ -1355,7 +1387,7 @@ class GraphAgent(BaseAgent):
             if edge:
                 return (
                     edge["to_node_id"],
-                    function_args,
+                    self._declared_edge_params(edge, function_args),
                     latency_ms,
                     messages,
                     tools,
@@ -1366,9 +1398,14 @@ class GraphAgent(BaseAgent):
             logger.warning(f"Function {function_name} not found in edges")
             return None, None, latency_ms, messages, tools, reasoning, confidence, usage_info
 
+        except asyncio.CancelledError:
+            waited = time.perf_counter() - sent_at
+            log = logger.warning if waited > ROUTING_CANCEL_WARN_AFTER_S else logger.info
+            log(f"Routing cancelled before a decision after {waited:.1f}s {request}")
+            raise
         except Exception as e:
             latency_ms = (time.perf_counter() - start_time) * 1000
-            logger.error(f"Routing error: {e} (latency: {latency_ms:.1f}ms)")
+            logger.error(f"Routing error: {e} (latency: {latency_ms:.1f}ms) client_request_id={client_request_id}")
             return None, None, latency_ms, messages, tools, None, None, None
 
     async def decide_next_node_with_functions(
@@ -1609,6 +1646,9 @@ class GraphAgent(BaseAgent):
         if ends_call:
             # A chained Responses request does not resend the system prompt, which carries the closing instruction.
             node_llm.invalidate_response_chain()
+        if meta_info is not None:
+            # Set every turn: a follow-up's meta_info is copied from a turn that may have run on another node.
+            meta_info[NODE_LLM_MODEL] = self.active_conversation_model
         spoke = False
         async for chunk in node_llm.generate_stream(
             messages, synthesize=synthesize, meta_info=meta_info, tool_choice=tool_choice, tools=tools
@@ -1617,7 +1657,7 @@ class GraphAgent(BaseAgent):
                 if chunk.is_function_call:
                     ends_call = False  # another tool ran first; the follow-up turn on this node closes
                     if str(getattr(chunk.data, "called_fun", "")).startswith(END_CALL_FUNCTION_PREFIX):
-                        # The model ended the call itself (Gemini ignores tool_choice); never close a second time.
+                        # The model ended the call itself; never close a second time.
                         self._end_node_closed = True
                 elif isinstance(chunk.data, str) and chunk.data.strip():
                     spoke = True
@@ -1659,6 +1699,10 @@ class GraphAgent(BaseAgent):
         context = self._with_extracted_values(self.context_data)
         return update_prompt_with_context(text, context) if context else text
 
+    def _without_tags(self, text):
+        """An agent line as the router should read it: the words, without the expressive tags the guide asked for."""
+        return expression_tags.remove_tags(text) if self.expression_guide else text
+
     async def _build_messages(self, history: List[dict], meta_info: Optional[dict] = None) -> List[dict]:
         """Build messages array: system prompt + conversation history (+ optional trailing RAG)."""
         current_node = self.get_node_by_id(self.current_node_id)
@@ -1683,6 +1727,8 @@ class GraphAgent(BaseAgent):
             prompt = f"{agent_info}\n\n{node_prompt}"
         else:
             prompt = node_prompt
+        if self.expression_guide:
+            prompt = f"{prompt}\n\n{self.expression_guide}"
 
         # Labels the turns that follow as messages, so they read as the call so far and not
         # as more instructions.

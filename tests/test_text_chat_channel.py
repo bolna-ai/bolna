@@ -11,6 +11,7 @@ from fastapi import WebSocketDisconnect
 from pydantic import ValidationError
 
 import bolna.agent_manager.task_manager as task_manager_module
+from bolna.agent_manager.models import ComponentLatencies
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.enums import ChatFirstTurn, HangupReason, LogComponent, LogDirection
 from bolna.helpers.conversation_history import ConversationHistory
@@ -46,6 +47,10 @@ def make_chat_tm():
     tm._chat_lid_turns = []
     tm._chat_reply_script = None
     tm._chat_lid_events = []
+    # A tool follow-up records its own LLM row.
+    tm.llm_latencies = ComponentLatencies()
+    tm.llm_config = {}
+    tm.conversation_start_init_ts = 0
     return tm
 
 
@@ -92,7 +97,7 @@ def test_a_chat_on_an_agent_stored_with_a_channel_bolna_has_no_handler_for_still
         "toolchain": {"pipelines": [["transcriber", "llm", "synthesizer"]]},
         "tools_config": {"input": {"provider": "trunk"}, "output": {"provider": "trunk"}},
     }
-    tm._TaskManager__setup_input_handlers(True, asyncio.Queue(), False)
+    tm._TaskManager__setup_input_handlers(True, asyncio.Queue())
     tm._TaskManager__setup_output_handlers(True, asyncio.Queue())
     assert isinstance(tm.tools["input"], DefaultInputHandler)
     assert isinstance(tm.tools["output"], DefaultOutputHandler)
@@ -365,7 +370,6 @@ async def test_audio_frames_are_dropped_in_a_text_chat():
     handler = DefaultInputHandler.__new__(DefaultInputHandler)
     handler.queues = {"transcriber": asyncio.Queue(), "llm": asyncio.Queue()}
     handler.turn_based_conversation = True
-    handler.conversation_recording = None
     handler.input_types = {"audio": 1}
     await handler.process_message({"type": "audio", "data": "AAAA"})
     assert handler.queues["transcriber"].empty()
@@ -391,6 +395,7 @@ async def _generation_with_tool_call(textual_response, turn_based):
     tm.tools["input"] = MagicMock(reset_response_heard_by_user=MagicMock())
     tm._inject_language_instruction = lambda messages: messages
     tm.prompt_transcript_due = lambda speculative=False: False
+    tm.language_lock_reminder_due = lambda: False
     tm._TaskManager__store_into_history = MagicMock()
     tm._commit_staged_assistant_history = MagicMock()
     tm._TaskManager__execute_function_call = AsyncMock()

@@ -7,7 +7,7 @@ import pytest
 
 from bolna.llms.decision_model import DecisionError, DecisionModel
 
-KEYS = {"TYPESAFE_API_KEY": "ts-key", "OPENAI_API_KEY": "oa-key", "GOOGLE_API_KEY": "g-key"}
+KEYS = {"TYPESAFE_API_KEY": "ts-key", "OPENAI_API_KEY": "oa-key", "GOOGLE_API_KEY": "g-key", "SARVAM_API_KEY": "sv-key"}
 CHOICES = {"yes": "the caller agreed", "no": "the caller declined"}
 
 
@@ -57,6 +57,36 @@ async def test_gemini_takes_the_same_question_under_its_own_key_and_fields():
     assert sent[0].headers["x-goog-api-key"] == "g-key"
     assert body["model"] == "gemini-decision-1" and body["input"] == "ctx" and "state" not in body
     assert decision.usage == {"input_tokens": 103, "output_tokens": 0}
+
+
+async def test_sarvam_prism_takes_the_jev_question_under_its_own_url_key_and_model():
+    reply = {
+        "model": "sarvam-prism",
+        "answers": {
+            "decision": {
+                "type": "choice",
+                "choice": "yes",
+                "confidence": 0.9,
+                "probabilities": {"yes": 0.95, "no": 0.05},
+            }
+        },
+        "usage": {"input_tokens": 120, "output_tokens": 0},
+    }
+    model, sent = decision_model("sarvam-decisions", reply)
+
+    decision = await model.choose("ctx", "Did the caller agree?", CHOICES)
+
+    body = json.loads(sent[0].content)
+    assert str(sent[0].url) == "https://api.sarvam.ai/v2/systemone"
+    assert sent[0].headers["api-subscription-key"] == "sv-key"
+    assert body["model"] == "sarvam-prism" and body["state"] == "ctx"
+    assert body["questions"]["decision"] == {
+        "type": "choice",
+        "instructions": "Did the caller agree?",
+        "criteria": CHOICES,
+    }
+    assert (decision.choice, decision.confidence) == ("yes", 0.9)
+    assert decision.usage == {"input_tokens": 120, "output_tokens": 0}
 
 
 async def test_openai_decisions_lists_its_questions_and_answers():

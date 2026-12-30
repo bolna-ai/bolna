@@ -206,6 +206,7 @@ class AzureSynthesizer(BaseSynthesizer):
 
                 ssml = self._build_ssml(text)
                 start_time = time.perf_counter()
+                self._begin_turn_timing(meta_info, start_time)
                 try:
                     if ssml:
                         synthesizer.speak_ssml_async(ssml)
@@ -240,6 +241,13 @@ class AzureSynthesizer(BaseSynthesizer):
                             except Exception:
                                 pass
 
+                        # The row's own value, not first_chunk_generated: a barge-in leaves that flag set into the next turn.
+                        if self._timed_turn.get("first_result_latency_ms") is None:
+                            self._timed_turn["first_result_latency_ms"] = round(
+                                (time.perf_counter() - start_time) * 1000
+                            )
+                            self._upsert_turn_latency(dict(self._timed_turn))
+
                         self._stamp_first_chunk(meta_info)
 
                         is_last_chunk_of_text = done_event.is_set() and chunk_queue.empty()
@@ -261,6 +269,7 @@ class AzureSynthesizer(BaseSynthesizer):
                     logger.info(f"Caching audio for text: {text}")
                     self.cache.set(text, bytes(full_audio))
 
+                self._finish_chunk_timing(meta_info, len(text), start_time, time.perf_counter())
                 self.synthesized_characters += len(text)
                 try:
                     meta_info["synthesizer_total_stream_duration"] = time.perf_counter() - meta_info.get(

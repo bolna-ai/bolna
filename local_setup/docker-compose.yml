@@ -9,7 +9,7 @@ services:
       dockerfile: dockerfiles/bolna_server.Dockerfile
     image: bolna-app:latest  # This will tag the built image
     ports:
-      - "5001:5001"
+      - "127.0.0.1:5001:5001"
     depends_on:
       - redis
     env_file:
@@ -19,11 +19,9 @@ services:
       - $HOME/.aws/credentials:/root/.aws/credentials:ro
       - $HOME/.aws/config:/root/.aws/config:ro
 
-  # redis service used as a persistent storage
+  # redis service used as a persistent storage, reachable only from the other containers
   redis:
     image: redis:latest
-    ports:
-      - "6379:6379"
 
   # ngrok for local tunneling
   ngrok:
@@ -37,7 +35,7 @@ services:
     volumes:
       - ./ngrok-config.yml:/etc/ngrok.yml
     ports:
-      - 4040:4040
+      - "127.0.0.1:4040:4040"
 
   ### Telephony servers ###
   twilio-app:
@@ -46,7 +44,7 @@ services:
       dockerfile: dockerfiles/twilio_server.Dockerfile
     image: twilio-app:latest  # This will tag the built image
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     depends_on:
       - redis
       - ngrok
@@ -60,7 +58,7 @@ services:
       dockerfile: dockerfiles/plivo_server.Dockerfile
     image: plivo-app:latest  # This will tag the built image
     ports:
-      - "8002:8002"
+      - "127.0.0.1:8002:8002"
     depends_on:
       - redis
       - ngrok

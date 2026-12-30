@@ -6,6 +6,7 @@ a call that is mid-handoff. A target that never connects is the media node's to 
 """
 
 import asyncio
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -17,6 +18,7 @@ from bolna.agent_manager import task_manager as task_manager_module
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.constants import DEFAULT_MAX_SILENCE_REPEATS, STALL_HANGUP_HARD_CAP_S
 from bolna.helpers.conversation_history import ConversationHistory
+from bolna.helpers.limits import CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S, LIMIT_EXCEEDED
 from bolna.input_handlers.telephony_providers.freeswitch import FreeSwitchInputHandler
 
 # Each mode silences every watchdog branch but one, so a pass either fires that branch or nothing.
@@ -79,7 +81,6 @@ def _make_tm(mode, *, has_transfer, provider="trunk"):
     tm.check_if_user_online = True
     tm.check_user_online_message_config = "Hey, are you still there?"
     tm.language = "en"
-    tm.should_record = False
     tm.conversation_history = MagicMock()
     tm.tools = {
         "input": MagicMock(is_audio_being_played_to_user=MagicMock(return_value=False)),
@@ -163,13 +164,22 @@ def _transfer_call(*, transfer_call_params, context_data=None):
     return tm
 
 
+class _FakeContent:
+    def __init__(self, body):
+        self._body = body
+
+    async def iter_any(self):
+        yield self._body.encode()
+
+
 class _FakeResponse:
     def __init__(self, status, body):
-        self.status, self._body = status, body
+        self.status, self.content = status, _FakeContent(body)
         self.headers = {"Content-Type": "application/json"}
+        self.url = "http://transfer.example/process_transfer"
 
-    async def text(self):
-        return self._body
+    def get_encoding(self):
+        return "utf-8"
 
     async def __aenter__(self):
         return self
@@ -181,10 +191,12 @@ class _FakeResponse:
 class _FakeSession:
     """Stands in for aiohttp.ClientSession: one canned /process_transfer answer, payload captured."""
 
-    def __init__(self, status=200, body='{"success": true}'):
-        self.status, self.body, self.posted = status, body, None
+    def __init__(self, status=200, body='{"success": true}', failure=None):
+        self.status, self.body, self.posted, self.headers = status, body, None, None
+        self.failure, self.options = failure, None
 
     def __call__(self, *args, **kwargs):
+        self.options = kwargs
         return self
 
     async def __aenter__(self):
@@ -193,8 +205,10 @@ class _FakeSession:
     async def __aexit__(self, *exc):
         return False
 
-    def post(self, url, json=None, **kwargs):
-        self.posted = json
+    def post(self, url, json=None, headers=None, **kwargs):
+        self.posted, self.headers = json, headers
+        if self.failure:
+            raise self.failure
         return _FakeResponse(self.status, self.body)
 
 
@@ -211,10 +225,10 @@ def transfer_webhook(fast_clock, monkeypatch):
     return _install
 
 
-async def _call_transfer_tool(tm):
+async def _call_transfer_tool(tm, url=None):
     """The LLM's transfer_call, down the same tool-call path a live turn takes."""
     await tm._TaskManager__execute_function_call(
-        None,
+        url,
         "POST",
         None,
         None,
@@ -226,6 +240,47 @@ async def _call_transfer_tool(tm):
         model_response=[{"id": "call-1"}],
         tool_call_id="call-1",
     )
+
+
+@pytest.fixture
+def customer_transfer_url(monkeypatch):
+    monkeypatch.setattr(task_manager_module, "validate_outbound_url", AsyncMock())
+    monkeypatch.setattr(task_manager_module, "outbound_connector", MagicMock())
+    return "https://transfer.example/transfer"
+
+
+async def test_a_transfer_request_to_a_customer_url_gets_a_total_timeout(transfer_webhook, customer_transfer_url):
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    session = transfer_webhook()
+
+    await _call_transfer_tool(tm, url=customer_transfer_url)
+
+    assert session.options["timeout"].total == CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S.default
+
+
+async def test_the_operator_transfer_request_keeps_the_default_timeout(transfer_webhook):
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    session = transfer_webhook()
+
+    await _call_transfer_tool(tm)
+
+    assert session.options == {}
+
+
+async def test_a_customer_transfer_url_that_times_out_is_recorded_as_a_failed_transfer(
+    transfer_webhook, customer_transfer_url, caplog
+):
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    transfer_webhook(failure=asyncio.TimeoutError())
+
+    with caplog.at_level(logging.WARNING, logger="bolna.helpers.limits"):
+        await _call_transfer_tool(tm, url=customer_transfer_url)
+
+    assert tm._finalize_api_call_detail.call_args.kwargs["error"] == "timed out"
+    ended = tm.transfer_call_events[-1]
+    assert (ended["type"], ended["success"]) == ("transfer_end", None)
+    refusals = [message for message in caplog.messages if message.startswith(LIMIT_EXCEEDED)]
+    assert [refusal.split("=")[0] for refusal in refusals] == [f"{LIMIT_EXCEEDED} CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S"]
 
 
 @pytest.mark.parametrize(
@@ -243,6 +298,41 @@ async def test_a_trunk_transfer_post_carries_the_trunk_label_and_a_call_sid(tran
     assert (session.posted["provider"], session.posted["call_sid"]) == ("trunk", call_sid)
     assert tm.tools["input"].io_provider == "freeswitch"
     assert tm._trunk_transfer_ringing()
+
+
+async def test_the_operator_transfer_post_carries_the_callback_token(transfer_webhook, monkeypatch):
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    session = transfer_webhook()
+
+    await _call_transfer_tool(tm)
+
+    assert session.headers == {"Authorization": "Bearer callback-secret"}
+
+
+@pytest.mark.parametrize(
+    "secret,headers",
+    [("callback-secret\n", {"Authorization": "Bearer callback-secret"}), (" \n", {})],
+)
+def test_the_callback_token_is_stripped_before_it_becomes_a_header(monkeypatch, secret, headers):
+    monkeypatch.setenv("TS_CALLBACK_SECRET", secret)
+
+    assert task_manager_module.operator_callback_headers() == headers
+
+
+async def test_a_customer_transfer_url_never_gets_the_callback_token(transfer_webhook, monkeypatch):
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    monkeypatch.setattr(task_manager_module, "validate_outbound_url", AsyncMock())
+    monkeypatch.setattr(task_manager_module, "outbound_connector", MagicMock(return_value=None))
+    tm = _transfer_call(transfer_call_params={"provider": "trunk"})
+    session = transfer_webhook()
+
+    await tm._execute_transfer_call_webhook(
+        "transfer_call", "https://customer.example/transfer", None, {"tool_call_id": "call-1"}, {}
+    )
+
+    assert session.posted is not None
+    assert session.headers is None
 
 
 @pytest.mark.parametrize(

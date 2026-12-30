@@ -120,6 +120,7 @@ async def test_routing_info_applies_the_landed_nodes_threshold_before_it_speaks(
     tm._stage_assistant_history = MagicMock()
     tm._inject_language_instruction = lambda messages: messages
     tm.prompt_transcript_due = lambda speculative=False: False
+    tm.language_lock_reminder_due = lambda: False
     tm._synthesize = AsyncMock()
     tm.tools["llm_agent"].get_node_by_id.return_value = {
         "id": "verify",

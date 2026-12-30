@@ -172,6 +172,7 @@ async def test_an_empty_turn_names_the_finish_reason():
     tm._stamp_llm_latency_dict = MagicMock()
     tm._inject_language_instruction = lambda messages: messages
     tm.prompt_transcript_due = lambda speculative=False: False
+    tm.language_lock_reminder_due = lambda: False
     tm._handle_llm_output = AsyncMock()
     tm._TaskManager__process_stop_words = lambda data, meta_info: data
     tm._TaskManager__store_into_history = MagicMock()

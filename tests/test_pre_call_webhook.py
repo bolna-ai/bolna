@@ -55,12 +55,19 @@ def _make_self():
     return me
 
 
+class _FakeContent:
+    async def iter_any(self):
+        yield b"ok"
+
+
 class _FakeResponse:
     status = 200
     headers = {"Content-Type": "application/json"}
+    url = "https://hook.example/notify"
+    content = _FakeContent()
 
-    async def text(self):
-        return "ok"
+    def get_encoding(self):
+        return "utf-8"
 
     async def __aenter__(self):
         return self
@@ -242,7 +249,12 @@ async def test_pre_call_webhook_recorded_in_api_call_details():
         patch("bolna.agent_manager.task_manager.convert_to_request_log"),
     ):
         TaskManager.fire_pre_call_webhook(
-            me, "https://hook.example/notify", "custom_task_transfer", {"reason": "x"}, {"turn_id": 1}
+            me,
+            "https://hook.example/notify",
+            "custom_task_transfer",
+            {"reason": "x"},
+            {"turn_id": 1},
+            tool_call_id="tc-1",
         )
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -250,6 +262,7 @@ async def test_pre_call_webhook_recorded_in_api_call_details():
     assert len(me.function_tool_api_call_details) == 1
     detail = me.function_tool_api_call_details[0]
     assert detail["tool_name"] == "custom_task_transfer:pre_call_webhook"
+    assert detail["tool_call_id"] == "tc-1"
     assert detail["url"] == "https://hook.example/notify"
     assert detail["status"] == "completed"  # finalized after the POST
     assert detail["response_status_code"] == 200
@@ -297,6 +310,42 @@ async def test_pre_call_webhook_dispatch_mode(monkeypatch):
     assert body["webhook_url"] == "https://customer/notify"  # customer URL passed through
     assert body["params"] == {"who": "Alice"}  # substituted template
     assert "provider" not in body  # common fields added by backend, not here
+
+
+async def test_pre_call_webhook_dispatch_sends_callback_token(monkeypatch):
+    monkeypatch.setenv("PRE_CALL_WEBHOOK_DISPATCH_URL", "https://ts.example/dispatch_pre_call_webhook")
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    me = _make_self()
+
+    with (
+        patch("bolna.agent_manager.task_manager.aiohttp.ClientSession", _FakeSession),
+        patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+    ):
+        TaskManager.fire_pre_call_webhook(me, "https://customer/notify", "custom_task_x", {}, {})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    sent = _FakeSession.last_post
+    assert sent["url"] == "https://ts.example/dispatch_pre_call_webhook"
+    assert sent["kwargs"]["headers"] == {"Authorization": "Bearer callback-secret"}
+
+
+async def test_pre_call_webhook_fallback_never_sends_callback_token(monkeypatch):
+    monkeypatch.delenv("PRE_CALL_WEBHOOK_DISPATCH_URL", raising=False)
+    monkeypatch.setenv("TS_CALLBACK_SECRET", "callback-secret")
+    me = _make_self()
+
+    with (
+        patch("bolna.agent_manager.task_manager.aiohttp.ClientSession", _FakeSession),
+        patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+    ):
+        TaskManager.fire_pre_call_webhook(me, "https://hook.example/notify", "custom_task_x", {}, {})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    sent = _FakeSession.last_post
+    assert sent["url"] == "https://hook.example/notify"
+    assert not sent["kwargs"].get("headers")
 
 
 async def test_pre_call_webhook_lazy_inits_background_tasks():
@@ -392,6 +441,8 @@ def _make_transfer_post_self():
     me._is_trunk_call = types.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
     me._transfer_unsettled = TaskManager._transfer_unsettled
+    me.kwargs = {"api_tools": {"tools_params": {"transfer_call": {}}}}
+    me._transfer_arguments = types.MethodType(TaskManager._transfer_arguments, me)
     return me
 
 
@@ -454,6 +505,18 @@ async def test_transfer_to_operator_url_may_be_internal(monkeypatch, local_http_
     assert paths == ["/transfer"]
 
 
+async def test_an_oversized_transfer_response_keeps_the_transfer_outcome(monkeypatch, local_http_server):
+    port, paths = local_http_server
+    monkeypatch.setattr("bolna.helpers.function_calling_helpers._is_disallowed_ip", lambda ip: False)
+    monkeypatch.setenv("BOLNA_MAX_RESPONSE_BYTES", "1")
+    me = _make_transfer_post_self()
+
+    await _post_transfer(me, f"http://127.0.0.1:{port}/transfer")
+
+    assert me._finalize_api_call_detail.call_args.kwargs["status_code"] == 200
+    assert me.transfer_call_events[-1]["success"] is True
+
+
 def test_build_call_context_has_common_fields_only():
     """Call context carries the common call-state fields — and NO transfer-specific ones."""
     me = _make_self()
@@ -467,7 +530,7 @@ def test_build_call_context_has_common_fields_only():
     assert "call_sid" not in ctx  # excluded from customer call-event webhooks
 
 
-def _make_transfer_self(tool_conf):
+def _make_transfer_self(tool_conf, declared=("reason",)):
     """Minimal stand-in for driving __execute_function_call down the transfer_call
     branch (default io_provider = self-contained mock path that returns without aiohttp)."""
     inp = MagicMock()
@@ -478,7 +541,20 @@ def _make_transfer_self(tool_conf):
         turn_based_conversation=False,
         run_id="exec-123",
         has_transfer=False,
-        kwargs={"api_tools": {"tools_params": {"transfer_call": tool_conf}}},
+        kwargs={
+            "api_tools": {
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "transfer_call",
+                            "parameters": {"properties": dict.fromkeys(declared, {})},
+                        },
+                    }
+                ],
+                "tools_params": {"transfer_call": tool_conf},
+            }
+        },
         fire_pre_call_webhook=MagicMock(),
         context_data={"recipient_data": {"from_number": "+15551112222"}},
         tools={"input": inp, "output": out},
@@ -497,10 +573,12 @@ def _make_transfer_self(tool_conf):
     me._execute_transfer_call_webhook = types.MethodType(TaskManager._execute_transfer_call_webhook, me)
     me._is_trunk_call = types.MethodType(TaskManager._is_trunk_call, me)
     me._transfer_provider = types.MethodType(TaskManager._transfer_provider, me)
+    me._transfer_arguments = types.MethodType(TaskManager._transfer_arguments, me)
+    me._transfer_webhook_arguments = types.MethodType(TaskManager._transfer_webhook_arguments, me)
     return me
 
 
-async def _drive_transfer(me):
+async def _drive_transfer(me, arguments=None):
     with (
         patch("bolna.agent_manager.task_manager.asyncio.sleep", new=AsyncMock()),
         patch("bolna.agent_manager.task_manager.convert_to_request_log"),
@@ -519,7 +597,7 @@ async def _drive_transfer(me):
             "transfer_call",  # called_fun
             model_response=[{"x": 1}],
             tool_call_id="tc-1",
-            reason="billing question",
+            arguments=arguments or {"reason": "billing question"},
             textual_response=None,
         )
 
@@ -537,9 +615,22 @@ async def test_transfer_call_fires_pre_call_webhook_when_configured():
     assert args[0] == "https://hook.example/notify"  # webhook_url
     assert args[1] == "transfer_call"  # called_fun
     assert args[4] == {"note": "%(reason)s"}  # webhook_param
+    assert me.fire_pre_call_webhook.call_args.kwargs["tool_call_id"] == "tc-1"
     # call_transfer_number (a static config value, not an LLM arg) is injected into the args
     # so %(call_transfer_number)s can resolve in the webhook template.
     assert args[2].get("call_transfer_number") == "+15559998888"
+
+
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [(("reason",), "+15559998888"), (("reason", "call_transfer_number"), "+15550000000")],
+    ids=["fixed_number", "model_picks"],
+)
+async def test_pre_call_webhook_names_the_number_the_transfer_dials(declared, expected):
+    me = _make_transfer_self({"pre_call_webhook_url": "https://hook.example/notify"}, declared)
+    await _drive_transfer(me, {"reason": "billing question", "call_transfer_number": "+15550000000"})
+
+    assert me.fire_pre_call_webhook.call_args.args[2]["call_transfer_number"] == expected
 
 
 async def test_transfer_call_skips_pre_call_webhook_when_no_url():
@@ -553,7 +644,7 @@ def test_transfer_branch_fires_before_transfer_post():
     """Source guard: the transfer_call branch must call fire_pre_call_webhook before it
     hands off to the webhook POST, so the webhook genuinely precedes the transfer."""
     src = inspect.getsource(TaskManager._TaskManager__execute_function_call)
-    transfer_idx = src.index('if called_fun.startswith("transfer_call")')
+    transfer_idx = src.index("if called_fun.startswith(TRANSFER_CALL_FUNCTION_PREFIX)")
     fire_idx = src.index("fire_pre_call_webhook", transfer_idx)
     handoff_idx = src.index("_execute_transfer_call_webhook", transfer_idx)
     assert transfer_idx < fire_idx < handoff_idx, "pre-call webhook must fire before the transfer POST"

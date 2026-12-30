@@ -9,7 +9,8 @@ import pytest
 
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.constants import IS_USER_ONLINE_MESSAGE
-from bolna.helpers import tts_clips, utils
+from bolna.helpers import utils
+from bolna.helpers.tts_clips import ClipMemory
 from bolna.helpers.utils import fixed_line_clip_key, has_template_variables, tts_voice_identity
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
 
@@ -32,6 +33,10 @@ def _synth():
     return synth
 
 
+# The worker process the test runs in.
+_process = SimpleNamespace(memory=None)
+
+
 def _tm(output="plivo", web=False):
     tm = TaskManager.__new__(TaskManager)
     tm.turn_based_conversation = False
@@ -41,10 +46,12 @@ def _tm(output="plivo", web=False):
     tm.is_local = False
     tm.run_id = "run"
     tm.synthesizer_provider = "elevenlabs"
+    tm.expressive_tags = False
     tm.fixed_line_categories = {IS_USER_ONLINE_MESSAGE, "agent_hangup"}
     tm.fixed_line_voices = {None: VOICE}
     tm.tools = {"output": SimpleNamespace(get_provider=lambda: output), "synthesizer": _synth()}
     tm.synthesizer_cached_characters = 0
+    tm.clip_memory = _process.memory
     tm._TaskManager__enqueue_chunk = MagicMock()
     return tm
 
@@ -55,9 +62,7 @@ def _meta(category=IS_USER_ONLINE_MESSAGE):
 
 @pytest.fixture(autouse=True)
 def fresh_process_clips():
-    tts_clips._clips.clear()
-    tts_clips._loading.clear()
-    tts_clips._clip_bytes = 0
+    _process.memory = ClipMemory()
 
 
 @pytest.fixture
@@ -74,8 +79,12 @@ async def _play(tm, text=TEXT, category=IS_USER_ONLINE_MESSAGE):
     return await tm._TaskManager__play_fixed_line_clip(text, _meta(category))
 
 
+def _loads():
+    return [load for load, _ in _process.memory._loads.values()]
+
+
 async def _settle():
-    await asyncio.gather(*list(tts_clips._background))
+    await asyncio.gather(*_loads())
 
 
 def _played(tm):
@@ -150,14 +159,55 @@ async def test_a_failed_or_implausible_render_is_not_stored(storage, render):
     tm._TaskManager__enqueue_chunk.assert_not_called()
 
 
-async def test_a_failing_store_stays_off_the_call(storage):
+async def test_a_failing_store_stays_off_the_call_and_keeps_the_take_in_this_process(storage):
     tm = _tm()
     storage.store.side_effect = RuntimeError("s3 down")
 
     assert await _play(tm) is False
     await _settle()
 
+    assert await _play(tm) is True
+
+
+async def test_a_line_another_process_stored_first_plays_that_take(storage):
+    tm = _tm()
+    stored_take = MULAW_CLIP[::-1]
+    storage.store.return_value = False
+    storage.get.side_effect = [None, stored_take]
+
     assert await _play(tm) is False
+    await _settle()
+
+    assert await _play(tm) is True
+    assert _played(tm)[0] == stored_take
+
+
+async def test_a_line_still_being_stored_by_another_process_plays_the_take_that_lands(storage):
+    tm = _tm()
+    stored_take = MULAW_CLIP[::-1]
+    storage.store.return_value = None
+    storage.get.side_effect = [None, stored_take]
+
+    assert await _play(tm) is False
+    await _settle()
+    assert await _play(tm) is False, "spoken live while the other write lands"
+    await _settle()
+
+    assert await _play(tm) is True
+    assert _played(tm)[0] == stored_take
+    tm.tools["synthesizer"].synthesize_telephony_clip.assert_awaited_once()
+
+
+async def test_a_lost_race_with_unreadable_storage_plays_this_take_without_rendering_again(storage):
+    tm = _tm()
+    storage.store.return_value = False
+
+    assert await _play(tm) is False
+    await _settle()
+
+    assert await _play(tm) is True
+    assert _played(tm)[0] == MULAW_CLIP
+    tm.tools["synthesizer"].synthesize_telephony_clip.assert_awaited_once()
 
 
 async def test_a_slow_store_never_holds_up_the_line(storage):
@@ -173,7 +223,7 @@ async def test_a_slow_store_never_holds_up_the_line(storage):
 
     assert time.perf_counter() - started < 0.1
     tm._TaskManager__enqueue_chunk.assert_not_called()
-    for task in list(tts_clips._background):
+    for task in _loads():
         task.cancel()
 
 
@@ -266,6 +316,17 @@ def test_template_detection():
 async def test_clips_round_trip_through_local_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(utils, "PREPROCESS_DIR", str(tmp_path))
 
-    await utils.store_raw_audio_bytes(MULAW_CLIP, "abc", agent_name="agent", audio_format="mulaw", local=True)
+    assert await utils.store_raw_audio_bytes(MULAW_CLIP, "abc", agent_name="agent", audio_format="mulaw", local=True)
+    assert not await utils.store_raw_audio_bytes(
+        b"\x00" * 800, "abc", agent_name="agent", audio_format="mulaw", local=True
+    )
 
     assert await utils.get_raw_audio_bytes("abc", "agent", "mulaw", local=True) == MULAW_CLIP
+
+
+@pytest.mark.asyncio
+async def test_a_local_clip_path_outside_the_clip_directory_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(utils, "PREPROCESS_DIR", str(tmp_path / "agent_data"))
+    with pytest.raises(ValueError):
+        await utils.store_raw_audio_bytes(MULAW_CLIP, "abc", agent_name="..", audio_format="mulaw", local=True)
+    assert not list(tmp_path.rglob("*.mulaw"))

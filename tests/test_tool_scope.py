@@ -4,19 +4,21 @@ Covers:
 * GraphAgent._tools_for_node resolution: global tools visible everywhere, node-scoped tools
   only on their nodes, the forced tool always visible, and the escalation-node bug
   (end_call must be ABSENT on intermediate nodes when NODE-scoped) -> fixed.
-* The per-call tools= override reaching the LLM request (openai chat + litellm), and tools=None
+* The per-call tools= override reaching the LLM request (openai chat + litellm + gemini), and tools=None
   leaving behavior unchanged. The responses path is covered via _parse_tools.
+* Graph agents on Gemini: node tools, forced tools and end nodes.
 * _inject_end_call_tool: global vs node scope, description override, dedup, str tools list.
 """
 
 import json
 import pytest
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from bolna.agent_types.graph_agent import GraphAgent
 from bolna.agent_manager.task_manager import _inject_end_call_tool
 from bolna.enums import ToolScope
-from bolna.constants import END_CALL_TOOL_DEFINITION
+from bolna.constants import END_CALL_TOOL_DEFINITION, HANGUP_AFTER_REPLY
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +284,90 @@ async def test_litellm_tools_override_reaches_request():
             async for _ in llm.generate_stream([{"role": "user", "content": "hi"}], tools=only):
                 pass
     assert captured["tools"] == only
+
+
+def _make_gemini_llm():
+    from bolna.llms.gemini_llm import GeminiLLM
+
+    return GeminiLLM(
+        model="gemini-2.5-flash",
+        llm_key="k",
+        api_tools={"tools": [_tool("a"), _tool("b")], "tools_params": {"a": {}, "b": {}}},
+    )
+
+
+async def _gemini_request(llm, **kwargs):
+    """Config sent to Gemini for one turn."""
+    llm.client = MagicMock()
+    llm.client.aio.models.generate_content_stream = AsyncMock(side_effect=_Sentinel())
+    with pytest.raises(_Sentinel):
+        async for _ in llm.generate_stream([{"role": "user", "content": "hi"}], meta_info={}, **kwargs):
+            pass
+    return llm.client.aio.models.generate_content_stream.call_args.kwargs["config"]
+
+
+def _declared(config):
+    return [d.name for tool in config.tools or [] for d in tool.function_declarations]
+
+
+async def test_gemini_tools_override_reaches_request():
+    assert _declared(await _gemini_request(_make_gemini_llm(), tools=[_tool("b")])) == ["b"]
+
+
+async def test_gemini_empty_tools_omits_tools_and_tool_choice():
+    config = await _gemini_request(_make_gemini_llm(), tools=[], tool_choice="none")
+    assert (config.tools, config.tool_config) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "tool_choice, mode, allowed",
+    [({"type": "function", "function": {"name": "a"}}, "ANY", ["a"]), ("none", "NONE", None)],
+)
+async def test_gemini_tool_choice_reaches_request(tool_choice, mode, allowed):
+    calling = (await _gemini_request(_make_gemini_llm(), tool_choice=tool_choice)).tool_config.function_calling_config
+    assert (calling.mode, calling.allowed_function_names) == (mode, allowed)
+
+
+async def _gemini_graph_reply(node, tools_params, reply="Sure."):
+    """Config sent to Gemini for a node's reply, and the turn's meta_info."""
+
+    async def stream():
+        yield SimpleNamespace(usage_metadata=None, candidates=[], response_id="r1", text=reply)
+
+    tools = [END_CALL_TOOL_DEFINITION if name == "end_call" else _tool(name) for name in tools_params]
+    agent = GraphAgent(
+        {
+            "agent_information": "t",
+            "model": "gemini-2.5-flash",
+            "provider": "google",
+            "llm_key": "k",
+            "api_tools": {"tools": tools, "tools_params": tools_params},
+            "current_node_id": node["id"],
+            "nodes": [{"node_type": "llm", "prompt": "p", "edges": [], **node}],
+        }
+    )
+    agent.llm.client = MagicMock()
+    agent.llm.client.aio.models.generate_content_stream = AsyncMock(return_value=stream())
+    meta_info = {}
+    [c async for c in agent.generate([{"role": "user", "content": "Hello."}], meta_info=meta_info)]
+    return agent.llm.client.aio.models.generate_content_stream.call_args.kwargs["config"], meta_info
+
+
+async def test_gemini_graph_node_offers_only_its_own_tools():
+    config, _ = await _gemini_graph_reply({"id": "n1"}, {"g": {}, "s": {"scope": "node", "nodes": ["n2"]}})
+    assert _declared(config) == ["g"]
+
+
+async def test_gemini_graph_node_forces_its_function_call():
+    config, _ = await _gemini_graph_reply({"id": "n1", "function_call": "g"}, {"g": {}, "s": {}})
+    calling = config.tool_config.function_calling_config
+    assert (calling.mode, calling.allowed_function_names) == ("ANY", ["g"])
+
+
+async def test_gemini_graph_end_node_speaks_then_hangs_up():
+    tools_params = {"g": {}, "end_call": {"pre_call_message": None, "scope": "node", "nodes": ["bye"]}}
+    config, meta_info = await _gemini_graph_reply({"id": "bye", "function_call": "end_call"}, tools_params, "Bye.")
+    assert (config.tool_config.function_calling_config.mode, meta_info[HANGUP_AFTER_REPLY]) == ("NONE", True)
 
 
 # ---------------------------------------------------------------------------

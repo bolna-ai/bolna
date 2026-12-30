@@ -29,13 +29,13 @@ from bolna.helpers.function_calling_helpers import (
     guard_llm_base_url,
     record_unresolved_tool_call,
     resolve_tool_name,
+    strip_server_owned_ids,
     tool_names,
 )
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import compute_function_pre_call_message, convert_to_request_log, now_ms
 from .first_chunk_deadline import anthropic_event_has_output
 from .llm import BaseLLM
-from .openai_base import _strip_server_injected_params
 from .types import FunctionCallPayload, LLMStreamChunk, LatencyData
 
 logger = configure_logger(__name__)
@@ -259,7 +259,7 @@ class AnthropicLLM(BaseLLM):
             return []
         src = tools if tools is not None else self.tools
         parsed = json.loads(src) if isinstance(src, str) else src
-        return _strip_server_injected_params(parsed or [])
+        return strip_server_owned_ids(parsed or [])
 
     @staticmethod
     def _anthropic_tools(chat_tools) -> list:
@@ -393,15 +393,14 @@ class AnthropicLLM(BaseLLM):
             if parameters is not None and all(k in parsed_args for k in required_keys):
                 convert_to_request_log(
                     arguments,
-                    meta_info,
+                    meta_info or {},
                     self.model,
                     "llm",
                     direction="response",
                     is_cached=False,
                     run_id=self.run_id,
                 )
-                for k, v in parsed_args.items():
-                    setattr(payload, k, v)
+                payload.arguments = dict(parsed_args)
             else:
                 payload.resp = None
         except (json.JSONDecodeError, KeyError) as e:
@@ -443,7 +442,7 @@ class AnthropicLLM(BaseLLM):
             return self.async_client.messages.create(stream=True, **params)
 
         try:
-            stream = await self._open_stream_with_deadline(
+            stream, opened_at = await self._open_stream_with_deadline(
                 open_stream, open_stream, meta_info, anthropic_event_has_output
             )
         except AuthenticationError as e:
@@ -481,14 +480,16 @@ class AnthropicLLM(BaseLLM):
                     self._merge_usage(usage, getattr(message, "usage", None))
                     service_tier = getattr(getattr(message, "usage", None), "service_tier", None)
                     self._log_llm_request_id(response_id=getattr(message, "id", None))
+                    # The connection cost is the open call's, not the first event's.
+                    connection_latency_ms = round((opened_at or now) - start_time, 2)
                     if latency_data is None:
                         latency_data = LatencyData(
                             sequence_id=meta_info.get("sequence_id") if meta_info else None,
-                            connection_latency_ms=round(now - start_time, 2),
+                            connection_latency_ms=connection_latency_ms,
                             llm_host=self.llm_host,
                         )
                     else:
-                        latency_data.connection_latency_ms = round(now - start_time, 2)
+                        latency_data.connection_latency_ms = connection_latency_ms
 
                 elif event_type == "content_block_start":
                     block = event.content_block

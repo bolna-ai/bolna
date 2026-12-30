@@ -214,6 +214,7 @@ class GeminiTranscriber(BaseTranscriber):
                 if not data:
                     continue
                 self.count_audio_sent(len(data), self.sampling_rate, mulaw=self.encoding == "mulaw")
+                self.observe_caller_frame(ws_data_packet, self.encoding == "mulaw", time.time())
                 try:
                     pcm = self._to_gemini_pcm(data)
                     await ws.send(
@@ -268,6 +269,8 @@ class GeminiTranscriber(BaseTranscriber):
         self.is_transcript_sent_for_processing = True
 
     def _finalize_turn_latency(self, final_transcript):
+        self.meta_info["user_stop_offset_ms"] = self.user_stop_offset_ms
+        speech_end_stamp = self.stamp_caller_speech_end(self._turn_first_speech_epoch_ms)
         if self.current_turn_interim_details:
             for entry in self.current_turn_interim_details:
                 entry["is_final"] = False
@@ -285,13 +288,13 @@ class GeminiTranscriber(BaseTranscriber):
                 "interim_details": self.current_turn_interim_details,
                 "first_interim_to_final_ms": first_interim_to_final_ms,
                 "last_interim_to_final_ms": last_interim_to_final_ms,
+                **speech_end_stamp,
             }
         )
 
     def _finalized_transcript_packet(self, final):
         """Build the end-of-turn transcript packet and reset for the next turn."""
         self._finalize_turn_latency(final)
-        self.meta_info["user_stop_offset_ms"] = self.user_stop_offset_ms
         packet = create_ws_data_packet({"type": "transcript", "content": final}, self.meta_info)
         self._reset_turn_state()
         return packet
@@ -372,16 +375,16 @@ class GeminiTranscriber(BaseTranscriber):
         try:
             while True:
                 await asyncio.sleep(1.0)
+                now = time.time()
                 if (
                     self.last_interim_time
                     and not self.is_transcript_sent_for_processing
                     and (self.final_transcript.strip() or self.running_interim.strip())
-                    and time.time() - self.last_interim_time > self.interim_timeout
+                    and self.should_force_finalize(now - self.last_interim_time, self.interim_timeout, now)
                 ):
                     text = self.final_transcript.strip() or self.running_interim.strip()
                     logger.warning(f"Gemini utterance timeout, force-finalizing turn {self.current_turn_id}")
                     self._finalize_turn_latency(text)
-                    self.meta_info["user_stop_offset_ms"] = self.user_stop_offset_ms
                     data = {"type": "transcript", "content": text, "force_finalized": True}
                     await self.push_to_transcriber_queue(create_ws_data_packet(data, self.meta_info))
                     self._reset_turn_state()

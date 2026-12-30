@@ -125,7 +125,7 @@ def test_cartesia_sonic_3_series_volume_is_on_streaming_and_http_generation_conf
         task_manager_instance=_task_manager(),
     )
 
-    assert synth.form_payload("hello")["generation_config"]["volume"] == 1.6
+    assert synth.form_payload("hello", "ctx-1")["generation_config"]["volume"] == 1.6
     assert synth._generation_config()["volume"] == 1.6
 
 
@@ -140,7 +140,7 @@ def test_cartesia_legacy_models_do_not_receive_volume():
         task_manager_instance=_task_manager(),
     )
 
-    assert "volume" not in synth.form_payload("hello")["generation_config"]
+    assert "volume" not in synth.form_payload("hello", "ctx-1")["generation_config"]
 
 
 def test_sarvam_v2_loudness_is_on_http_and_websocket_payloads():

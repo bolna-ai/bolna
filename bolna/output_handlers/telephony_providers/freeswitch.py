@@ -30,6 +30,8 @@ class FreeSwitchOutputHandler(DefaultOutputHandler):
         self.io_provider = "freeswitch"
         self.sampling_rate = sampling_rate
         self.input_handler = input_handler
+        # set only when the socket itself is gone; close() alone still lets client events out
+        self._socket_gone = False
         self.bytes_per_second = self.sampling_rate * 2  # mono L16
         self._response_bytes = 0
         self._response_first_send = None
@@ -104,6 +106,7 @@ class FreeSwitchOutputHandler(DefaultOutputHandler):
         """Latch closed AND release turn-taking state — if the socket dies on the final chunk
         the playout self-ack never runs, and task_manager blocks on is_audio_being_played."""
         self._closed = True
+        self._socket_gone = True
         if self._finish_task and not self._finish_task.done():
             self._finish_task.cancel()
         self._pending_marks = []
@@ -131,6 +134,22 @@ class FreeSwitchOutputHandler(DefaultOutputHandler):
         self._response_first_send = None
         if self.mark_event_meta_data:
             self.mark_event_meta_data.clear_data()
+
+    async def send_client_event(self, event: dict) -> bool:
+        """mod_audio_stream relays a clientEvent frame's data to the browser as a SIP INFO. Unlike audio it still
+        goes out after close(): the hangup message reaches the history just before it. True when sent."""
+        if self._socket_gone:
+            return False
+        try:
+            await self.websocket.send_text(json.dumps({"type": "clientEvent", "data": event}))
+            return True
+        except Exception as e:
+            if self.is_closed_socket_error(e):
+                logger.info(f"freeswitch client event not sent (client disconnected): {e}")
+                self.mark_closed()
+            else:
+                logger.error(f"freeswitch client event dropped: {e}")
+            return False
 
     async def send_init_acknowledgement(self):
         return  # FreeSWITCH stream sends no init; nothing to ack

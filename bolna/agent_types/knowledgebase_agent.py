@@ -49,7 +49,7 @@ class KnowledgeBaseAgent(BaseAgent):
         )
         # RAG configuration
         self.rag_config = self._initialize_rag_config()
-        self.rag_server_url = os.getenv("RAG_SERVER_URL", "http://localhost:8000")
+        self.rag_server_url = self.config.get("rag_server_url") or os.getenv("RAG_SERVER_URL", "http://localhost:8000")
 
         logger.info(f"KnowledgeBaseAgent initialized with RAG collections: {self.rag_config.get('collections', [])}")
 

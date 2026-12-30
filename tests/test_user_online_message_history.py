@@ -19,7 +19,6 @@ def silent_caller(in_llm_history):
     tm.check_if_user_online = True
     tm.check_user_online_message_config = NUDGE
     tm.language = "en"
-    tm.should_record = False
     tm.user_online_message_in_llm_history = in_llm_history
     tm.conversation_history = ConversationHistory()
     tm._synthesize = AsyncMock()

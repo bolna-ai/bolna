@@ -15,6 +15,11 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 from .providers import *
+from .transcriber.zoom_scribe_transcriber import (
+    MULTILINGUAL as ZOOM_MULTILINGUAL,
+    ZoomScribeConfig,
+    resolve_zoom_languages,
+)
 from .enums import (
     ChatFirstTurn,
     DecisionProvider,
@@ -32,6 +37,7 @@ from .enums import (
     NodeType,
     VariableType,
 )
+from .helpers.expression_tags import NO_TAGS, capabilities_for
 from .constants import (
     AZURE_TTS_SPEED_MAX,
     AZURE_TTS_SPEED_MIN,
@@ -59,6 +65,7 @@ from .constants import (
     TTS_CONTROL_MODEL_PREFIXES,
     TTS_CONTROL_MODELS,
     TTS_MODEL_CONTROL_LIMITS,
+    TTS_MODEL_FAMILY_CONTROLS,
 )
 
 AGENT_WELCOME_MESSAGE = "This call is being recorded for quality assurance and training. Please speak now."
@@ -93,8 +100,12 @@ def validate_reasoning_effort_for_model(model: str, reasoning_effort: str) -> No
 
 
 def tts_control_applies(provider: str, key: str, model: Optional[str]) -> bool:
-    """Whether `model` takes the `key` provider_config control; one not listed per model applies to all."""
+    """Whether `model` takes the `key` provider_config control: within its family's list if it has one, and on
+    the models a per-model rule names, else on all."""
     model = (model or "").lower()
+    for prefixes, controls in TTS_MODEL_FAMILY_CONTROLS.get(provider, {}).items():
+        if model.startswith(prefixes) and key not in controls:
+            return False
     models = TTS_CONTROL_MODELS.get(provider, {}).get(key)
     prefixes = TTS_CONTROL_MODEL_PREFIXES.get(provider, {}).get(key)
     if models is None and prefixes is None:
@@ -246,6 +257,9 @@ def _no_reserved_tts_keys(extra_body):
     reserved = sorted(RESERVED_TTS_REQUEST_KEYS.intersection(extra_body))
     if reserved:
         raise ValueError(f"extra_body cannot override request fields: {', '.join(reserved)}")
+    # The synthesizer reads the audio in this format, and it can read only these two.
+    if extra_body.get("response_format", "mp3") not in ("mp3", "pcm"):
+        raise ValueError("extra_body response_format must be mp3 or pcm")
     return extra_body
 
 
@@ -454,8 +468,23 @@ class Transcriber(BaseModel):
     vad_prefix_padding_ms: Optional[int] = 300
     assemblyai_config: Optional[AssemblyAITranscriberConfig] = None
     bolna_config: Optional[BolnaTranscriberConfig] = None
+    zoom_scribe_config: Optional[ZoomScribeConfig] = None
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Transcriber"], AfterValidator(no_nested_fallbacks)]] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def zoom_scribe_default_model(cls, values):
+        if isinstance(values, dict) and values.get("provider") == TranscriberProvider.ZOOM_SCRIBE.value:
+            if values.get("model") is None:
+                return {**values, "model": ZOOM_MULTILINGUAL}
+        return values
+
+    @model_validator(mode="after")
+    def validate_zoom_scribe(self):
+        if self.provider == TranscriberProvider.ZOOM_SCRIBE.value:
+            resolve_zoom_languages(self.model, self.language, self.language_hints)
+        return self
 
     @field_validator("provider")
     def validate_model(cls, value):
@@ -469,7 +498,7 @@ class Transcriber(BaseModel):
 
     @model_validator(mode="after")
     def multilingual_bolna_configs_are_valid(self):
-        """`multilingual` entries are free-form dicts, so their `bolna_config` (and their fallbacks') is checked here."""
+        """Check provider settings in free-form multilingual entries and their fallbacks."""
         problems = []
         for label, entry in (self.multilingual or {}).items():
             if not isinstance(entry, dict):
@@ -479,7 +508,18 @@ class Transcriber(BaseModel):
             if isinstance(fallbacks, list):
                 legs += [(f"multilingual.{label}.fallbacks[{i}]", leg) for i, leg in enumerate(fallbacks)]
             for path, leg in legs:
-                if isinstance(leg, dict) and leg.get("bolna_config") is not None:
+                if not isinstance(leg, dict):
+                    continue
+                if leg.get("provider") == TranscriberProvider.ZOOM_SCRIBE.value:
+                    try:
+                        # Keep arbitrary runtime fields and avoid validating fallbacks twice.
+                        config = Transcriber.model_validate(
+                            {k: v for k, v in leg.items() if k not in ("multilingual", "fallbacks")}
+                        )
+                        leg.update(config.model_dump(exclude_unset=True))
+                    except ValidationError as e:
+                        problems.extend(f"{path}: {err['msg']}" for err in e.errors())
+                if leg.get("bolna_config") is not None:
                     try:
                         # Kept as validated, so a numeric string reaches the server as a number.
                         leg["bolna_config"] = BolnaTranscriberConfig.model_validate(leg["bolna_config"]).model_dump(
@@ -517,6 +557,9 @@ PronunciationRules = Annotated[
     List[PronunciationRule], Field(max_length=PRONUNCIATION_RULES_MAX), AfterValidator(unique_pronunciation_words)
 ]
 
+# Below this the LLM cut lands inside words often enough that a tag can't be put back together reliably.
+EXPRESSIVE_TAGS_MIN_BUFFER = 20
+
 
 class Synthesizer(BaseModel):
     provider: str
@@ -528,8 +571,18 @@ class Synthesizer(BaseModel):
     caching: Optional[bool] = True
     # Word -> say-as pairs to build a provider dictionary from; synthesis applies dictionaries by ID only.
     pronunciation_rules: Optional[PronunciationRules] = None
+    # Neutral pause, speed, spelling and mood tags in replies, turned into the voice's own SSML or audio tags.
+    expressive_tags: Optional[bool] = False
     # Tried in order when the provider in use fails mid-call.
     fallbacks: Optional[Annotated[List["Synthesizer"], AfterValidator(no_nested_fallbacks)]] = None
+
+    @model_validator(mode="after")
+    def expressive_tags_only_where_supported(self):
+        too_small = self.buffer_size is not None and self.buffer_size < EXPRESSIVE_TAGS_MIN_BUFFER
+        model = getattr(self.provider_config, "model", None)
+        if self.expressive_tags and (capabilities_for(self.provider, model) == NO_TAGS or too_small):
+            self.expressive_tags = False
+        return self
 
     @model_validator(mode="before")
     def preprocess(cls, values):

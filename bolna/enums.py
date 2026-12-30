@@ -95,6 +95,7 @@ class TranscriberProvider(str, Enum):
     OPENAI = "openai"
     SONIOX = "soniox"
     GEMINI = "gemini"
+    ZOOM_SCRIBE = "zoom_scribe"
     # Our self-hosted ASR, over the OpenAI Realtime transcription protocol.
     BOLNA = "bolna"
 
@@ -102,6 +103,14 @@ class TranscriberProvider(str, Enum):
     def all_values(cls):
         """Return all provider values as a list of strings."""
         return [provider.value for provider in cls]
+
+
+class SpeechTimeSource(str, Enum):
+    """Where an ASR turn's caller speech start or end time came from."""
+
+    PROVIDER = "provider"  # the ASR provider's own timing
+    ENERGY = "energy"  # the inbound frames' energy: the caller's voiced audio
+    ESTIMATED = "estimated"  # neither: e.g. a forced final's last received word, the first transcript's arrival
 
 
 class LLMProvider(str, Enum):
@@ -141,6 +150,7 @@ class DecisionProvider(str, Enum):
     TYPESAFE = "typesafe"
     OPENAI_DECISIONS = "openai-decisions"
     GEMINI_DECISIONS = "gemini-decisions"
+    SARVAM_DECISIONS = "sarvam-decisions"
 
     @classmethod
     def all_values(cls):
@@ -289,6 +299,7 @@ class LogComponent(str, Enum):
     S2S = "s2s"
     SYNTHESIZER = "synthesizer"
     TRANSCRIBER = "transcriber"
+    VOICE_TEXT = "voice_text"  # with expressive tags on: a reply piece in the voice's own tags, as sent to it
     WARNING = "warning"
 
     @property
@@ -303,6 +314,7 @@ class LogComponent(str, Enum):
 _DISPLAY_NAMES = {
     LogComponent.TRANSCRIBER: "Speech recognition",
     LogComponent.SYNTHESIZER: "Text-to-speech",
+    LogComponent.VOICE_TEXT: "Text-to-speech, as sent to the voice",
     LogComponent.LLM: "LLM",
     LogComponent.LLM_HANGUP: "LLM hangup check",
     LogComponent.LLM_VOICEMAIL: "LLM voicemail check",

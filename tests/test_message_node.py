@@ -61,6 +61,7 @@ async def generation(tm, chunks, meta_info):
     tm.repeat_after_silence_seconds = None
     tm._inject_language_instruction = lambda messages: messages
     tm.prompt_transcript_due = lambda speculative=False: False
+    tm.language_lock_reminder_due = lambda: False
     tm._apply_node_interruption_threshold = lambda node: None
     tm._synthesize = AsyncMock()
 
