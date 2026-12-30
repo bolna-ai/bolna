@@ -53,13 +53,15 @@ class TtsAudioMonitor:
         if len(reply.carry):
             samples = np.concatenate((reply.carry, samples))
         frames = len(samples) // self.frame_len
-        reply.carry = samples[frames * self.frame_len :]
         if frames:
             power = np.mean(samples[: frames * self.frame_len].astype(np.float32).reshape(frames, -1) ** 2, axis=1)
             self._track(reply, power < QUIET_RMS**2)
         if meta_info.get("end_of_synthesizer_stream"):
             # Silence after a stream ends, and before the next one starts, is not a pause in speech.
-            reply.quiet_frames, reply.spoke, reply.carry = 0, False, reply.carry[:0]
+            reply.quiet_frames, reply.spoke, reply.carry = 0, False, np.empty(0, dtype=np.int16)
+        else:
+            # Even an empty view retains the entire decoded chunk until the call ends.
+            reply.carry = samples[frames * self.frame_len :].copy()
 
     def _track(self, reply, quiet):
         starts = np.concatenate(([0], np.flatnonzero(np.diff(quiet.astype(np.int8))) + 1))
