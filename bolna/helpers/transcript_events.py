@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from contextlib import contextmanager
 
@@ -13,7 +14,7 @@ POLL_S = 0.25
 INTERIM_TTL_S = 10.0
 HEARD_GRACE_S = 2.0
 CALLER_INTERIM = "caller"
-# FreeSWITCH drops a client event over 16 KB; this leaves room for the JSON around the text
+# FreeSWITCH drops a client event over 16 KB; this limits the JSON-escaped text, leaving room for the envelope.
 MAX_TEXT_BYTES = 12000
 
 
@@ -30,11 +31,29 @@ def interim_key(message: dict):
     return None
 
 
+def _json_text_bytes(text: str) -> int:
+    # send_client_event uses json.dumps with its default ASCII escaping.
+    # Exclude the surrounding quotes, which belong to the event envelope.
+    return len(json.dumps(text)) - 2
+
+
 def fit_text(text: str) -> str:
-    raw = text.encode()
-    if len(raw) <= MAX_TEXT_BYTES:
+    if len(text) <= MAX_TEXT_BYTES and _json_text_bytes(text) <= MAX_TEXT_BYTES:
         return text
-    return raw[:MAX_TEXT_BYTES].decode(errors="ignore").rstrip() + "…"
+
+    # Reserve space for the escaped ellipsis, then find the longest prefix
+    # that fits. Slice by character rather than by encoded byte so we never
+    # cut through a Unicode character or a JSON escape.
+    suffix = "…"
+    budget = MAX_TEXT_BYTES - _json_text_bytes(suffix)
+    low, high = 0, min(len(text), budget)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _json_text_bytes(text[:mid]) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low].rstrip() + suffix
 
 
 def transcript_line(message: dict) -> tuple[str, str] | None:
