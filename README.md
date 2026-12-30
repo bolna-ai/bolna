@@ -305,7 +305,14 @@ This silence counts towards sent audio duration. It does not extend the 120-minu
 
 <details>
 <summary>LLM Providers</summary><br>
-Bolna uses LiteLLM package to support multiple LLM integrations.
+OpenAI, Azure OpenAI, Google Gemini, Anthropic Claude, and Bedrock have native providers. Other providers run through LiteLLM.
+
+| Provider | Environment variable to be added in `.env` file |
+| --- | --- |
+| Anthropic (native) | `ANTHROPIC_API_KEY` |
+| OpenAI (native) | `OPENAI_API_KEY` |
+| Google Gemini (native) | `GOOGLE_API_KEY` |
+| Bedrock (native) | `BEDROCK_API_KEY` |
 
 These are the current supported LLM Provider Family:
 https://github.com/bolna-ai/bolna/blob/10fa26e5985d342eedb5a8985642f12f1cf92a4b/bolna/providers.py#L30-L47
