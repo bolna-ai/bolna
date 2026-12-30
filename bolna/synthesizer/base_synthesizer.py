@@ -134,6 +134,10 @@ class BaseSynthesizer:
         """Close the open turn's latency record on interruption; streaming synthesizers override."""
         pass
 
+    async def stop_turn(self, sequence_id):
+        """Stop this sequence if the open turn is speaking it alone, and say whether it was stopped."""
+        return False
+
     # ------------------------------------------------------------------
     # Meta-info helpers used by generate() implementations
     # ------------------------------------------------------------------
