@@ -650,6 +650,18 @@ def is_s2s_agent(task):
     return bool((task.get("tools_config") or {}).get("s2s"))
 
 
+# Only Gemini reads these back, to replay its own tool calls. Stripped for every other reader.
+INTERNAL_TOOL_CALL_KEYS = frozenset({"gemini_thoughts", "thought_signature"})
+
+
+def strip_internal_tool_call_keys(tool_calls: list) -> list:
+    """Drop what only Gemini reads back from each tool call, leaving every other key untouched."""
+    return [
+        {k: v for k, v in tc.items() if k not in INTERNAL_TOOL_CALL_KEYS} if isinstance(tc, dict) else tc
+        for tc in tool_calls
+    ]
+
+
 def format_messages(messages, use_system_prompt=False, include_tools=False):
     formatted_string = ""
     for message in messages:
@@ -670,7 +682,7 @@ def format_messages(messages, use_system_prompt=False, include_tools=False):
             if content:
                 formatted_string += "assistant: " + content + "\n"
             if include_tools and tool_calls:
-                for tc in tool_calls:
+                for tc in strip_internal_tool_call_keys(tool_calls):
                     try:
                         formatted_string += "assistant_tool_call: " + str(tc) + "\n"
                     except Exception as e:

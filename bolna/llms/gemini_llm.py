@@ -138,9 +138,8 @@ class GeminiLLM(BaseLLM):
 
             if tool_calls:
                 for tc in tool_calls:
-                    if tc.get("type") == "_gemini_thought":
-                        parts.append(types.Part(thought=True, text=tc.get("text", "")))
-                    elif tc.get("type") == "function":
+                    if tc.get("type") == "function":
+                        parts.extend(types.Part(thought=True, text=t) for t in tc.get("gemini_thoughts") or [])
                         fn = tc["function"]
                         call_id = tc.get("id")
                         # If we have the original SDK Part object cached, reuse it directly.
@@ -461,17 +460,14 @@ class GeminiLLM(BaseLLM):
                                     )
 
                             if call_id not in _pending_dispatch:
-                                model_resp_prefix: list[dict] = [
-                                    {"type": "_gemini_thought", "text": t} for t in accumulated_thought_parts
-                                ]
-                                accumulated_thought_parts = []
+                                thoughts, accumulated_thought_parts = accumulated_thought_parts, []
                                 sig_bytes = getattr(part, "thought_signature", None) or pending_thought_signature
                                 pending_thought_signature = None
                                 _pending_dispatch[call_id] = {
                                     "fn_name": fn_name,
                                     "tool_name": tool_name,
                                     "func_conf": self.api_params.get(tool_name, {}),
-                                    "model_resp_prefix": model_resp_prefix,
+                                    "thoughts": thoughts,
                                     "sig_bytes": sig_bytes,
                                 }
                             continue
@@ -572,19 +568,20 @@ class GeminiLLM(BaseLLM):
                         f"dispatching anyway (OpenAI-parity; downstream will validate)"
                     )
 
-            model_resp: list[dict] = list(ctx["model_resp_prefix"])
             fn_entry: dict = {
                 "id": call_id,
                 "function": {"name": fn_name, "arguments": json.dumps(fn_args)},
                 "type": "function",
             }
+            # On the call itself: an entry of their own would be read as a second, nameless tool call.
+            if ctx["thoughts"]:
+                fn_entry["gemini_thoughts"] = ctx["thoughts"]
             sig_bytes = ctx["sig_bytes"]
             if sig_bytes:
                 fn_entry["thought_signature"] = base64.b64encode(sig_bytes).decode("utf-8")
                 logger.info(
                     f"[GeminiLLM] thought_signature stored for fn={fn_name} call_id={call_id} bytes={len(sig_bytes)}"
                 )
-            model_resp.append(fn_entry)
 
             payload = FunctionCallPayload(
                 url=func_conf.get("url"),
@@ -595,7 +592,7 @@ class GeminiLLM(BaseLLM):
                 model_args={"model": self.model},
                 meta_info=meta_info or {},
                 called_fun=tool_name,
-                model_response=model_resp,
+                model_response=[fn_entry],
                 tool_call_id=call_id,
                 textual_response=answer.strip() if answer else None,
                 arguments=dict(fn_args),

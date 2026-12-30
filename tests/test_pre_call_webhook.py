@@ -425,7 +425,7 @@ def _make_transfer_post_self():
     return me
 
 
-async def _post_transfer(me, url):
+async def _post_transfer(me, url, resp=None):
     real_sleep = asyncio.sleep
 
     async def no_wait(delay, *args, **kwargs):
@@ -436,8 +436,21 @@ async def _post_transfer(me, url):
         patch("bolna.agent_manager.task_manager.convert_to_request_log"),
     ):
         await TaskManager._execute_transfer_call_webhook(
-            me, "transfer_call", url, json.dumps({"call_transfer_number": "+15559998888"}), {}, {}
+            me, "transfer_call", url, json.dumps({"call_transfer_number": "+15559998888"}), resp or {}, {}
         )
+
+
+async def test_transfer_keeps_what_only_gemini_reads_back_out_of_the_customers_webhook():
+    me = _make_transfer_post_self()
+    call = {"id": "tc-1", "type": "function", "function": {"name": "transfer_call", "arguments": "{}"}}
+    stored = {**call, "gemini_thoughts": ["The caller sounds upset."], "thought_signature": "c2ln"}
+
+    with patch("bolna.agent_manager.task_manager.aiohttp.ClientSession", _FakeSession):
+        await _post_transfer(me, "https://hook.example/transfer", {"model_response": [stored]})
+
+    assert _FakeSession.last_post["url"] == "https://hook.example/transfer"
+    assert _FakeSession.last_post["json"]["model_response"] == [call]
+    assert stored["gemini_thoughts"], "the history shares this dict and Gemini reads it back"
 
 
 async def test_transfer_to_customer_url_refuses_internal_address(local_http_server):
