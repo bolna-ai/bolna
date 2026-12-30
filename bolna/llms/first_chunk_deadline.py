@@ -10,8 +10,22 @@ class FirstChunkTimeout(Exception):
 
 
 def chat_chunk_has_output(chunk):
-    """False for a chunk with no choice, such as Azure's leading prompt-filter chunk."""
-    return bool(getattr(chunk, "choices", None))
+    """Keep waiting through prompt filters, role announcements and empty deltas."""
+    choices = getattr(chunk, "choices", None)
+    if not choices:
+        return False
+
+    # Both chat providers consume only the first choice. A filtered reply can end without any text.
+    choice = choices[0]
+    if getattr(choice, "finish_reason", None):
+        return True
+    delta = getattr(choice, "delta", None)
+    return bool(
+        (getattr(delta, "content", None) or "").strip()
+        or getattr(delta, "tool_calls", None)
+        or getattr(delta, "function_call", None)
+        or getattr(delta, "refusal", None)
+    )
 
 
 def responses_event_has_output(event):
