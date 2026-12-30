@@ -265,8 +265,8 @@ def test_explicit_litellm_routing_prefixes_bare_model():
 
 
 def test_already_prefixed_litellm_model_not_doubled():
-    agent = _real_agent(routing_provider="anthropic", routing_model="anthropic/claude-3-5-sonnet")
-    assert agent.routing_model == "anthropic/claude-3-5-sonnet"
+    agent = _real_agent(routing_provider="groq", routing_model="groq/llama-3.3-70b-versatile")
+    assert agent.routing_model == "groq/llama-3.3-70b-versatile"
 
 
 AZURE_ROUTING = {"routing_provider": "azure", "routing_model": "azure/gpt-4.1-mini"}
