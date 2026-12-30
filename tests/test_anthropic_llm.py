@@ -250,7 +250,10 @@ async def test_streaming_request_shape_and_system_blocks():
     assert sent["system"][0]["text"] == "Be nice."
     # The static prefix is cacheable, which is why system is a block list and not a plain string.
     assert sent["system"][-1]["cache_control"] == {"type": "ephemeral"}
-    assert sent["temperature"] == pytest.approx(0.1)
+    if llm._supports_temperature:
+        assert sent["temperature"] == pytest.approx(0.1)
+    else:
+        assert "temperature" not in sent
 
 
 async def test_internal_message_keys_never_reach_the_wire():
@@ -567,8 +570,18 @@ async def test_generate_is_deterministic_and_does_not_stream():
     )
     await llm.generate([{"role": "user", "content": "hi"}])
     sent = _sent(llm)
-    assert sent["temperature"] == 0.0
+    if llm._supports_temperature:
+        assert sent["temperature"] == 0.0
+    else:
+        assert "temperature" not in sent
     assert "stream" not in sent or sent["stream"] is False
+
+
+def test_temperature_is_forwarded_when_the_installed_sdk_accepts_it():
+    llm = _llm(temperature=0.4)
+    llm._supports_temperature = True
+    params = llm._build_params([{"role": "user", "content": "hi"}], [], False, None, None)
+    assert params["temperature"] == 0.4
 
 
 # --------------------------------------------------------------------- routing

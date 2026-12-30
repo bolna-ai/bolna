@@ -7,6 +7,7 @@ the provider joins the same fallback chain, health reporting and latency bookkee
 native providers.
 """
 
+import inspect
 import json
 import os
 import uuid
@@ -86,6 +87,14 @@ class AnthropicLLM(BaseLLM):
         if base_url:
             client_kwargs["base_url"] = base_url
         self.async_client = AsyncAnthropic(**client_kwargs)
+        # anthropic>=2 removed `temperature` from Messages.create (and the API no longer lists it);
+        # older SDKs still accept it. Inspect the installed client so neither version gets a bad kwarg.
+        try:
+            self._supports_temperature = (
+                "temperature" in inspect.signature(self.async_client.messages.create).parameters
+            )
+        except (TypeError, ValueError):
+            self._supports_temperature = True
 
         self.custom_tools = kwargs.get("api_tools")
         logger.info("API Tools %s", tool_names(self.custom_tools))
@@ -303,7 +312,7 @@ class AnthropicLLM(BaseLLM):
         if thinking is not None:
             # Thinking pins temperature to 1; sending any other value is a 400.
             params["thinking"] = thinking
-        else:
+        elif self._supports_temperature:
             params["temperature"] = self.temperature
         anthropic_tools = self._anthropic_tools(self._parse_tools(tools))
         if anthropic_tools:
@@ -608,7 +617,7 @@ class AnthropicLLM(BaseLLM):
         thinking = self._thinking_config()
         if thinking is not None:
             params["thinking"] = thinking
-        else:
+        elif self._supports_temperature:
             # Deterministic for the classification hops (completion, voicemail, extraction).
             params["temperature"] = 0.0
 
