@@ -17,6 +17,7 @@ from bolna.output_handlers.telephony_providers.exotel import ExotelOutputHandler
 from bolna.output_handlers.telephony_providers.plivo import PlivoOutputHandler
 from bolna.output_handlers.telephony_providers.twilio import TwilioOutputHandler
 from bolna.output_handlers.telephony_providers.vobiz import VobizOutputHandler
+from bolna.output_handlers.telephony_providers.vonage import VonageOutputHandler
 
 
 class _HangingWebSocket:
@@ -45,7 +46,7 @@ def _fast_send_timeout(monkeypatch):
 
 @pytest.mark.parametrize(
     "handler_cls",
-    [PlivoOutputHandler, TwilioOutputHandler, ExotelOutputHandler, VobizOutputHandler],
+    [PlivoOutputHandler, TwilioOutputHandler, ExotelOutputHandler, VobizOutputHandler, VonageOutputHandler],
 )
 async def test_handle_interruption_does_not_hang_on_a_dead_socket(handler_cls):
     handler = handler_cls(websocket=_HangingWebSocket(), mark_event_meta_data=MarkEventMetaData())

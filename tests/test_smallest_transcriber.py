@@ -32,7 +32,7 @@ def test_mulaw_telephony_providers(provider):
     assert t.audio_frame_duration == 0.2
 
 
-@pytest.mark.parametrize("provider", ["exotel", "plivo"])
+@pytest.mark.parametrize("provider", ["exotel", "plivo", "vonage"])
 def test_linear16_telephony_providers(provider):
     t = _transcriber(provider)
     assert t.encoding == "linear16"

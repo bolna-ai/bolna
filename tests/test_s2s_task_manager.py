@@ -105,7 +105,7 @@ class TestIOFormatSelection:
         assert tm._s2s_input_format() == AudioFormat(AudioEncoding.MULAW, 8000)
         assert tm._s2s_output_format() == AudioFormat(AudioEncoding.MULAW, 8000)
 
-    @pytest.mark.parametrize("provider", ["plivo", "twilio", "exotel", "vobiz", "sip-trunk"])
+    @pytest.mark.parametrize("provider", ["plivo", "twilio", "exotel", "vobiz", "vonage", "sip-trunk"])
     def test_input_encoding_matches_what_the_transcribers_use(self, provider):
         # TelephonyProvider.mulaw_providers() is the single source of truth. Assuming every
         # carrier is mu-law fed linear PCM through ulaw_to_pcm and sent the model noise.
@@ -113,7 +113,7 @@ class TestIOFormatSelection:
         expected = AudioEncoding.MULAW if provider in TelephonyProvider.mulaw_values() else AudioEncoding.PCM
         assert tm._s2s_input_format() == AudioFormat(expected, 8000)
 
-    @pytest.mark.parametrize("provider", ["plivo", "exotel", "vobiz"])
+    @pytest.mark.parametrize("provider", ["plivo", "exotel", "vobiz", "vonage"])
     def test_linear_carriers_stream_pcm_up_and_take_mulaw_down(self, provider):
         tm = make_tm(io_provider=provider)
         assert tm._s2s_input_format() == AudioFormat(AudioEncoding.PCM, 8000)

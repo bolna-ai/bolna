@@ -30,10 +30,17 @@ class TelephonyOutputHandler(DefaultOutputHandler):
         self.stream_sid = None
         self.current_request_id = None
         self.rejected_request_ids = set()
+        # A carrier that sends a long chunk as it plays registers its mark before the audio, as sip-trunk does, so the
+        # playout estimate starts at the first frame and a hangup waits for the chunk while it is still going out.
+        self.register_mark_before_media = False
 
     async def _send_text(self, message):
         """Guarded send_text: raises asyncio.TimeoutError instead of hanging on a dead socket."""
         await asyncio.wait_for(self.websocket.send_text(message), timeout=OUTPUT_SEND_TIMEOUT_S)
+
+    async def _send_bytes(self, message):
+        """_send_text for a carrier that takes audio as binary messages."""
+        await asyncio.wait_for(self.websocket.send_bytes(message), timeout=OUTPUT_SEND_TIMEOUT_S)
 
     async def handle_interruption(self):
         pass
@@ -44,8 +51,42 @@ class TelephonyOutputHandler(DefaultOutputHandler):
     async def form_mark_message(self, mark_id):
         pass
 
+    async def _send_media(self, audio_data, audio_format):
+        media_message = await self.form_media_message(audio_data, audio_format)
+        await self._send_text(json.dumps(media_message))
+
     async def set_stream_sid(self, stream_id):
         self.stream_sid = stream_id
+
+    def _register_post_mark(self, audio_chunk, meta_info):
+        # Telephony streams at 8k. The end-of-stream sentinel sends no media,
+        # so it adds no playback time and must not advance the playout estimate.
+        duration = (
+            0
+            if audio_chunk in AUDIO_STREAM_END_SENTINELS
+            else calculate_audio_duration(len(audio_chunk), 8000, format=meta_info.get("format", "mulaw"))
+        )
+        mark_event_meta_data = {
+            "text_synthesized": "" if meta_info["sequence_id"] == -1 else meta_info.get("text_synthesized", ""),
+            "type": meta_info.get("message_category", ""),
+            "is_first_chunk": meta_info.get("is_first_chunk", False),
+            "is_final_chunk": meta_info.get("end_of_llm_stream", False)
+            and meta_info.get("end_of_synthesizer_stream", False),
+            "sequence_id": meta_info["sequence_id"],
+            "turn_id": meta_info.get("turn_id"),
+            "response_uid": meta_info.get("response_uid"),
+            "response_group_uid": meta_info.get("response_group_uid"),
+            "duration": duration,
+            "closing_pause_ms": meta_info.get("closing_pause_ms"),
+            "sent_ts": time.time(),  # Track when audio was actually sent to telephony provider
+        }
+        mark_id = (
+            meta_info.get("mark_id")
+            if (meta_info.get("mark_id") and meta_info.get("mark_id") != "")
+            else str(uuid.uuid4())
+        )
+        self.mark_event_meta_data.update_data(mark_id, mark_event_meta_data)
+        return mark_id
 
     async def handle(self, ws_data_packet):
         if self._closed:
@@ -68,6 +109,7 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                     audio_chunk += audio_chunk if is_mulaw_sample else b"\x00"
 
                 if audio_chunk and self.stream_sid and len(audio_chunk) != 1:
+                    post_mark_id = None
                     if audio_chunk != b"\x00\x00":
                         audio_format = meta_info.get("format", "wav")
 
@@ -90,6 +132,9 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                         mark_message = await self.form_mark_message(mark_id)
                         await self._send_text(json.dumps(mark_message))
 
+                        if self.register_mark_before_media:
+                            post_mark_id = self._register_post_mark(audio_chunk, meta_info)
+
                         # sending of audio chunk
                         if (
                             audio_format == "pcm"
@@ -98,8 +143,7 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                             and meta_info["cached"] is True
                         ):
                             audio_format = "wav"
-                        media_message = await self.form_media_message(audio_chunk, audio_format)
-                        await self._send_text(json.dumps(media_message))
+                        await self._send_media(audio_chunk, audio_format)
                         sent = True
                         if (
                             meta_info.get("message_category", "") == "agent_welcome_message"
@@ -108,37 +152,10 @@ class TelephonyOutputHandler(DefaultOutputHandler):
                             self.welcome_message_sent_ts = time.time() * 1000
                         logger.info(f"Sending media event - {meta_info.get('mark_id')}")
 
-                    # Telephony streams at 8k. The end-of-stream sentinel sent no media above,
-                    # so it adds no playback time and must not advance the playout estimate.
-                    duration = (
-                        0
-                        if audio_chunk in AUDIO_STREAM_END_SENTINELS
-                        else calculate_audio_duration(len(audio_chunk), 8000, format=meta_info.get("format", "mulaw"))
-                    )
-                    mark_event_meta_data = {
-                        "text_synthesized": ""
-                        if meta_info["sequence_id"] == -1
-                        else meta_info.get("text_synthesized", ""),
-                        "type": meta_info.get("message_category", ""),
-                        "is_first_chunk": meta_info.get("is_first_chunk", False),
-                        "is_final_chunk": meta_info.get("end_of_llm_stream", False)
-                        and meta_info.get("end_of_synthesizer_stream", False),
-                        "sequence_id": meta_info["sequence_id"],
-                        "turn_id": meta_info.get("turn_id"),
-                        "response_uid": meta_info.get("response_uid"),
-                        "response_group_uid": meta_info.get("response_group_uid"),
-                        "duration": duration,
-                        "closing_pause_ms": meta_info.get("closing_pause_ms"),
-                        "sent_ts": time.time(),  # Track when audio was actually sent to telephony provider
-                    }
-                    mark_id = (
-                        meta_info.get("mark_id")
-                        if (meta_info.get("mark_id") and meta_info.get("mark_id") != "")
-                        else str(uuid.uuid4())
-                    )
                     # sending of post-mark message
-                    self.mark_event_meta_data.update_data(mark_id, mark_event_meta_data)
-                    mark_message = await self.form_mark_message(mark_id)
+                    if post_mark_id is None:
+                        post_mark_id = self._register_post_mark(audio_chunk, meta_info)
+                    mark_message = await self.form_mark_message(post_mark_id)
                     await self._send_text(json.dumps(mark_message))
                 else:
                     logger.info("Not sending")

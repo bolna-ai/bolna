@@ -8,6 +8,10 @@ tunnels:
   plivo-app:
     addr: plivo-app:8002
     proto: http
+  # A free ngrok account runs three tunnels at once: to use Vonage, uncomment this and remove one you don't need.
+  # vonage-app:
+  #   addr: vonage-app:8003
+  #   proto: http
   bolna-app:
     addr: bolna-app:5001
     proto: http
