@@ -355,6 +355,16 @@ These are the current supported Telephony Providers:
 
 </details>
 
+## A/B testing voicemail detection
+Voicemail detection asks an LLM. To compare it with a small text classifier of your own on live calls, set:
+
+| Environment variable | Meaning |
+|---|---|
+| `VOICEMAIL_CLASSIFIER_DIR` | Folder with `model.onnx` (token ids and attention mask in, one logit out), `tokenizer.json` and `cut.json` (`{"cut": 0.3}`, the score from which a text is voicemail). The folder's name is recorded as the model, so name it by version. |
+| `VOICEMAIL_CLASSIFIER_PERCENT` | Share of calls, 0-100, the classifier judges. The rest stay on the LLM. |
+
+A call stays in one arm. Its `voicemail_check` entries in `llm_latencies.other_latencies` carry `ab_arm` (`llm` or `classifier`), `ab_fallback` (the classifier failed and the LLM answered) and `score`. Compare arms by `ab_arm`, fallbacks included. The model runs on the CPU inside the Bolna process and expects lower-case text without punctuation, cut at 64 tokens.
+
 ## Open-source v/s Hosted APIs
 **We have in the past tried to maintain both the open source and the hosted solution (via APIs and a UI dashboard)**.
 

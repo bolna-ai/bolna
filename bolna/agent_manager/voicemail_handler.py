@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
 from bolna.enums import HangupReason, LogComponent, LogDirection
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import convert_to_request_log, format_messages
+from bolna.helpers.voicemail_classifier import ARM_CLASSIFIER, assign_arm, classifier_dir, classify
 from bolna.prompts import VOICEMAIL_DETECTION_PROMPT
 
 if TYPE_CHECKING:
@@ -41,6 +43,17 @@ class VoicemailHandler:
                 """
         )
         self.llm_model: str = os.getenv("VOICEMAIL_DETECTION_LLM", "gpt-4.1-mini")
+        self.ab_arm: Optional[str] = assign_arm(getattr(tm, "run_id", None))
+        self.classifier_failed: bool = False  # the running check went to the LLM instead
+
+    @property
+    def _on_classifier(self) -> bool:
+        return self.ab_arm == ARM_CLASSIFIER and not self.classifier_failed
+
+    @property
+    def _model(self) -> str:
+        """What judges the running check. The classifier goes by its folder's name, so versions can be told apart."""
+        return Path(classifier_dir()).name if self._on_classifier else self.llm_model
 
     def should_check(self, transcriber_message: str, is_final: bool = True) -> bool:
         if not self.enabled:
@@ -120,18 +133,22 @@ class VoicemailHandler:
         check interrupted by the call ending is still visible in observability."""
         metadata = metadata or {}
         # The client the check ran on, so a cancelled or failed check (no metadata) still names it.
-        voicemail_llm = getattr(self.tm.tools.get("llm_agent"), "voicemail_llm", None)
+        voicemail_llm = None if self._on_classifier else getattr(self.tm.tools.get("llm_agent"), "voicemail_llm", None)
         record = {
             "type": "voicemail_check",
             "latency_ms": latency_ms,
-            "model": self.llm_model,
-            "provider": getattr(voicemail_llm, "provider", None),
+            "model": self._model,
+            "provider": "bolna" if self._on_classifier else getattr(voicemail_llm, "provider", None),
             "service_tier": metadata.get("service_tier"),
             "llm_host": metadata.get("llm_host") or getattr(voicemail_llm, "llm_host", None),
             "sequence_id": meta_info.get("sequence_id"),
             "turn_id": meta_info.get("turn_id"),
             "ts_ms": round(time.time() * 1000 - self.tm.conversation_start_init_ts, 2),
         }
+        if self.ab_arm:
+            record["ab_arm"] = self.ab_arm
+            record["ab_fallback"] = self.classifier_failed
+            record["score"] = metadata.get("score")
         if cancelled:
             # cancelled_at_ms instead of latency_ms (mirrors the hangup_check cancel path):
             # datadog emits response_time_ms for any entry with latency_ms, and an aborted
@@ -140,29 +157,49 @@ class VoicemailHandler:
             record["cancelled_at_ms"] = record["ts_ms"]
         self.tm.llm_latencies.other_latencies.append(record)
 
+    def _log_request(self, message: str, meta_info: dict) -> None:
+        convert_to_request_log(
+            message=message,
+            meta_info=meta_info,
+            component=LogComponent.LLM_VOICEMAIL,
+            direction=LogDirection.REQUEST,
+            model=self._model,
+            run_id=self.tm.run_id,
+        )
+
+    async def _judge(self, transcriber_message: str, meta_info: dict) -> tuple[dict, dict]:
+        """(result, metadata) from whichever side of the A/B test this call is on. A classifier that fails hands
+        the check to the LLM, so a missing or broken model never turns detection off."""
+        self.classifier_failed = False
+        if self._on_classifier:
+            self._log_request(transcriber_message, meta_info)
+            try:
+                start_time = time.time()
+                is_voicemail, score = await asyncio.to_thread(classify, transcriber_message)
+                return {"is_voicemail": "Yes" if is_voicemail else "No"}, {
+                    "latency_ms": (time.time() - start_time) * 1000,
+                    "score": round(score, 4),
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                }
+            except Exception as e:
+                logger.error(f"Voicemail classifier failed, asking the LLM instead: {e}")
+                self.classifier_failed = True
+
+        prompt = [
+            {"role": "system", "content": self.detection_prompt},
+            {"role": "user", "content": f"User message: {transcriber_message}"},
+        ]
+        self._log_request(format_messages(prompt, use_system_prompt=True), meta_info)
+        return await self.tm.tools["llm_agent"].check_for_voicemail(transcriber_message, self.detection_prompt)
+
     async def _background_check(self, transcriber_message: str, meta_info: dict, is_final: bool) -> None:
         try:
             if "llm_agent" not in self.tm.tools or not hasattr(self.tm.tools["llm_agent"], "check_for_voicemail"):
                 logger.warning("Voicemail detection enabled but llm_agent doesn't support check_for_voicemail")
                 return
 
-            prompt = [
-                {"role": "system", "content": self.detection_prompt},
-                {"role": "user", "content": f"User message: {transcriber_message}"},
-            ]
-
-            convert_to_request_log(
-                message=format_messages(prompt, use_system_prompt=True),
-                meta_info=meta_info,
-                component=LogComponent.LLM_VOICEMAIL,
-                direction=LogDirection.REQUEST,
-                model=self.llm_model,
-                run_id=self.tm.run_id,
-            )
-
-            voicemail_result, metadata = await self.tm.tools["llm_agent"].check_for_voicemail(
-                transcriber_message, self.detection_prompt
-            )
+            voicemail_result, metadata = await self._judge(transcriber_message, meta_info)
 
             is_voicemail = (
                 str(voicemail_result.get("is_voicemail", "")).lower() == "yes"
@@ -177,7 +214,7 @@ class VoicemailHandler:
                 meta_info=meta_info,
                 component=LogComponent.LLM_VOICEMAIL,
                 direction=LogDirection.RESPONSE,
-                model=self.llm_model,
+                model=self._model,
                 run_id=self.tm.run_id,
                 input_tokens=metadata.get("input_tokens"),
                 output_tokens=metadata.get("output_tokens"),
