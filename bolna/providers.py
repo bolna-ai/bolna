@@ -17,6 +17,7 @@ from .synthesizer import (
     GeminiSynthesizer,
     SonioxSynthesizer,
     NavanaSynthesizer,
+    GiggySynthesizer,
 )
 from .transcriber import (
     DeepgramTranscriber,
@@ -33,6 +34,7 @@ from .transcriber import (
     GeminiTranscriber,
     RealtimeTranscriber,
     ZoomScribeTranscriber,
+    GiggyTranscriber,
 )
 from .input_handlers import (
     DefaultInputHandler,
@@ -107,6 +109,7 @@ SUPPORTED_SYNTHESIZER_MODELS = {
     SynthesizerProvider.GEMINI.value: GeminiSynthesizer,
     SynthesizerProvider.SONIOX.value: SonioxSynthesizer,
     SynthesizerProvider.NAVANA.value: NavanaSynthesizer,
+    SynthesizerProvider.GIGGY.value: GiggySynthesizer,
     SynthesizerProvider.CUSTOM.value: custom_synthesizer,
     SynthesizerProvider.BOLNA.value: bolna_synthesizer,
 }
@@ -126,6 +129,7 @@ SUPPORTED_TRANSCRIBER_PROVIDERS = {
     TranscriberProvider.GEMINI.value: GeminiTranscriber,
     TranscriberProvider.BOLNA.value: RealtimeTranscriber,
     TranscriberProvider.ZOOM_SCRIBE.value: ZoomScribeTranscriber,
+    TranscriberProvider.GIGGY.value: GiggyTranscriber,
 }
 
 # Backwards compatibility

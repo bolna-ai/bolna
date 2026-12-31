@@ -376,6 +376,11 @@ class NavanaConfig(StandardVoiceConfig):
     pass
 
 
+class GiggyConfig(StandardVoiceConfig):
+    # voice_id is the Giggy voice UUID (never an OpenAI voice name like "alloy"); model is "giggyspeech".
+    speed: Optional[float] = 1.0
+
+
 class BolnaTTSConfig(StandardVoiceConfig):
     # voice_id is the name the server knows the voice by; model picks the server.
     pass
@@ -399,6 +404,7 @@ SYNTHESIZER_CONFIG_MODELS = {
     SynthesizerProvider.GEMINI.value: GeminiConfig,
     SynthesizerProvider.SONIOX.value: SonioxConfig,
     SynthesizerProvider.NAVANA.value: NavanaConfig,
+    SynthesizerProvider.GIGGY.value: GiggyConfig,
     SynthesizerProvider.CUSTOM.value: CustomTTSConfig,
     SynthesizerProvider.BOLNA.value: BolnaTTSConfig,
 }
