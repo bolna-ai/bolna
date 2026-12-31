@@ -802,6 +802,8 @@ class TaskManager(BaseManager):
         self.execute_function_call_task = None
         # Set while a tool call executes so a parallel LID switch won't truncate it.
         self.function_call_in_flight = False
+        # Set until that tool's answer is in the history and its follow-up begins.
+        self.tool_answer_pending = False
         self.synthesizer_tasks = []
         self.synthesizer_task = None
         self._component_error = None
@@ -3800,7 +3802,9 @@ class TaskManager(BaseManager):
 
         return meta_info_copy
 
-    def _spawn_followup_meta_info(self, meta_info):
+    def _spawn_followup_meta_info(self, meta_info, answers_tool=True):
+        if answers_tool:
+            self.tool_answer_pending = False
         followup_meta_info = self.__get_updated_meta_info(meta_info)
         followup_meta_info["response_group_uid"] = meta_info.get("response_group_uid") or meta_info.get("response_uid")
         followup_meta_info["parent_response_uid"] = meta_info.get("response_uid")
@@ -5390,6 +5394,7 @@ class TaskManager(BaseManager):
                     if not await self._eager_tool_may_run(meta_info):
                         return
                     self.function_call_in_flight = True  # so a parallel LID switch won't truncate it
+                    self.tool_answer_pending = True
                     # Only the model's arguments are logged; the other fields carry the tool's
                     # api_token, its auth headers and the whole conversation history.
                     logger.info(
@@ -5448,6 +5453,7 @@ class TaskManager(BaseManager):
                         await self.__execute_function_call(next_step=next_step, **data.model_dump())
                     finally:
                         self.function_call_in_flight = False
+                        self.tool_answer_pending = False
                     return
 
                 if latency:
@@ -7211,6 +7217,8 @@ class TaskManager(BaseManager):
                             and not self.tools["input"].is_audio_being_played_to_user()
                             and not self.response_in_pipeline
                             and not self.regen_settle_armed()
+                            # Without the tool's answer it asks for the same tool again; after it, its own tool is refused.
+                            and not self.function_call_in_flight
                         ):
                             logger.info(f"Starting speculative LLM task")
 
@@ -7237,7 +7245,7 @@ class TaskManager(BaseManager):
                                 eager_user_row["asr_turn_id"] = eager_asr_turn_id
                             self.history.append(eager_user_row)
                         else:
-                            logger.info(f"Skipping speculative LLM (audio playing or welcome not done)")
+                            logger.info("Skipping speculative LLM (audio playing, tool in flight or welcome not done)")
 
                     elif isinstance(message.get("data"), dict) and message["data"].get("type", "") == "turn_resumed":
                         logger.info(f"TurnResumed: Cancelling speculative LLM task")
@@ -7250,6 +7258,7 @@ class TaskManager(BaseManager):
                                 removed = self.history[snapshot:]
                                 self.history = self.history[:snapshot]
                                 logger.info(f"Reverted {len(removed)} speculative history entries")
+                            self.eager_history_snapshot = None
 
                     # Whenever speech_final or UtteranceEnd is received from Deepgram, this condition would get triggered
                     elif isinstance(message.get("data"), dict) and message["data"].get("type", "") == "transcript":
@@ -7286,8 +7295,21 @@ class TaskManager(BaseManager):
                         # Starting a new turn here cancels the in-flight tool call before its result is
                         # recorded, so the LLM re-emits the same tool and the side effect runs twice.
                         # The interruptible goodbye is exempt: its result is already recorded.
-                        if self.function_call_in_flight and self._hangup_interruptible_window is not True:
+                        # So is a turn whose early reply was skipped, once the follow-up can no longer read its words.
+                        early_reply_skipped = message["data"].get("was_eager") and self.eager_history_snapshot is None
+                        if (
+                            self.function_call_in_flight
+                            and self._hangup_interruptible_window is not True
+                            and not (early_reply_skipped and not self.tool_answer_pending)
+                        ):
                             logger.info(f"Tool call in flight; deferring barge-in transcript {transcript_content!r}")
+                            if early_reply_skipped:
+                                self.user_spoke = True
+                                self.conversation_history.append_user(
+                                    transcript_content, asr_turn_id=asr_id_to_int(meta_info.get("asr_turn_id"))
+                                )
+                                # A chained request sends only what follows the last reply, which can miss these words.
+                                self._invalidate_response_chain()
                             self._keep_eager_reply()
                             self.interruption_manager.on_user_speech_ended(update_utterance_time=False)
                             continue
@@ -7335,7 +7357,7 @@ class TaskManager(BaseManager):
                                 self.history = self.history[:-1]
                             was_eager = False
 
-                        if was_eager and self.eager_llm_task is not None:
+                        if was_eager and self.eager_llm_task is not None and not early_reply_skipped:
                             logger.info(f"EndOfTurn follows EagerEndOfTurn - using speculative LLM")
                             # Run side effects that _handle_transcriber_output normally handles,
                             # but skip creating a new LLM task — reuse the already-running eager one.
@@ -8579,7 +8601,7 @@ class TaskManager(BaseManager):
         if self.conversation_ended or self.hangup_triggered:
             return None
         messages = self.conversation_history.get_copy()
-        followup_meta_info = self._spawn_followup_meta_info(meta_info)
+        followup_meta_info = self._spawn_followup_meta_info(meta_info, answers_tool=False)
         # A transcriber-meta template has no response_uid lineage, which would leave
         # response_group_uid None — re-anchor it to the freshly allocated response_uid.
         if not followup_meta_info.get("response_group_uid"):

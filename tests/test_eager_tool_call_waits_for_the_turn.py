@@ -9,6 +9,7 @@ import pytest
 
 from bolna.agent_manager.interruption_manager import InterruptionManager
 from bolna.agent_manager.task_manager import TaskManager
+from bolna.helpers.conversation_history import ConversationHistory
 from bolna.llms.types import FunctionCallPayload, LLMStreamChunk
 from tests.test_llm_turn_rows import streaming_task_manager
 
@@ -27,6 +28,7 @@ def _make_tm():
         history=[],
         response_in_pipeline=False,
         function_call_in_flight=False,
+        tool_answer_pending=False,
         _hangup_interruptible_window=False,
         llm_task=None,
         eager_llm_task=None,
@@ -135,6 +137,65 @@ async def test_a_turn_that_is_never_settled_runs_the_tool_only_on_a_live_call(ca
     assert tm.tool.call_count == (0 if call_ended else 1)
 
 
+def _beside_a_tool(answer_pending):
+    tm = _make_tm()
+    tm.conversation_history = MagicMock()
+    tm._handle_transcriber_output = AsyncMock()
+    tm.function_call_in_flight = True
+    tm.tool_answer_pending = answer_pending
+    return tm
+
+
+async def test_no_early_reply_starts_beside_a_running_tool_and_its_words_are_kept():
+    tm = _beside_a_tool(answer_pending=True)
+    tm.llm_task = running = MagicMock()
+    await _run(tm, _event("transcript", was_eager=True))
+    tm.tool.assert_not_called()
+    tm._handle_transcriber_output.assert_not_called()
+    assert (tm.eager_llm_task, tm.llm_task) == (None, running)
+    assert [call.args for call in tm.conversation_history.append_user.call_args_list] == [("book it",)]
+
+
+@pytest.mark.parametrize("answer_pending", [True, False], ids=["paused-during-the-tool", "paused-during-the-follow-up"])
+async def test_words_that_end_after_the_follow_up_began_start_a_turn(answer_pending):
+    tm = _beside_a_tool(answer_pending)
+    await _run(tm, _event("transcript", was_eager=True), before=lambda tm: setattr(tm, "tool_answer_pending", False))
+    assert tm.eager_llm_task is None
+    assert tm._handle_transcriber_output.await_args.args[1] == "book it"
+    tm.conversation_history.append_user.assert_not_called()
+
+
+async def test_a_turn_is_not_answered_with_the_early_reply_of_an_earlier_one():
+    tm = _make_tm()
+    tm._handle_transcriber_output = AsyncMock()
+
+    def next_turn_is_skipped(tm):
+        tm.eager_history_snapshot = None
+
+    await _run(tm, _event("transcript", content="what is the fee", was_eager=True), before=next_turn_is_skipped)
+    assert tm._handle_transcriber_output.await_args.args[1] == "what is the fee"
+
+
+async def test_an_early_reply_already_holding_the_words_does_not_record_them_twice():
+    tm = _make_tm()
+    tm.conversation_history = MagicMock()
+    await _run(tm, _event("transcript", was_eager=True), before=lambda tm: setattr(tm, "function_call_in_flight", True))
+    assert [row["content"] for row in tm.history] == ["book it"]
+    tm.conversation_history.append_user.assert_not_called()
+
+
+def test_a_tool_result_stays_with_its_call_when_the_caller_speaks_meanwhile():
+    calls = [{"id": f"call-{n}", "type": "function", "function": {"name": "book", "arguments": "{}"}} for n in (1, 2)]
+    history = ConversationHistory()
+    history.append_user("book it")
+    history.append_assistant("One moment.", turn_id=1)
+    history.append_user("okay")
+    history.attach_tool_calls_to_turn(1, calls)
+    history.append_tool_result("call-1", "booked")
+    history.append_tool_result("call-2", "sent")
+    assert [row["content"] for row in history.get_copy()] == ["book it", "One moment.", "booked", "sent", "okay"]
+
+
 async def test_a_cancel_right_after_the_release_stops_the_tool():
     tm = _make_tm()
     tm.eager_meta_info = {"sequence_id": 1}
@@ -168,3 +229,46 @@ async def test_a_generation_holds_only_an_early_replys_tool(early):
     tm.eager_tool_allowed.set_result(True)
     await asyncio.wait_for(generation, 1)
     tm._TaskManager__execute_function_call.assert_awaited_once()
+
+
+async def test_the_answer_is_pending_from_the_request_until_the_follow_up():
+    async def generate(messages, synthesize=True, meta_info=None, **kwargs):
+        call = FunctionCallPayload(
+            called_fun="book", url="https://api.example.com/book", method="POST", tool_call_id="1"
+        )
+        yield LLMStreamChunk(data=call, end_of_stream=False, is_function_call=True)
+
+    tm = streaming_task_manager(generate)
+    tm.kwargs, tm.context_data, tm.conversation_config = {}, None, {}
+    tm.function_tool_api_call_details, tm.run_id, tm._pending_user_input = [], "run-1", None
+    tm.conversation_history = ConversationHistory()
+    tm._TaskManager__get_updated_meta_info = dict
+    tm._TaskManager__is_graph_agent = lambda: False
+    tm.wait_for_current_message = AsyncMock()
+    tm._caller_disconnected = lambda: False
+    pending = {}
+
+    async def request(**kwargs):
+        pending["request"] = tm.tool_answer_pending
+        return {"body": "booked", "status_code": 200}
+
+    async def follow_up(messages, *args, **kwargs):
+        pending["follow-up"] = tm.tool_answer_pending
+
+    tm.generate_followup = follow_up
+    meta_info = {"llm_start_time": time.time(), "sequence_id": 4, "turn_id": 4, "_non_fatal_errors": []}
+    with (
+        patch("bolna.agent_manager.task_manager.trigger_api", request),
+        patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+    ):
+        await tm._TaskManager__do_llm_generation_impl(
+            [{"role": "user", "content": "book it"}], meta_info, "synthesizer", should_trigger_function_call=True
+        )
+    assert pending == {"request": True, "follow-up": False}
+
+
+@pytest.mark.parametrize("answers_tool", [True, False], ids=["tool", "language-switch"])
+def test_only_a_tools_own_follow_up_ends_the_wait_for_its_answer(answers_tool):
+    tm = MagicMock(tool_answer_pending=True, _pending_user_input=None, _TaskManager__get_updated_meta_info=dict)
+    TaskManager._spawn_followup_meta_info(tm, {"turn_id": 1}, answers_tool=answers_tool)
+    assert tm.tool_answer_pending is not answers_tool
