@@ -462,6 +462,7 @@ TOOL_UNAVAILABLE_MESSAGE = (
 )
 WEB_SEARCH_FUNCTION_NAME = "web_search"
 UPDATE_MEMORY_FUNCTION_NAME = "update_memory"
+KNOWLEDGE_BASE_FUNCTION_NAME = "knowledge_base"
 MEMORY_VARIABLES_MAX = 20
 
 END_CALL_TOOL_DEFINITION = {
@@ -505,6 +506,23 @@ WEB_SEARCH_TOOL_DEFINITION = {
             "additionalProperties": False,
         },
         "strict": True,
+    },
+}
+
+# Declared because a request may not carry a call to a tool it does not offer. The engine makes the call itself.
+KNOWLEDGE_BASE_TOOL_DEFINITION = {
+    "type": "function",
+    "function": {
+        "name": KNOWLEDGE_BASE_FUNCTION_NAME,
+        "description": (
+            "Searches the knowledge base for the caller's latest message. The system runs it before each of your "
+            "replies and gives you the result. Do not call it yourself."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "What the caller asked"}},
+            "required": ["query"],
+        },
     },
 }
 

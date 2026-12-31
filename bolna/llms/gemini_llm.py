@@ -26,6 +26,9 @@ from .types import LLMStreamChunk, LatencyData, FunctionCallPayload
 
 logger = configure_logger(__name__)
 
+# Gemini 3 refuses a call without a signature in the current turn; Google documents this one for calls it did not make.
+UNSIGNED_CALL = b"skip_thought_signature_validator"
+
 
 def _usage_kwargs(usage) -> dict:
     """Map Gemini usage_metadata onto the LLMStreamChunk token fields."""
@@ -166,6 +169,8 @@ class GeminiLLM(BaseLLM):
                             has_sig = bool(tc.get("thought_signature"))
                             if has_sig:
                                 part_kwargs["thought_signature"] = base64.b64decode(tc["thought_signature"])
+                            elif self.model.startswith("gemini-3"):
+                                part_kwargs["thought_signature"] = UNSIGNED_CALL
                             parts.append(types.Part(**part_kwargs))
                             logger.info(
                                 f"[GeminiLLM] _prepare_history: native Part cache MISS for call_id={call_id} fn={fn['name']} reconstructed=True thought_signature={has_sig}"

@@ -114,7 +114,7 @@ async def test_graph_agent_yields_no_chunk_before_it_raises():
 
 
 async def test_knowledgebase_agent_propagates_instead_of_speaking_the_error():
-    agent = MagicMock()
+    agent = MagicMock(knowledge_lookup=None)
     agent._add_rag_context = AsyncMock(side_effect=_bad_request("content_filter"))
     with pytest.raises(BadRequestError):
         await _drain(KnowledgeBaseAgent.generate(agent, [], meta_info={"sequence_id": 1}))
@@ -123,7 +123,7 @@ async def test_knowledgebase_agent_propagates_instead_of_speaking_the_error():
 async def test_the_filtered_turn_speaks_nothing_end_to_end():
     """The Meritto call: nothing is synthesized, and the error still ends the call."""
     azure = _stub_llm(_bad_request("content_filter"))
-    agent = MagicMock()
+    agent = MagicMock(knowledge_lookup=None)
     agent._event_triggered_generation = False
     agent._node_type_of.return_value = NodeType.LLM
     agent._should_hold_for_first_delivery.return_value = False

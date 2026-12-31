@@ -419,6 +419,13 @@ class S2SProvider(str, Enum):
         return [p.value for p in cls]
 
 
+class KnowledgeRetrieval(str, Enum):
+    """How a knowledge base reaches the model: PROMPT adds passages to the prompt, LOOKUP gives them as a tool result."""
+
+    PROMPT = "prompt"
+    LOOKUP = "lookup"
+
+
 class ToolScope(str, Enum):
     """Where a graph-agent tool is exposed: GLOBAL (every node) or NODE (only its listed nodes)."""
 

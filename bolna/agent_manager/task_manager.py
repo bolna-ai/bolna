@@ -57,6 +57,7 @@ from bolna.constants import (
     NODE_LLM_MODEL,
     WEB_SEARCH_FUNCTION_NAME,
     WEB_SEARCH_TOOL_DEFINITION,
+    KNOWLEDGE_BASE_TOOL_DEFINITION,
     UPDATE_MEMORY_FUNCTION_NAME,
     RESPONSES_API_MODEL_PREFIXES,
     LLM_GENERATION_TIMEOUT_S,
@@ -89,6 +90,7 @@ from bolna.helpers.function_calling_helpers import (
     with_own_call_ids,
 )
 from bolna.helpers.limits import CUSTOMER_TRANSFER_WEBHOOK_TIMEOUT_S
+from bolna.helpers.knowledge_lookup import lookup_tool_params
 from bolna.helpers.prompt_transcript import with_prompt_transcript
 from bolna.helpers.language_lock import (
     language_lock_note,
@@ -309,8 +311,8 @@ def _inject_web_search_tool(api_tools, cfg: WebSearchConfig):
     return api_tools
 
 
-def _inject_update_memory_tool(api_tools, tool_def):
-    """Add the update_memory tool built from the agent's memory variables to api_tools."""
+def _inject_builtin_tool(api_tools, tool_def, params):
+    """Add a tool the engine answers itself to api_tools."""
     if api_tools is None:
         api_tools = {"tools": [], "tools_params": {}}
     tools_list = api_tools.get("tools") or []
@@ -318,8 +320,8 @@ def _inject_update_memory_tool(api_tools, tool_def):
         tools_list = json.loads(tools_list)
     tools_list.append(tool_def)
     api_tools["tools"] = tools_list
-    # The entry must exist or ToolCallAccumulator drops the call; it saves in-process, so no url.
-    api_tools.setdefault("tools_params", {})[UPDATE_MEMORY_FUNCTION_NAME] = {}
+    # The entry must exist or ToolCallAccumulator drops the call; it is answered in-process, so no url.
+    api_tools.setdefault("tools_params", {})[tool_def["function"]["name"]] = params
     return api_tools
 
 
@@ -1280,10 +1282,18 @@ class TaskManager(BaseManager):
                     variables = None
                 if variables:
                     self.call_memory = CallMemory(variables)
-                    self.kwargs["api_tools"] = _inject_update_memory_tool(
-                        self.kwargs.get("api_tools"), self.call_memory.tool_definition()
+                    self.kwargs["api_tools"] = _inject_builtin_tool(
+                        self.kwargs.get("api_tools"), self.call_memory.tool_definition(), {}
                     )
                     logger.info(f"update_memory tool active keys={list(self.call_memory.variables)}")
+
+        knowledge_params = (
+            lookup_tool_params(llm_agent.get("llm_config") or {}) if self._is_conversation_task() else None
+        )
+        if knowledge_params is not None:
+            self.kwargs["api_tools"] = _inject_builtin_tool(
+                self.kwargs.get("api_tools"), copy.deepcopy(KNOWLEDGE_BASE_TOOL_DEFINITION), knowledge_params
+            )
 
         # # setting llm
         # llm = self.__setup_llm(self.llm_config)
