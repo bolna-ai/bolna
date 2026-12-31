@@ -3822,9 +3822,10 @@ class TaskManager(BaseManager):
         # A follow-up answers its parent's caller utterance; without it the duplicate gate can't
         # tell a barge-in after a tool call from a re-finalized turn and silences the reply. It continues
         # the parent's reply rather than answering new speech, so restating that reply is still a duplicate.
+        # Words said while a tool ran carry no turn yet; the follow-up answers them, so it may repeat a line.
         pending_user = self._pending_user_input
-        if pending_user and pending_user[0] == meta_info.get("turn_id"):
-            self._pending_user_input = (followup_meta_info["turn_id"], pending_user[1], False)
+        if pending_user and pending_user[0] in (None, meta_info.get("turn_id")):
+            self._pending_user_input = (followup_meta_info["turn_id"], pending_user[1], pending_user[0] is None)
         logger.info(
             "BOLNA_TRACE_META followup seq=%s turn=%s response_uid=%s group_uid=%s parent_response_uid=%s request_id=%s parent_seq=%s parent_turn=%s",
             followup_meta_info.get("sequence_id"),
@@ -7308,6 +7309,7 @@ class TaskManager(BaseManager):
                                 self.conversation_history.append_user(
                                     transcript_content, asr_turn_id=asr_id_to_int(meta_info.get("asr_turn_id"))
                                 )
+                                self._pending_user_input = (None, transcript_content, True)
                                 # A chained request sends only what follows the last reply, which can miss these words.
                                 self._invalidate_response_chain()
                             self._keep_eager_reply()

@@ -272,3 +272,16 @@ def test_only_a_tools_own_follow_up_ends_the_wait_for_its_answer(answers_tool):
     tm = MagicMock(tool_answer_pending=True, _pending_user_input=None, _TaskManager__get_updated_meta_info=dict)
     TaskManager._spawn_followup_meta_info(tm, {"turn_id": 1}, answers_tool=answers_tool)
     assert tm.tool_answer_pending is not answers_tool
+
+
+@pytest.mark.parametrize("spoke", [True, False], ids=["caller-spoke", "caller-quiet"])
+async def test_a_wait_message_repeats_only_for_a_caller_who_spoke_while_the_tool_ran(spoke):
+    tm = _beside_a_tool(answer_pending=True)
+    tm._pending_user_input = None
+    tm._last_spoken_assistant, tm._last_spoken_user_input = (1, "One moment."), None
+    tm._pending_assistant_history, tm._blocked_sequences, tm._sent_audio_sequences = {}, set(), set()
+    await _run(tm, *[_event("transcript", was_eager=True)] * spoke)
+    tm._TaskManager__get_updated_meta_info = lambda meta: {**meta, "turn_id": 2, "sequence_id": 2}
+    follow_up = TaskManager._spawn_followup_meta_info(tm, {"turn_id": 1, "sequence_id": 1})
+    TaskManager._stage_assistant_history(tm, follow_up, "One moment.")
+    assert TaskManager._duplicates_last_spoken_turn(tm, 2, follow_up) is not spoke
