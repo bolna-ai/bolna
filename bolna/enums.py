@@ -69,6 +69,7 @@ class SynthesizerProvider(str, Enum):
     GEMINI = "gemini"
     SONIOX = "soniox"
     NAVANA = "navana"
+    GIGGY = "giggy"
     # A customer's own TTS server, over the OpenAI speech API.
     CUSTOM = "custom"
     # Our own TTS servers, over the same API, at the endpoint in the server's environment.
@@ -96,6 +97,7 @@ class TranscriberProvider(str, Enum):
     SONIOX = "soniox"
     GEMINI = "gemini"
     ZOOM_SCRIBE = "zoom_scribe"
+    GIGGY = "giggy"
     # Our self-hosted ASR, over the OpenAI Realtime transcription protocol.
     BOLNA = "bolna"
 

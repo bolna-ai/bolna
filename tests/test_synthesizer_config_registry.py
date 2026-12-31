@@ -94,6 +94,7 @@ EXPECTED_FIELDS = {
         "chunk_length_schedule": False,
     },
     "navana": {"voice": True, "voice_id": True, "model": True, "language": True},
+    "giggy": {"voice": True, "voice_id": True, "model": True, "language": True, "speed": False},
     "bolna": {"voice": True, "voice_id": True, "model": True, "language": True},
     "custom": {
         "voice": True,

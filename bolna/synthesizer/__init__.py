@@ -15,4 +15,5 @@ from .kalpa_synthesizer import KalpaSynthesizer
 from .gemini_synthesizer import GeminiSynthesizer
 from .soniox_synthesizer import SonioxSynthesizer
 from .navana_synthesizer import NavanaSynthesizer
+from .giggy_synthesizer import GiggySynthesizer
 from .synthesizer_pool import SynthesizerPool
