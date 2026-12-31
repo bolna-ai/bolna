@@ -11,7 +11,7 @@ import math
 
 from bolna.models import *
 from bolna.agent_types.base_agent import BaseAgent
-from bolna.helpers.knowledge_lookup import KnowledgeLookup, lookup_tool_params, recent_messages
+from bolna.helpers.knowledge_lookup import KnowledgeLookup, recent_messages, uses_lookup, wants_lookup
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.rag_service_client import RAGServiceClientSingleton
 from bolna.helpers.function_calling_helpers import guard_llm_base_url
@@ -46,6 +46,7 @@ from bolna.prompts import KNOWLEDGE_LOOKUP_RULES, VOICEMAIL_DETECTION_PROMPT
 from bolna.constants import (
     END_CALL_FUNCTION_PREFIX,
     HANGUP_AFTER_REPLY,
+    KNOWLEDGE_BASE_FUNCTION_NAME,
     LANGUAGE_NAMES,
     LLM_VENDOR_ENDPOINTS,
     NODE_LLM_MODEL,
@@ -108,6 +109,9 @@ _TIME_VAR_KEYS = (
 
 
 class GraphAgent(BaseAgent):
+    # Set when a knowledge base is looked up before each reply instead of added to the prompt.
+    knowledge_lookup: Optional[KnowledgeLookup] = None
+
     def __init__(self, config: GraphAgentConfig, wrap_llm=None):
         super().__init__()
         self.config = config
@@ -142,7 +146,7 @@ class GraphAgent(BaseAgent):
         self.rag_configs = self.initialize_rag_configs()
         self.global_rag_config = self._initialize_global_rag_config()
         self.rag_server_url = self.config.get("rag_server_url") or os.getenv("RAG_SERVER_URL", "http://localhost:8000")
-        self.knowledge_lookup = KnowledgeLookup() if lookup_tool_params(self.config) is not None else None
+        self.knowledge_lookup = KnowledgeLookup() if wants_lookup(self.config) else None
 
         # Cache transition tools per node for faster routing (bounded to prevent unbounded growth)
         self._transition_tools_cache: Dict[str, List[dict]] = {}
@@ -480,6 +484,7 @@ class GraphAgent(BaseAgent):
             rag_configs[node["id"]] = {
                 "collections": collections,
                 "similarity_top_k": self._extract_similarity_top_k(rag_config),
+                "lookup": uses_lookup(rag_config),
             }
 
             logger.info(f"Initialized RAG config for node {node['id']} with collections: {collections}")
@@ -510,6 +515,7 @@ class GraphAgent(BaseAgent):
             "collections": collections,
             "similarity_top_k": self._extract_similarity_top_k(rag_config),
             "used_sources": used_sources or [],
+            "lookup": uses_lookup(rag_config),
         }
 
     def _init_routing_client(self):
@@ -1586,6 +1592,8 @@ class GraphAgent(BaseAgent):
         for tool in full:
             name = tool.get("function", {}).get("name")
             params = api_params.get(name, {}) or {}
+            if name == KNOWLEDGE_BASE_FUNCTION_NAME and self.knowledge_lookup and not self._looks_up():
+                continue
             if name == forced:
                 subset.append(tool)  # must stay visible so the forced tool_choice is valid
             elif params.get("scope") == ToolScope.NODE.value:
@@ -1651,8 +1659,8 @@ class GraphAgent(BaseAgent):
             meta_info[NODE_LLM_MODEL] = self.active_conversation_model
         spoke = False
         settings = {"synthesize": synthesize, "meta_info": meta_info, "tool_choice": tool_choice, "tools": tools}
-        collections = self._active_rag_config().get("collections")
-        if self.knowledge_lookup and collections:
+        if self._looks_up():
+            collections = self._active_rag_config()["collections"]
             reply = self.knowledge_lookup.stream(node_llm, messages, collections, **settings)
         else:
             reply = node_llm.generate_stream(messages, **settings)
@@ -1711,6 +1719,10 @@ class GraphAgent(BaseAgent):
         """The current node's knowledge bases, or the agent's when it has none of its own."""
         return self.rag_configs.get(self.current_node_id) or self.global_rag_config
 
+    def _looks_up(self) -> bool:
+        """Whether the current node gets its knowledge as a tool result rather than in the prompt."""
+        return bool(self.knowledge_lookup and self._active_rag_config().get("lookup"))
+
     async def _build_messages(self, history: List[dict], meta_info: Optional[dict] = None) -> List[dict]:
         """Build messages array: system prompt + conversation history (+ optional trailing RAG)."""
         current_node = self.get_node_by_id(self.current_node_id)
@@ -1739,7 +1751,7 @@ class GraphAgent(BaseAgent):
             prompt = f"{prompt}\n\n{self.expression_guide}"
 
         rag_config = self._active_rag_config()
-        looks_up = bool(self.knowledge_lookup and rag_config.get("collections"))
+        looks_up = self._looks_up()
         if looks_up:
             prompt = f"{prompt}\n\n{KNOWLEDGE_LOOKUP_RULES}"
 
@@ -1777,17 +1789,18 @@ class GraphAgent(BaseAgent):
             except Exception as e:
                 logger.error(f"RAG error for node {self.current_node_id}: {e}")
 
-        history_subset = recent_messages(history, 50)
+        if looks_up:
+            history_subset, found = await self.knowledge_lookup.add_result(history, rag_config["collections"], 50)
+            if meta_info is not None and found.get("latency"):
+                meta_info["rag_latency"] = {"sequence_id": meta_info.get("sequence_id"), **found["latency"]}
+        else:
+            history_subset = recent_messages(history, 50)
 
         # Pass conversation history as-is to preserve tool_calls/tool_call_id fields
         conversation = [msg for msg in history_subset if msg.get("role") != "system"]
         messages = [{"role": "system", "content": prompt}] + conversation
         if rag_message:
             messages.append(rag_message)
-        if looks_up:
-            messages, found = await self.knowledge_lookup.add_result(messages, rag_config["collections"])
-            if meta_info is not None and found.get("latency"):
-                meta_info["rag_latency"] = {"sequence_id": meta_info.get("sequence_id"), **found["latency"]}
         return messages
 
     def _static_message_chunk(self, current_node: Optional[dict]) -> Optional[dict]:

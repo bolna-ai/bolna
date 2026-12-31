@@ -6,7 +6,7 @@ from typing import List, Tuple, AsyncGenerator, Optional, Dict
 
 from bolna.models import *
 from bolna.agent_types.base_agent import BaseAgent
-from bolna.helpers.knowledge_lookup import KnowledgeLookup, recent_messages, uses_lookup
+from bolna.helpers.knowledge_lookup import KnowledgeLookup, uses_lookup
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.rag_service_client import RAGServiceClientSingleton
 from bolna.helpers.function_calling_helpers import guard_llm_base_url
@@ -208,9 +208,10 @@ class KnowledgeBaseAgent(BaseAgent):
         if messages and messages[0].get("role") == "system":
             system_prompt, messages = messages[0]["content"], messages[1:]
         system = {"role": "system", "content": f"{system_prompt}\n\n{KNOWLEDGE_LOOKUP_RULES}"}
-        return await self.knowledge_lookup.add_result(
-            [system, *recent_messages(messages, MAX_MESSAGES - 1)], self.rag_config["collections"]
+        recent, found = await self.knowledge_lookup.add_result(
+            messages, self.rag_config["collections"], MAX_MESSAGES - 1
         )
+        return [system, *recent], found
 
     async def _add_rag_context(self, messages: List[dict]) -> Tuple[List[dict], dict]:
         """

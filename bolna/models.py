@@ -1062,6 +1062,11 @@ class KnowledgeAgentConfig(Llm):
     context_data: Optional[dict] = None
     memory_variables: Optional[MemoryVariables] = None
 
+    @field_validator("rag_config")
+    def check_retrieval(cls, value):
+        KnowledgeRetrieval((value or {}).get("retrieval") or KnowledgeRetrieval.PROMPT)
+        return value
+
 
 class AgentRouteConfig(BaseModel):
     utterances: List[str]

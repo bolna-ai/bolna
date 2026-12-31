@@ -123,7 +123,8 @@ async def test_knowledgebase_agent_propagates_instead_of_speaking_the_error():
 async def test_the_filtered_turn_speaks_nothing_end_to_end():
     """The Meritto call: nothing is synthesized, and the error still ends the call."""
     azure = _stub_llm(_bad_request("content_filter"))
-    agent = MagicMock(knowledge_lookup=None)
+    agent = MagicMock()
+    agent._looks_up.return_value = False
     agent._event_triggered_generation = False
     agent._node_type_of.return_value = NodeType.LLM
     agent._should_hold_for_first_delivery.return_value = False

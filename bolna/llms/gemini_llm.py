@@ -5,7 +5,7 @@ import base64
 from typing import AsyncIterable
 from google import genai
 from google.genai import types
-from bolna.constants import TOOL_UNAVAILABLE_MESSAGE, default_thinking_level
+from bolna.constants import LOOKUP_CALL_ID, TOOL_UNAVAILABLE_MESSAGE, default_thinking_level
 from bolna.helpers.function_calling_helpers import (
     dispatchable_tool_names,
     record_unresolved_tool_call,
@@ -26,7 +26,7 @@ from .types import LLMStreamChunk, LatencyData, FunctionCallPayload
 
 logger = configure_logger(__name__)
 
-# Gemini 3 refuses a call without a signature in the current turn; Google documents this one for calls it did not make.
+# Gemini 3 refuses a call without a signature; Google documents this one for calls the model did not make.
 UNSIGNED_CALL = b"skip_thought_signature_validator"
 
 
@@ -169,7 +169,7 @@ class GeminiLLM(BaseLLM):
                             has_sig = bool(tc.get("thought_signature"))
                             if has_sig:
                                 part_kwargs["thought_signature"] = base64.b64decode(tc["thought_signature"])
-                            elif self.model.startswith("gemini-3"):
+                            elif call_id == LOOKUP_CALL_ID and self.model.startswith("gemini-3"):
                                 part_kwargs["thought_signature"] = UNSIGNED_CALL
                             parts.append(types.Part(**part_kwargs))
                             logger.info(

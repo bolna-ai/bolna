@@ -463,6 +463,8 @@ TOOL_UNAVAILABLE_MESSAGE = (
 WEB_SEARCH_FUNCTION_NAME = "web_search"
 UPDATE_MEMORY_FUNCTION_NAME = "update_memory"
 KNOWLEDGE_BASE_FUNCTION_NAME = "knowledge_base"
+# The lookup the engine writes into a request itself; a call the model makes has the provider's own id.
+LOOKUP_CALL_ID = "call_kb"
 MEMORY_VARIABLES_MAX = 20
 
 END_CALL_TOOL_DEFINITION = {
