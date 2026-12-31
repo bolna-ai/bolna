@@ -23,6 +23,7 @@ def _make_tm(reply_seconds):
     tm.history = []
     tm.response_in_pipeline = False
     tm.function_call_in_flight = False
+    tm.tool_answer_pending = False
     tm.output_task = MagicMock()
     tm.eager_llm_task = None
     tm.eager_meta_info = None

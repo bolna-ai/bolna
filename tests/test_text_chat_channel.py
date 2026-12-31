@@ -34,6 +34,7 @@ def make_chat_tm():
     tm.tools = {"output": MagicMock(handle=AsyncMock(), close=MagicMock())}
     tm.queues = {"llm": asyncio.Queue(), "transcriber": asyncio.Queue()}
     tm.conversation_ended = False
+    tm.eager_meta_info = None
     tm._end_of_conversation_in_progress = False
     tm.hangup_detail = None
     tm.user_spoke = False
