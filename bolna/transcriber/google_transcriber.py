@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from google.cloud import speech_v1p1beta1 as speech
 
 from .base_transcriber import BaseTranscriber
+from bolna.constants import FORCE_FINALIZE_SILENCE_GAP_S, GOOGLE_STREAM_MAX_S, GOOGLE_STREAM_RENEW_AFTER_S
 from bolna.enums import TelephonyProvider
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet, timestamp_ms
@@ -66,6 +67,8 @@ class GoogleTranscriber(BaseTranscriber):
         self._audio_q = queue.Queue()
         self._running = False
         self._grpc_thread = None
+        self._renew_stream = False  # the audio generator ended its stream for a new one to carry on
+        self._utterance_open = False  # Google has sent an interim whose final is still due
 
         # Connection state management
         self.connection_start_time = None
@@ -252,8 +255,10 @@ class GoogleTranscriber(BaseTranscriber):
     def _audio_generator(self):
         """
         Blocking generator consumed by google client.streaming_recognize.
-        Yields StreamingRecognizeRequest(audio_content=...).
+        Yields StreamingRecognizeRequest(audio_content=...). Ends the stream before Google's age limit does;
+        audio still in _audio_q goes to the next one.
         """
+        opened_at = time.monotonic()
         while True:
             chunk = self._audio_q.get()
             if chunk is None:
@@ -271,6 +276,20 @@ class GoogleTranscriber(BaseTranscriber):
                     yield speech.StreamingRecognizeRequest(audio_content=chunk)
                 except Exception:
                     logger.exception("Non-bytes chunk received in google audio generator; dropping")
+
+            if self._stream_due_for_renewal(time.monotonic() - opened_at):
+                self._renew_stream = True
+                return
+
+    def _stream_due_for_renewal(self, stream_age_s: float) -> bool:
+        """Google ends a stream at 5 minutes, which would end the call. Past the soft limit wait for the caller to be
+        between utterances, since ending a stream finalizes what it holds; near Google's own limit renew regardless."""
+        if stream_age_s >= GOOGLE_STREAM_MAX_S:
+            return True
+        if stream_age_s < GOOGLE_STREAM_RENEW_AFTER_S or self._utterance_open:
+            return False
+        last_voiced = self.last_vocal_frame_time
+        return last_voiced is None or time.time() - last_voiced >= FORCE_FINALIZE_SILENCE_GAP_S
 
     def _count_google_audio(self, chunk: bytes) -> None:
         self.count_audio_sent(len(chunk), int(self.sample_rate_hertz), mulaw="ULAW" in (self.encoding or "").upper())
@@ -308,6 +327,16 @@ class GoogleTranscriber(BaseTranscriber):
                 self.current_turn_id = None
         except Exception:
             logger.exception("Error appending turn latency")
+
+    def _streaming_responses(self, streaming_config):
+        """The call's responses, from as many streams in turn as its length takes."""
+        while True:
+            self._renew_stream = False
+            self._utterance_open = False
+            yield from self.client.streaming_recognize(streaming_config, self._audio_generator())
+            if not (self._renew_stream and self._running):
+                return
+            logger.info("Google stream nearing its age limit, continuing on a new one")
 
     def _run_grpc_stream(self):
         """
@@ -349,10 +378,8 @@ class GoogleTranscriber(BaseTranscriber):
                 single_utterance=False,
             )
 
-            requests = self._audio_generator()
-
             try:
-                responses = self.client.streaming_recognize(streaming_config, requests)
+                responses = self._streaming_responses(streaming_config)
                 self.connection_authenticated = True
 
                 # iterate responses synchronously
@@ -369,6 +396,7 @@ class GoogleTranscriber(BaseTranscriber):
                         transcript = result.alternatives[0].transcript.strip()
 
                     if transcript:
+                        self._utterance_open = not is_final
                         # set first-result latency if not already set
                         try:
                             if (
