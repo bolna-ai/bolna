@@ -68,6 +68,10 @@ OPENAI_KEYED_PROVIDERS = frozenset(
     if cls is OpenAiLLM and p != LLMProvider.BOLNA.value and p not in LLM_VENDOR_ENDPOINTS
 )
 
+# Providers whose client sends the model name as written, so a slash in it is part of the name
+# ("meta-llama/Llama-3.1-8B-Instruct") and not a provider prefix.
+VERBATIM_MODEL_PROVIDERS = frozenset(p for p, cls in SUPPORTED_LLM_PROVIDERS.items() if cls is OpenAiLLM)
+
 # Conversation LLM settings that belong to the agent's provider, dropped when a node switches provider.
 AGENT_PROVIDER_BOUND_KWARGS = (
     "llm_key",
@@ -186,7 +190,11 @@ class GraphAgent(BaseAgent):
         # Hangup runs on OpenAiLLM, so a conversation on a non-OpenAI provider lends no usable key and it falls
         # back to the platform OpenAI key. Voicemail always runs on the platform Azure OpenAI deployment.
         aux_provider = self.config.get("aux_provider") or self.config.get("provider") or "openai"
-        aux_model = (self.config.get("aux_model") or self.llm_model or "").split("/", 1)[-1]
+        aux_model = self.config.get("aux_model") or self.llm_model or ""
+        # Without an aux_model the name is the conversation's, prefixed for its provider and not for aux_provider.
+        model_provider = aux_provider if self.config.get("aux_model") else self.config.get("provider") or "openai"
+        if model_provider not in VERBATIM_MODEL_PROVIDERS:
+            aux_model = aux_model.split("/", 1)[-1]
         llm_kwargs = {}
         if aux_provider not in OPENAI_KEYED_PROVIDERS and os.getenv("OPENAI_API_KEY"):
             llm_kwargs["llm_key"] = os.getenv("OPENAI_API_KEY")
@@ -384,10 +392,16 @@ class GraphAgent(BaseAgent):
         model_changed = "model" in override or switched_provider
         model = override.get("model") or kwargs.get("model") or ""
         if llm_class is LiteLLM:
-            # Re-qualify from the BARE name: an inherited "groq/llama-3.3" already has a slash, so
-            # leaving it alone would keep dispatching to groq under a different provider's client.
-            bare = model.split("/")[-1]
-            model = f"{provider}/{bare}"
+            # The agent's own prefix where it has one: litellm calls the "together" provider "together_ai".
+            agent_prefix, slash, _ = (kwargs.get("model") or "").partition("/")
+            prefix = agent_prefix if slash and not switched_provider else provider
+            if switched_provider and not override.get("model"):
+                # Re-qualify from the BARE name: an inherited "groq/llama-3.3" already has a slash, so
+                # leaving it alone would keep dispatching to groq under a different provider's client.
+                model = model.split("/")[-1]
+            # Any other slash is part of the model's own name, as in "openrouter/openai/gpt-4o-mini".
+            if not model.startswith(f"{prefix}/"):
+                model = f"{prefix}/{model}"
         kwargs["model"] = model
 
         if model_changed:
@@ -528,7 +542,8 @@ class GraphAgent(BaseAgent):
             self.routing_provider = conv_provider
             conv_model = self.config.get("model")
             if conv_model and not self.routing_model:
-                self.routing_model = conv_model.split("/", 1)[-1]
+                verbatim = conv_provider in VERBATIM_MODEL_PROVIDERS
+                self.routing_model = conv_model if verbatim else conv_model.split("/", 1)[-1]
         elif not self.routing_provider:
             self.routing_provider = "openai"
         if not self.routing_model:
