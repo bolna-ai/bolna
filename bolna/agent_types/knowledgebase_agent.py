@@ -13,6 +13,7 @@ from bolna.helpers.utils import format_messages
 from bolna.providers import SUPPORTED_LLM_PROVIDERS
 from bolna.llms import AzureLLM, OpenAiLLM
 from bolna.llms.llm import BaseLLM
+from bolna.enums import ChatRole
 from bolna.prompts import VOICEMAIL_DETECTION_PROMPT
 
 logger = configure_logger(__name__)
@@ -293,7 +294,10 @@ Use this information naturally when it helps answer the user's questions. Don't 
             # Limit history size
             max_messages = 50
             if len(final_messages) > max_messages:
-                final_messages = [final_messages[0]] + final_messages[-(max_messages - 1) :]
+                start = len(final_messages) - (max_messages - 1)
+                while start > 1 and final_messages[start].get("role") == ChatRole.TOOL:
+                    start -= 1
+                final_messages = [final_messages[0]] + final_messages[start:]
 
             return final_messages, {
                 "status": "success",
