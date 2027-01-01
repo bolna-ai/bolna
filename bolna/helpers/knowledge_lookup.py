@@ -17,7 +17,7 @@ from bolna.llms.types import LatencyData
 
 logger = configure_logger(__name__)
 
-SEARCH_TIMEOUT = aiohttp.ClientTimeout(total=0.6)
+SEARCH_TIMEOUT = aiohttp.ClientTimeout(total=0.4)
 NOTHING_FOUND = "The search did not return anything."
 SPEAKERS = {ChatRole.USER: "caller", ChatRole.ASSISTANT: "agent"}
 TOKEN_COUNTS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens")
