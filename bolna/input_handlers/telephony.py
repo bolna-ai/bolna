@@ -16,10 +16,10 @@ _CALL_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def plain_call_id(value):
-    """A media stream's call id, or None when it is not one: the id goes into the carrier's REST paths."""
+    """A call's id, or None when it is not one: the id goes into the carrier's REST paths."""
     if isinstance(value, str) and _CALL_ID.fullmatch(value):
         return value
-    logger.warning("Ignoring a start event's call id that is not one")
+    logger.warning("Ignoring a call id that is not one")
     return None
 
 
@@ -68,11 +68,11 @@ class TelephonyInputHandler(DefaultInputHandler):
         return self._stream_sid
 
     def get_call_sid(self):
-        return self.call_sid or self._fallback_call_sid
+        return self._fallback_call_sid or self.call_sid
 
     def set_fallback_call_sid(self, call_sid):
-        """Carrier sid from the call record, for a stream that reconnects with no start event."""
-        self._fallback_call_sid = call_sid
+        """Carrier sid from the call record: it wins over a start event's, which the socket's sender chooses."""
+        self._fallback_call_sid = plain_call_id(call_sid)
 
     async def call_start(self, packet):
         pass
