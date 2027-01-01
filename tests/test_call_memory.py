@@ -123,6 +123,7 @@ def test_a_saved_value_is_reported_and_recorded_with_what_it_replaced():
     [
         (AMOUNT, 3000, 3000),
         (AMOUNT, "3,000", 3000),
+        (AMOUNT, "9,007,199,254,740,993", 9007199254740993),
         (AMOUNT, 2500.5, 2500.5),
         (AMOUNT, 10**30, 10**30),
         (DECIDER, False, False),
