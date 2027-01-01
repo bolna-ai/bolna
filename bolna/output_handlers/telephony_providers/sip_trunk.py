@@ -282,6 +282,10 @@ class SipTrunkOutputHandler(TelephonyOutputHandler):
                 "is_first_chunk": meta_info.get("is_first_chunk", False),
                 "is_final_chunk": is_final,
                 "sequence_id": meta_info.get("sequence_id", 0),
+                # sync_history maps a mark to its reply by these; without them a barge-in trims nothing
+                "turn_id": meta_info.get("turn_id"),
+                "response_uid": meta_info.get("response_uid"),
+                "response_group_uid": meta_info.get("response_group_uid"),
                 "duration": audio_duration,
                 "closing_pause_ms": meta_info.get("closing_pause_ms"),
                 "sent_ts": time.time(),
