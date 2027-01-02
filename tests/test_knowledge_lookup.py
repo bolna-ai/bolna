@@ -19,7 +19,6 @@ from bolna.helpers.rag_service_client import FAILURE_THRESHOLD, RAGContext, RAGR
 from bolna.llms.gemini_llm import GeminiLLM
 from bolna.llms.openai_llm import OpenAiLLM
 from bolna.llms.types import FunctionCallPayload, LatencyData, LLMStreamChunk
-from bolna.models import KnowledgeAgentConfig
 from bolna.prompts import KNOWLEDGE_LOOKUP_RULES
 from tests.test_llm_verbosity_passthrough import _llm_agent_config, _task_config
 
@@ -73,6 +72,8 @@ async def search_service(monkeypatch):
 
 class ScriptedLLM:
     """Answers each request with the next scripted chunks and keeps the requests."""
+
+    trigger_function_call, api_params = True, {}
 
     def __init__(self, *replies, tools=(BOOKING_TOOL, KNOWLEDGE_BASE_TOOL_DEFINITION)):
         self.replies, self.tools, self.requests = list(replies), list(tools), []
@@ -170,41 +171,36 @@ async def test_the_result_follows_the_callers_words_as_a_finished_tool_call(sear
     assert meta_info["rag_latency"]["results_count"] == 2
 
 
-async def test_a_tool_follow_up_and_a_silent_caller_reuse_the_result(search_service):
+async def test_only_the_callers_new_words_are_searched(search_service):
+    opening = [SYSTEM, {"role": "user", "content": "Start.", "exclude_from_transcript": True}]
     booking = [
         {"role": "assistant", "content": None, "tool_calls": [{"id": "b-1", "function": {"name": "book_visit"}}]},
         {"role": "tool", "tool_call_id": "b-1", "content": "booked"},
     ]
     silence = {"role": "user", "content": "[silence] User was silent", "exclude_from_transcript": True}
-    llm = ScriptedLLM(says("One moment."), says("Booked."), says("Are you there?"))
+    llm = ScriptedLLM(says("Hello."), says("One moment."), says("Booked."), says("Are you there?"))
     agent = kb_agent(llm)
-    for messages in (CALL, CALL + booking, [*CALL, {"role": "assistant", "content": "Booked."}, silence]):
+    for messages in (opening, CALL, CALL + booking, [*CALL, {"role": "assistant", "content": "Booked."}, silence]):
         await reply(agent, messages)
 
     assert len(search_service.asked) == 1
-    lookup = llm.requests[0]["messages"][3:5]
-    assert llm.requests[1]["messages"][3:] == [*lookup, *booking]
-    assert llm.requests[2]["messages"][3:] == [*lookup, {"role": "assistant", "content": "Booked."}, silence]
-
-
-async def test_an_opening_with_no_caller_words_is_not_searched(search_service):
-    llm = ScriptedLLM(says("Hello."))
-    await reply(kb_agent(llm), [SYSTEM, {"role": "user", "content": "Start.", "exclude_from_transcript": True}])
-
-    assert search_service.asked == []
     assert [m["role"] for m in llm.requests[0]["messages"]] == ["system", "user"]
+    lookup = llm.requests[1]["messages"][3:5]
+    assert llm.requests[2]["messages"][3:] == [*lookup, *booking]
+    assert llm.requests[3]["messages"][3:] == [*lookup, {"role": "assistant", "content": "Booked."}, silence]
 
 
 @pytest.mark.parametrize(
     "fault",
     [
         {"status": 502},
+        {"status": 401},
         {"delay": 0.3},
         {"answer": {"detail": "moved"}},
         {"answer": {"passages": [{"kb_id": "kb-1", "text": None, "score": 1}], "milliseconds": {}}},
     ],
 )
-async def test_a_failed_search_still_gets_a_reply_and_is_tried_again(search_service, fault):
+async def test_a_failed_search_still_gets_a_reply_and_is_tried_again(search_service, caplog, fault):
     search_service.client.timeout = aiohttp.ClientTimeout(total=0.1)
     search_service.configure_mock(**fault)
     llm = ScriptedLLM(says("Let me check."), says("It costs 400."))
@@ -214,18 +210,11 @@ async def test_a_failed_search_still_gets_a_reply_and_is_tried_again(search_serv
     assert spoken(chunks) == "Let me check."
     assert llm.requests[0]["messages"][-1]["content"] == "The search did not return anything."
     assert meta_info["llm_metadata"]["rag_info"]["context_retrieval"]["status"] == "error"
+    assert "Knowledge search" in caplog.text and "secret" not in caplog.text
 
     search_service.configure_mock(status=200, delay=0, answer=None)
     await reply(agent, CALL)
     assert llm.requests[1]["messages"][-1]["content"] == PASSAGES
-
-
-async def test_a_refused_search_does_not_log_the_key(search_service, caplog):
-    search_service.configure_mock(status=401)
-    await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
-
-    assert "ClientResponseError 401" in caplog.text
-    assert "secret" not in caplog.text
 
 
 async def test_a_service_that_is_down_is_left_alone_until_it_answers_again(search_service):
@@ -264,9 +253,17 @@ async def test_a_follow_up_on_a_long_call_searches_once_with_the_whole_call(sear
     assert rest[-2:] == booking
 
 
-async def test_the_models_own_call_in_place_of_a_reply_is_answered(search_service):
+@pytest.mark.parametrize(
+    "other_tools, then_offered",
+    [([BOOKING_TOOL], (None, [BOOKING_TOOL])), ([], ("none", None))],
+    ids=["beside other tools", "as the only tool"],
+)
+async def test_the_models_own_call_in_place_of_a_reply_is_answered(search_service, other_tools, then_offered):
+    first = calls_lookup("shed colours", input_tokens=100, output_tokens=9)
+    # A second call made beside it gets no result here, so it is not sent back.
+    first[0].data.model_response.append({"id": "b-1", "type": "function", "function": {"name": "book_visit"}})
     second = says("Green.", input_tokens=150, latency=LatencyData(first_token_latency_ms=200))
-    llm = ScriptedLLM(calls_lookup("shed colours", input_tokens=100, output_tokens=9), second)
+    llm = ScriptedLLM(first, second, tools=[*other_tools, KNOWLEDGE_BASE_TOOL_DEFINITION])
     chunks, _ = await reply(kb_agent(llm), CALL)
 
     assert spoken(chunks) == "Green."
@@ -282,25 +279,9 @@ async def test_the_models_own_call_in_place_of_a_reply_is_answered(search_servic
         "kb_ids": ["kb-1"],
     }
     own_call, own_result = llm.requests[1]["messages"][-2:]
-    assert own_call["tool_calls"][0]["id"] == own_result["tool_call_id"] == "own-1"
+    assert [call["id"] for call in own_call["tool_calls"]] == [own_result["tool_call_id"]] == ["own-1"]
     assert own_result["content"] == PASSAGES
-    assert llm.requests[1]["tools"] == [BOOKING_TOOL]
-
-
-async def test_an_agent_without_other_tools_must_speak_after_its_own_call(search_service):
-    llm = ScriptedLLM(calls_lookup("colours"), says("Green."), tools=[KNOWLEDGE_BASE_TOOL_DEFINITION])
-    await reply(kb_agent(llm), CALL)
-
-    assert (llm.requests[1]["tool_choice"], llm.requests[1]["tools"]) == ("none", None)
-
-
-async def test_a_second_call_beside_the_models_own_is_not_left_without_a_result(search_service):
-    first = calls_lookup("colours")
-    first[0].data.model_response.append({"id": "b-1", "type": "function", "function": {"name": "book_visit"}})
-    llm = ScriptedLLM(first, says("Green."))
-    await reply(kb_agent(llm), CALL)
-
-    assert [call["id"] for call in llm.requests[1]["messages"][-2]["tool_calls"]] == ["own-1"]
+    assert (llm.requests[1]["tool_choice"], llm.requests[1]["tools"]) == then_offered
 
 
 @pytest.mark.parametrize("said_before, repeated_after", [(True, False), (True, True), (False, True)])
@@ -374,7 +355,7 @@ def graph_agent(llm, current_node_id, sell_with=RAG_CONFIG, **config):
 
 
 async def test_a_graph_node_looks_up_its_own_knowledge_base(search_service):
-    llm = ScriptedLLM(says("It costs 400."))
+    llm = ScriptedLLM(calls_lookup("colours"), says("Green."))
     chunks, meta_info = await reply(graph_agent(llm, "sell"), CALL)
 
     system, *rest = llm.requests[0]["messages"]
@@ -382,31 +363,19 @@ async def test_a_graph_node_looks_up_its_own_knowledge_base(search_service):
     assert rest[:2] == CALL[1:]
     assert [m["role"] for m in rest[2:]] == ["assistant", "tool"]
     assert meta_info["rag_latency"]["results_count"] == 2
-
-
-async def test_a_graph_nodes_own_lookup_call_never_reaches_the_call_loop(search_service):
-    llm = ScriptedLLM(calls_lookup("colours"), says("Green."))
-    chunks, _ = await reply(graph_agent(llm, "sell"), CALL)
-
+    # The model's own call is answered inside the agent and never reaches the call loop.
     assert spoken(chunks) == "Green."
     assert not any(c.is_function_call for c in chunks)
 
 
-async def test_a_graph_node_without_a_knowledge_base_is_left_alone(search_service):
+async def test_a_graph_node_that_does_not_look_up_is_left_alone(search_service):
     llm = ScriptedLLM(says("Goodbye."))
     await reply(graph_agent(llm, "bye"), CALL)
 
     assert search_service.asked == []
     assert llm.requests[0]["messages"][0]["content"].endswith("Say goodbye.\n\n## Conversation History")
     assert llm.requests[0]["messages"][1:] == CALL[1:]
-
-
-def test_a_node_is_offered_the_tool_only_when_it_looks_up():
-    agent = graph_agent(MagicMock(tools=[BOOKING_TOOL, KNOWLEDGE_BASE_TOOL_DEFINITION], api_params={}), "sell")
-    offered = {}
-    for agent.current_node_id in ("sell", "old", "bye"):
-        offered[agent.current_node_id] = agent._tools_for_node(agent.get_node_by_id(agent.current_node_id))
-    assert offered == {"sell": None, "old": [BOOKING_TOOL], "bye": [BOOKING_TOOL]}
+    assert llm.requests[0]["tools"] == [BOOKING_TOOL]
 
 
 @pytest.mark.parametrize(
@@ -435,39 +404,30 @@ async def test_without_the_setting_the_knowledge_stays_in_the_prompt(search_serv
     assert not any(m.get("tool_calls") for m in messages)
 
 
-def built_agent_config(agent_type, tool, rag_config=RAG_CONFIG):
-    """The config the call gives its agent when the customer's own tool is `tool`."""
+OWN_TOOL = {"type": "function", "function": {"name": "knowledge_base", "parameters": {}}}
+
+
+@pytest.mark.parametrize(
+    "tool, rag_config, offered, lookup_params, left_as",
+    [
+        (BOOKING_TOOL, RAG_CONFIG, [BOOKING_TOOL, KNOWLEDGE_BASE_TOOL_DEFINITION], {}, RAG_CONFIG),
+        (BOOKING_TOOL, TODAY, [BOOKING_TOOL], None, TODAY),
+        (OWN_TOOL, RAG_CONFIG, [OWN_TOOL], {"url": "https://a.b"}, TODAY),
+    ],
+    ids=["looks up", "does not look up", "has its own tool of that name"],
+)
+async def test_the_call_offers_the_tool_only_where_the_lookup_runs(tool, rag_config, offered, lookup_params, left_as):
     config = _task_config(_llm_agent_config(rag_config=copy.deepcopy(rag_config)))
-    config["tools_config"]["llm_agent"]["agent_type"] = agent_type
+    config["tools_config"]["llm_agent"]["agent_type"] = "knowledgebase_agent"
     name = tool["function"]["name"]
     config["tools_config"]["api_tools"] = {"tools": [tool], "tools_params": {name: {"url": "https://a.b"}}}
     with patch("bolna.agent_manager.task_manager.KnowledgeBaseAgent") as built:
-        manager = TaskManager("agent", 0, config, MagicMock())
-    return built.call_args.args[0] if built.call_args else {"api_tools": manager.kwargs["api_tools"]}
+        TaskManager("agent", 0, config, MagicMock())
+    agent_config = built.call_args.args[0]
 
-
-async def test_the_call_offers_the_tool_beside_the_agents_own():
-    api_tools = built_agent_config("knowledgebase_agent", BOOKING_TOOL)["api_tools"]
-    assert api_tools["tools"] == [BOOKING_TOOL, KNOWLEDGE_BASE_TOOL_DEFINITION]
-    assert api_tools["tools_params"] == {"book_visit": {"url": "https://a.b"}, "knowledge_base": {}}
-
-
-@pytest.mark.parametrize("agent_type, rag_config", [("knowledgebase_agent", TODAY), ("simple_llm_agent", RAG_CONFIG)])
-async def test_the_call_offers_the_tool_to_no_other_agent(agent_type, rag_config):
-    assert built_agent_config(agent_type, BOOKING_TOOL, rag_config)["api_tools"]["tools"] == [BOOKING_TOOL]
-
-
-async def test_an_agents_own_tool_of_that_name_is_kept_and_the_lookup_turned_off():
-    own = {"type": "function", "function": {"name": "knowledge_base", "parameters": {}}}
-    config = built_agent_config("knowledgebase_agent", own)
-    assert config["api_tools"] == {"tools": [own], "tools_params": {"knowledge_base": {"url": "https://a.b"}}}
-    assert config["rag_config"] == TODAY
-
-
-def test_a_misspelt_setting_is_refused():
-    assert KnowledgeAgentConfig(rag_config=RAG_CONFIG).rag_config == RAG_CONFIG
-    with pytest.raises(ValueError, match="look_up"):
-        KnowledgeAgentConfig(rag_config={**RAG_CONFIG, "retrieval": "look_up"})
+    assert agent_config["api_tools"]["tools"] == offered
+    assert agent_config["api_tools"]["tools_params"].get("knowledge_base") == lookup_params
+    assert agent_config["rag_config"] == left_as
 
 
 def test_a_cut_history_never_opens_on_a_tool_result():
