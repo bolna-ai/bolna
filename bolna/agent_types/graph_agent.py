@@ -1791,7 +1791,7 @@ class GraphAgent(BaseAgent):
 
         if looks_up:
             history_subset, found = await self.knowledge_lookup.add_result(history, rag_config["collections"], 50)
-            if meta_info is not None and found and found.latency:
+            if meta_info is not None and found is not None and found.latency:
                 meta_info["rag_latency"] = {"sequence_id": meta_info.get("sequence_id"), **found.latency}
         else:
             history_subset = recent_messages(history, 50)

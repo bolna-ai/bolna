@@ -19,6 +19,7 @@ from bolna.helpers.rag_service_client import FAILURE_THRESHOLD, RAGContext, RAGR
 from bolna.llms.gemini_llm import GeminiLLM
 from bolna.llms.openai_llm import OpenAiLLM
 from bolna.llms.types import FunctionCallPayload, LatencyData, LLMStreamChunk
+from bolna.models import KnowledgeAgentConfig
 from bolna.prompts import KNOWLEDGE_LOOKUP_RULES
 from tests.test_llm_verbosity_passthrough import _llm_agent_config, _task_config
 
@@ -217,22 +218,25 @@ async def test_a_failed_search_still_gets_a_reply_and_is_tried_again(search_serv
     assert llm.requests[1]["messages"][-1]["content"] == PASSAGES
 
 
-async def test_a_service_that_is_down_is_left_alone_until_it_answers_again(search_service):
+@pytest.mark.parametrize(
+    "then_answers, sent_after_the_wait",
+    [(200, FAILURE_THRESHOLD + 1), (422, FAILURE_THRESHOLD + 1), (503, 1)],
+    ids=["with passages", "with a refusal, which also shows it is up", "with another failure"],
+)
+async def test_a_service_that_is_down_is_left_alone_until_it_answers_again(
+    search_service, then_answers, sent_after_the_wait
+):
     search_service.configure_mock(status=503)
     for _ in range(FAILURE_THRESHOLD + 2):
         await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
     assert len(search_service.asked) == FAILURE_THRESHOLD
 
-    # The wait is over and the one search let through is refused: a service that refuses is up.
+    # The wait is over, so one search is let through.
     search_service.client.breaker.last_failure_time = 0
-    search_service.configure_mock(status=422)
+    search_service.configure_mock(status=then_answers)
     for _ in range(FAILURE_THRESHOLD + 1):
         await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
-    assert len(search_service.asked) == 2 * FAILURE_THRESHOLD + 1
-
-    search_service.configure_mock(status=200)
-    messages, _ = await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
-    assert messages[-1]["content"] == PASSAGES
+    assert len(search_service.asked) == FAILURE_THRESHOLD + sent_after_the_wait
 
 
 async def test_a_follow_up_on_a_long_call_searches_once_with_the_whole_call(search_service):
@@ -368,6 +372,14 @@ async def test_a_graph_node_looks_up_its_own_knowledge_base(search_service):
     assert not any(c.is_function_call for c in chunks)
 
 
+@pytest.mark.parametrize("agent", [kb_agent, lambda llm: graph_agent(llm, "sell")], ids=["knowledge base", "graph"])
+async def test_a_reply_before_the_caller_has_spoken_looks_nothing_up(search_service, agent):
+    chunks, meta_info = await reply(agent(ScriptedLLM(says("Welcome."))), CALL[:2])
+
+    assert spoken(chunks) == "Welcome."
+    assert search_service.asked == [] and "rag_latency" not in meta_info
+
+
 async def test_a_graph_node_that_does_not_look_up_is_left_alone(search_service):
     llm = ScriptedLLM(says("Goodbye."))
     await reply(graph_agent(llm, "bye"), CALL)
@@ -428,6 +440,20 @@ async def test_the_call_offers_the_tool_only_where_the_lookup_runs(tool, rag_con
     assert agent_config["api_tools"]["tools"] == offered
     assert agent_config["api_tools"]["tools_params"].get("knowledge_base") == lookup_params
     assert agent_config["rag_config"] == left_as
+
+
+async def test_the_call_offers_the_tool_to_no_agent_type_that_cannot_look_up():
+    config = _task_config(_llm_agent_config(rag_config=copy.deepcopy(RAG_CONFIG)))
+    config["tools_config"]["api_tools"] = {"tools": [BOOKING_TOOL], "tools_params": {"book_visit": {"url": "a.b"}}}
+    manager = TaskManager("agent", 0, config, MagicMock())
+
+    assert config["tools_config"]["llm_agent"]["agent_type"] == "simple_llm_agent"
+    assert manager.kwargs["api_tools"]["tools"] == [BOOKING_TOOL]
+
+
+def test_a_misspelt_setting_is_refused():
+    with pytest.raises(ValueError, match="look_up"):
+        KnowledgeAgentConfig(rag_config={**RAG_CONFIG, "retrieval": "look_up"})
 
 
 def test_a_cut_history_never_opens_on_a_tool_result():

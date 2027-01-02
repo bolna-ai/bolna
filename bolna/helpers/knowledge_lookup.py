@@ -1,6 +1,5 @@
 """Knowledge-base search run before each reply and given to the model as the result of a tool call."""
 
-import asyncio
 import json
 import os
 import time
@@ -8,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import AsyncGenerator, AsyncIterator, Dict, List, NamedTuple, Optional, Tuple
 
 import aiohttp
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from bolna.constants import ENGINE_TOOL_CALL_MESSAGE, KNOWLEDGE_BASE_FUNCTION_NAME
 from bolna.enums import ChatRole, KnowledgeRetrieval
@@ -114,10 +113,10 @@ def _result_message(call_id: str, passages: List[Passage]) -> dict:
     return {"role": ChatRole.TOOL.value, "tool_call_id": call_id, "content": _as_text(passages) or NOTHING_FOUND}
 
 
-def _is_outage(error: Exception) -> bool:
-    """The service gave no answer or failed to serve, as opposed to refusing this one request."""
-    unreachable = isinstance(error, (aiohttp.ClientConnectionError, asyncio.TimeoutError))
-    return unreachable or getattr(error, "status", 0) >= 500
+def _was_answered(error: Exception) -> bool:
+    """The service replied, with a refusal or a body that cannot be read, so it is up."""
+    refused = isinstance(error, aiohttp.ClientResponseError) and error.status < 500
+    return refused or isinstance(error, ValidationError)
 
 
 def _later(latency: LatencyData, by_ms: float) -> LatencyData:
@@ -228,13 +227,13 @@ class KnowledgeSearchClient:
             took_ms = 1000 * (time.perf_counter() - started)
             # The repr of a refused request carries its headers, and so the key.
             reason = f"{type(error).__name__} {error}"
-            if _is_outage(error):
-                self.breaker.record_failure()
-                logger.error(f"Knowledge search failed after {took_ms:.0f} ms: {reason}")
-            else:
+            if _was_answered(error):
                 # A service that turns a request down is up, so the searches after this one go through.
                 self.breaker = Breaker()
                 logger.error(f"Knowledge search was refused or unreadable after {took_ms:.0f} ms: {reason}")
+            else:
+                self.breaker.record_failure()
+                logger.error(f"Knowledge search failed after {took_ms:.0f} ms: {reason}")
             return None
         self.breaker = Breaker()
         latency = {
@@ -266,14 +265,16 @@ class KnowledgeLookup:
         latest = recent[at]["content"]
         # From the whole call: what the cut leaves out changes with every message added.
         question = (latest, _spoken_turns(history[: len(history) - len(recent) + at]), kb_ids)
-        searched = None
+        latency = None
         # A tool follow-up or a silent caller brings no new words, so nothing is searched.
         if question != self._last_question:
             searched = await self.client.search(*question)
-            # An unanswered search is not kept, so the next turn asks again.
-            self._last_question = question if searched else None
-            self._last_passages = searched.passages if searched else []
-        found = Found(self._last_passages, searched.latency if searched else None)
+            if searched is None:
+                # An unanswered search is not kept, so the next turn asks again.
+                self._last_question, self._last_passages = None, []
+            else:
+                self._last_question, self._last_passages, latency = question, searched.passages, searched.latency
+        found = Found(self._last_passages, latency)
         lookup = [_call_message(latest), _result_message(LOOKUP_CALL_ID, found.passages)]
         return [*recent[: at + 1], *lookup, *recent[at + 1 :]], found
 
@@ -284,7 +285,7 @@ class KnowledgeLookup:
         query = own_call.arguments.get("query") or ""
         logger.info(f"The model called the knowledge lookup itself: {query!r}")
         found = await self.client.search(query, _spoken_turns(messages), kb_ids)
-        passages = (found.passages if found else []) or self._last_passages
+        passages = (found.passages if found is not None else []) or self._last_passages
         # Only the calls answered here: a provider rejects one left without a result.
         answered = [part for part in own_call.model_response if part.get("id") in (None, own_call.tool_call_id)]
         return [
