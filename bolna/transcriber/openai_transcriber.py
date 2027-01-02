@@ -290,9 +290,7 @@ class OpenAITranscriber(BaseTranscriber):
         self._final_transcript_event.set()
 
         if not transcript:
-            logger.warning(
-                f"Utterance timeout on turn {turn_id}: no interim text available to force-finalize"
-            )
+            logger.warning(f"Utterance timeout on turn {turn_id}: no interim text available to force-finalize")
             self._reset_turn_state()
             return
 
@@ -511,9 +509,7 @@ class OpenAITranscriber(BaseTranscriber):
 
                         # Skip duplicate if we already force-finalized this turn from interims.
                         if turn_id and turn_id == self._force_finalized_turn_id:
-                            logger.info(
-                                f"Ignoring late transcription.completed for force-finalized turn {turn_id}"
-                            )
+                            logger.info(f"Ignoring late transcription.completed for force-finalized turn {turn_id}")
                             self._force_finalized_turn_id = None
                             continue
 
