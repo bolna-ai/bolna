@@ -225,11 +225,16 @@ class KnowledgeSearchClient:
                 response.raise_for_status()
                 answer = SearchAnswer.model_validate_json(await response.read())
         except Exception as error:
-            if _is_outage(error):
-                self.breaker.record_failure()
+            took_ms = 1000 * (time.perf_counter() - started)
             # The repr of a refused request carries its headers, and so the key.
             reason = f"{type(error).__name__} {error}"
-            logger.error(f"Knowledge search failed after {1000 * (time.perf_counter() - started):.0f} ms: {reason}")
+            if _is_outage(error):
+                self.breaker.record_failure()
+                logger.error(f"Knowledge search failed after {took_ms:.0f} ms: {reason}")
+            else:
+                # A service that turns a request down is up, so the searches after this one go through.
+                self.breaker = Breaker()
+                logger.error(f"Knowledge search was refused or unreadable after {took_ms:.0f} ms: {reason}")
             return None
         self.breaker = Breaker()
         latency = {

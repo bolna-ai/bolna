@@ -228,18 +228,22 @@ async def test_a_refused_search_does_not_log_the_key(search_service, caplog):
     assert "secret" not in caplog.text
 
 
-@pytest.mark.parametrize("status, asked", [(503, FAILURE_THRESHOLD), (422, FAILURE_THRESHOLD + 2)])
-async def test_a_service_that_is_down_is_left_alone_for_a_while(search_service, status, asked):
-    search_service.configure_mock(status=status)
+async def test_a_service_that_is_down_is_left_alone_until_it_answers_again(search_service):
+    search_service.configure_mock(status=503)
     for _ in range(FAILURE_THRESHOLD + 2):
         await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
-    assert len(search_service.asked) == asked
+    assert len(search_service.asked) == FAILURE_THRESHOLD
 
+    # The wait is over and the one search let through is refused: a service that refuses is up.
     search_service.client.breaker.last_failure_time = 0
+    search_service.configure_mock(status=422)
+    for _ in range(FAILURE_THRESHOLD + 1):
+        await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
+    assert len(search_service.asked) == 2 * FAILURE_THRESHOLD + 1
+
     search_service.configure_mock(status=200)
-    for _ in range(2):
-        messages, _ = await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
-        assert messages[-1]["content"] == PASSAGES
+    messages, _ = await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
+    assert messages[-1]["content"] == PASSAGES
 
 
 async def test_a_follow_up_on_a_long_call_searches_once_with_the_whole_call(search_service):
