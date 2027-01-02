@@ -833,6 +833,31 @@ class TestTypedCoercion:
         assert evaluate_condition(cond, {"age": "21"}, {"age": "number"})
         assert not evaluate_condition(cond, {"age": "20"}, {"age": "number"})
 
+    def test_contains_on_a_list_checks_items_with_declared_type(self):
+        # a declared type coerces a list variable item by item, not as one string
+        cond = {"variable": "tags", "operator": "contains", "value": "premium"}
+        assert not evaluate_condition(cond, {"tags": ["premium_user"]}, {"tags": "string"})
+        assert evaluate_condition(cond, {"tags": ["premium", "new"]}, {"tags": "string"})
+        # part of the list's repr is not an item
+        cond = {"variable": "tags", "operator": "contains", "value": "a', 'b"}
+        assert not evaluate_condition(cond, {"tags": ["a", "b"]}, {"tags": "string"})
+
+    def test_contains_on_a_list_coerces_items_to_declared_number_and_boolean(self):
+        cond = {"variable": "codes", "operator": "contains", "value": 1}
+        assert evaluate_condition(cond, {"codes": [1, 2]}, {"codes": "number"})
+        assert evaluate_condition(cond, {"codes": ["1", "2"]}, {"codes": "number"})
+        assert not evaluate_condition(cond, {"codes": [2, 3]}, {"codes": "number"})
+        cond = {"variable": "flags", "operator": "contains", "value": True}
+        assert evaluate_condition(cond, {"flags": ["true"]}, {"flags": "boolean"})
+
+    def test_contains_on_a_list_matches_the_undeclared_result(self):
+        # declaring the type the items already have must not change the answer
+        cond = {"variable": "tags", "operator": "contains", "value": "premium"}
+        for tags in (["premium_user"], ["premium"], []):
+            assert evaluate_condition(cond, {"tags": tags}, {"tags": "string"}) == evaluate_condition(
+                cond, {"tags": tags}
+            )
+
 
 class TestVariableTypesThreading:
     """self.variable_types flows from the agent into deterministic evaluation."""
