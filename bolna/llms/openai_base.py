@@ -6,6 +6,7 @@ from openai import BadRequestError, APIError
 
 from bolna.constants import (
     END_CALL_FUNCTION_PREFIX,
+    ENGINE_TOOL_CALL_MESSAGE,
     IS_USER_ONLINE_MESSAGE,
     ROUTING_REASONING_ALLOWANCE,
     is_reasoning_model,
@@ -148,10 +149,10 @@ def _written_end_call(offered):
 def _new_items_start(messages):
     """Index of the first message after the last assistant message, where a chained request begins."""
     for i in range(len(messages) - 1, -1, -1):
-        # The "are you still there" nudge never went through the model, so it is not on the chain.
-        if (
-            messages[i].get("role") == ChatRole.ASSISTANT
-            and messages[i].get("message_category") != IS_USER_ONLINE_MESSAGE
+        # The "are you still there" nudge and a tool call the engine wrote never came from the model.
+        if messages[i].get("role") == ChatRole.ASSISTANT and messages[i].get("message_category") not in (
+            IS_USER_ONLINE_MESSAGE,
+            ENGINE_TOOL_CALL_MESSAGE,
         ):
             return i + 1
     return 0
@@ -673,10 +674,13 @@ class OpenAICompatibleLLM(BaseLLM):
             create_kwargs["max_output_tokens"] = cap + ROUTING_REASONING_ALLOWANCE
         return responses_as_chat_chunks(await self._responses_client.responses.create(**create_kwargs))
 
-    def invalidate_response_chain(self):
+    def restart_response_chain(self):
         self.previous_response_id = None
         self._in_flight_response_id = None
         self._pending_call_ids = set()
+
+    def invalidate_response_chain(self):
+        self.restart_response_chain()
         self._interruption_hint = None
 
     def _on_response_created(self, response_id):

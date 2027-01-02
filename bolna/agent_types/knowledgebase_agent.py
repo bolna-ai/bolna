@@ -6,6 +6,7 @@ from typing import List, Tuple, AsyncGenerator, Optional, Dict
 
 from bolna.models import *
 from bolna.agent_types.base_agent import BaseAgent
+from bolna.helpers.knowledge_lookup import Found, KnowledgeLookup, uses_lookup
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.rag_service_client import RAGServiceClientSingleton
 from bolna.helpers.function_calling_helpers import guard_llm_base_url
@@ -13,9 +14,11 @@ from bolna.helpers.utils import format_messages
 from bolna.providers import SUPPORTED_LLM_PROVIDERS
 from bolna.llms import AzureLLM, OpenAiLLM
 from bolna.llms.llm import BaseLLM
-from bolna.prompts import VOICEMAIL_DETECTION_PROMPT
+from bolna.prompts import KNOWLEDGE_LOOKUP_RULES, VOICEMAIL_DETECTION_PROMPT
 
 logger = configure_logger(__name__)
+
+MAX_MESSAGES = 50
 
 
 class KnowledgeBaseAgent(BaseAgent):
@@ -27,6 +30,9 @@ class KnowledgeBaseAgent(BaseAgent):
     - Supports function calling (API tools) just like the simple LLM agent
     - Supports hangup detection via check_for_completion()
     """
+
+    # Set when the agent's knowledge base is looked up before each reply instead of added to the prompt.
+    knowledge_lookup: Optional[KnowledgeLookup] = None
 
     def __init__(self, config: Dict, wrap_llm=None):
         super().__init__()
@@ -50,6 +56,8 @@ class KnowledgeBaseAgent(BaseAgent):
         # RAG configuration
         self.rag_config = self._initialize_rag_config()
         self.rag_server_url = self.config.get("rag_server_url") or os.getenv("RAG_SERVER_URL", "http://localhost:8000")
+        if uses_lookup(self.config.get("rag_config")):
+            self.knowledge_lookup = KnowledgeLookup()
 
         logger.info(f"KnowledgeBaseAgent initialized with RAG collections: {self.rag_config.get('collections', [])}")
 
@@ -195,6 +203,41 @@ class KnowledgeBaseAgent(BaseAgent):
             logger.error("check_for_voicemail exception: {}".format(str(e)))
             return {"is_voicemail": "No"}, {}
 
+    async def _add_knowledge_lookup(self, messages: List[dict]) -> Tuple[List[dict], dict]:
+        system_prompt = self.config.get("prompt", f"You are {self.agent_information}.")
+        if messages and messages[0].get("role") == "system":
+            system_prompt, messages = messages[0]["content"], messages[1:]
+        system = {"role": "system", "content": f"{system_prompt}\n\n{KNOWLEDGE_LOOKUP_RULES}"}
+        recent, found = await self.knowledge_lookup.add_result(
+            messages, self.rag_config["collections"], MAX_MESSAGES - 1
+        )
+        return [system, *recent], self._lookup_report(found)
+
+    def _lookup_report(self, found: Optional[Found]) -> dict:
+        """What a lookup found, in the shape _add_rag_context reports it."""
+        if found is None:
+            return {}
+        if not found.passages:
+            report = {"status": "error", "message": "No knowledgebase contexts found"}
+        else:
+            sources = {source.get("vector_id"): source for source in self.rag_config.get("used_sources") or []}
+            found_in = {passage.kb_id for passage in found.passages}
+            report = {
+                "status": "success",
+                "retrieved_sources": [source for kb_id, source in sources.items() if kb_id in found_in],
+                "contexts": [
+                    {
+                        "text": passage.text,
+                        "score": passage.score,
+                        "vector_id": passage.kb_id,
+                        "rag_id": sources.get(passage.kb_id, {}).get("rag_id"),
+                        "source": sources.get(passage.kb_id, {}).get("source"),
+                    }
+                    for passage in found.passages
+                ],
+            }
+        return {**report, "latency": found.latency} if found.latency else report
+
     async def _add_rag_context(self, messages: List[dict]) -> Tuple[List[dict], dict]:
         """
         Add relevant knowledge base context to the messages.
@@ -291,9 +334,8 @@ Use this information naturally when it helps answer the user's questions. Don't 
             final_messages = [{"role": "system", "content": enhanced_system_prompt}] + other_messages
 
             # Limit history size
-            max_messages = 50
-            if len(final_messages) > max_messages:
-                final_messages = [final_messages[0]] + final_messages[-(max_messages - 1) :]
+            if len(final_messages) > MAX_MESSAGES:
+                final_messages = [final_messages[0]] + final_messages[-(MAX_MESSAGES - 1) :]
 
             return final_messages, {
                 "status": "success",
@@ -330,7 +372,8 @@ Use this information naturally when it helps answer the user's questions. Don't 
             self._base_url_validated = True
 
         try:
-            messages_with_context, metadata = await self._add_rag_context(message)
+            add_knowledge = self._add_knowledge_lookup if self.knowledge_lookup else self._add_rag_context
+            messages_with_context, metadata = await add_knowledge(message)
 
             meta_info["llm_metadata"]["rag_info"]["context_retrieval"] = metadata
 
@@ -340,9 +383,17 @@ Use this information naturally when it helps answer the user's questions. Don't 
 
             yield {"messages": messages_with_context}
 
-            async for chunk in self.llm.generate_stream(
-                messages_with_context, synthesize=synthesize, meta_info=meta_info
-            ):
+            if self.knowledge_lookup:
+                reply = self.knowledge_lookup.stream(
+                    self.llm,
+                    messages_with_context,
+                    self.rag_config["collections"],
+                    synthesize=synthesize,
+                    meta_info=meta_info,
+                )
+            else:
+                reply = self.llm.generate_stream(messages_with_context, synthesize=synthesize, meta_info=meta_info)
+            async for chunk in reply:
                 yield chunk
 
         except Exception as e:

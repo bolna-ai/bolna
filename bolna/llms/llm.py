@@ -93,6 +93,10 @@ class BaseLLM:
         """
         pass
 
+    def restart_response_chain(self):
+        """Send the next request in full, still telling the model what the user heard before a barge-in."""
+        pass
+
     def set_interruption_hint(self, heard_text):
         """Record what the user heard before barge-in. Consumed on next request."""
         pass

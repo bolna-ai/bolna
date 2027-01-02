@@ -11,6 +11,7 @@ import math
 
 from bolna.models import *
 from bolna.agent_types.base_agent import BaseAgent
+from bolna.helpers.knowledge_lookup import KnowledgeLookup, recent_messages, uses_lookup, wants_lookup
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.rag_service_client import RAGServiceClientSingleton
 from bolna.helpers.function_calling_helpers import guard_llm_base_url
@@ -27,7 +28,6 @@ from bolna.helpers.utils import (
 from bolna.helpers import expression_tags
 from bolna.helpers.expression_evaluator import evaluate_edge_expression, describe_edge_expression
 from bolna.enums import (
-    ChatRole,
     DecisionProvider,
     EdgeConditionType,
     EdgeOrder,
@@ -42,10 +42,11 @@ from bolna.llms.decision_model import DecisionModel
 from bolna.llms.decision_router import DecisionRouter
 from bolna.llms.routing_stream import STAY_TOOL
 from bolna.providers import SUPPORTED_LLM_PROVIDERS
-from bolna.prompts import VOICEMAIL_DETECTION_PROMPT
+from bolna.prompts import KNOWLEDGE_LOOKUP_RULES, VOICEMAIL_DETECTION_PROMPT
 from bolna.constants import (
     END_CALL_FUNCTION_PREFIX,
     HANGUP_AFTER_REPLY,
+    KNOWLEDGE_BASE_FUNCTION_NAME,
     LANGUAGE_NAMES,
     LLM_VENDOR_ENDPOINTS,
     NODE_LLM_MODEL,
@@ -108,6 +109,9 @@ _TIME_VAR_KEYS = (
 
 
 class GraphAgent(BaseAgent):
+    # Set when a knowledge base is looked up before each reply instead of added to the prompt.
+    knowledge_lookup: Optional[KnowledgeLookup] = None
+
     def __init__(self, config: GraphAgentConfig, wrap_llm=None):
         super().__init__()
         self.config = config
@@ -142,6 +146,7 @@ class GraphAgent(BaseAgent):
         self.rag_configs = self.initialize_rag_configs()
         self.global_rag_config = self._initialize_global_rag_config()
         self.rag_server_url = self.config.get("rag_server_url") or os.getenv("RAG_SERVER_URL", "http://localhost:8000")
+        self.knowledge_lookup = KnowledgeLookup() if wants_lookup(self.config) else None
 
         # Cache transition tools per node for faster routing (bounded to prevent unbounded growth)
         self._transition_tools_cache: Dict[str, List[dict]] = {}
@@ -479,6 +484,7 @@ class GraphAgent(BaseAgent):
             rag_configs[node["id"]] = {
                 "collections": collections,
                 "similarity_top_k": self._extract_similarity_top_k(rag_config),
+                "lookup": uses_lookup(rag_config),
             }
 
             logger.info(f"Initialized RAG config for node {node['id']} with collections: {collections}")
@@ -509,6 +515,7 @@ class GraphAgent(BaseAgent):
             "collections": collections,
             "similarity_top_k": self._extract_similarity_top_k(rag_config),
             "used_sources": used_sources or [],
+            "lookup": uses_lookup(rag_config),
         }
 
     def _init_routing_client(self):
@@ -1585,6 +1592,8 @@ class GraphAgent(BaseAgent):
         for tool in full:
             name = tool.get("function", {}).get("name")
             params = api_params.get(name, {}) or {}
+            if name == KNOWLEDGE_BASE_FUNCTION_NAME and self.knowledge_lookup and not self._looks_up():
+                continue
             if name == forced:
                 subset.append(tool)  # must stay visible so the forced tool_choice is valid
             elif params.get("scope") == ToolScope.NODE.value:
@@ -1649,9 +1658,13 @@ class GraphAgent(BaseAgent):
             # Set every turn: a follow-up's meta_info is copied from a turn that may have run on another node.
             meta_info[NODE_LLM_MODEL] = self.active_conversation_model
         spoke = False
-        async for chunk in node_llm.generate_stream(
-            messages, synthesize=synthesize, meta_info=meta_info, tool_choice=tool_choice, tools=tools
-        ):
+        settings = {"synthesize": synthesize, "meta_info": meta_info, "tool_choice": tool_choice, "tools": tools}
+        if self._looks_up():
+            collections = self._active_rag_config()["collections"]
+            reply = self.knowledge_lookup.stream(node_llm, messages, collections, **settings)
+        else:
+            reply = node_llm.generate_stream(messages, **settings)
+        async for chunk in reply:
             if ends_call and isinstance(chunk, LLMStreamChunk):
                 if chunk.is_function_call:
                     ends_call = False  # another tool ran first; the follow-up turn on this node closes
@@ -1702,6 +1715,14 @@ class GraphAgent(BaseAgent):
         """An agent line as the router should read it: the words, without the expressive tags the guide asked for."""
         return expression_tags.remove_tags(text) if self.expression_guide else text
 
+    def _active_rag_config(self) -> Dict:
+        """The current node's knowledge bases, or the agent's when it has none of its own."""
+        return self.rag_configs.get(self.current_node_id) or self.global_rag_config
+
+    def _looks_up(self) -> bool:
+        """Whether the current node gets its knowledge as a tool result rather than in the prompt."""
+        return bool(self.knowledge_lookup and self._active_rag_config().get("lookup"))
+
     async def _build_messages(self, history: List[dict], meta_info: Optional[dict] = None) -> List[dict]:
         """Build messages array: system prompt + conversation history (+ optional trailing RAG)."""
         current_node = self.get_node_by_id(self.current_node_id)
@@ -1729,6 +1750,11 @@ class GraphAgent(BaseAgent):
         if self.expression_guide:
             prompt = f"{prompt}\n\n{self.expression_guide}"
 
+        rag_config = self._active_rag_config()
+        looks_up = self._looks_up()
+        if looks_up:
+            prompt = f"{prompt}\n\n{KNOWLEDGE_LOOKUP_RULES}"
+
         # Labels the turns that follow as messages, so they read as the call so far and not
         # as more instructions.
         prompt = f"{prompt}\n\n## Conversation History"
@@ -1736,8 +1762,7 @@ class GraphAgent(BaseAgent):
         # RAG depends on the latest message, so it goes in a trailing message rather
         # than the system prompt, keeping [system + history] a cacheable prefix.
         rag_message = None
-        rag_config = self.rag_configs.get(self.current_node_id) or self.global_rag_config
-        if rag_config and rag_config.get("collections"):
+        if rag_config.get("collections") and not looks_up:
             try:
                 client = await RAGServiceClientSingleton.get_client(self.rag_server_url)
                 latest_message = history[-1]["content"] if history else ""
@@ -1764,12 +1789,12 @@ class GraphAgent(BaseAgent):
             except Exception as e:
                 logger.error(f"RAG error for node {self.current_node_id}: {e}")
 
-        max_history = 50
-        start = max(0, len(history) - max_history)
-        # a window opening on a tool result orphans it from its assistant tool_calls, which the LLM API rejects
-        while start > 0 and history[start].get("role") == ChatRole.TOOL:
-            start -= 1
-        history_subset = history[start:]
+        if looks_up:
+            history_subset, found = await self.knowledge_lookup.add_result(history, rag_config["collections"], 50)
+            if meta_info is not None and found is not None and found.latency:
+                meta_info["rag_latency"] = {"sequence_id": meta_info.get("sequence_id"), **found.latency}
+        else:
+            history_subset = recent_messages(history, 50)
 
         # Pass conversation history as-is to preserve tool_calls/tool_call_id fields
         conversation = [msg for msg in history_subset if msg.get("role") != "system"]

@@ -28,7 +28,7 @@ class RAGResponse:
 
 
 @dataclass
-class _Breaker:
+class Breaker:
     """Consecutive failures, and when the last one or the last probe happened."""
 
     failures: int = 0
@@ -70,8 +70,8 @@ class RAGServiceClient:
         # Skip RAG queries after repeated failures instead of blocking the LLM pipeline. The service
         # breaker counts only failures to connect; anything else is counted against the call's
         # knowledge bases, so one slow or broken knowledge base does not switch retrieval off for others.
-        self._service = _Breaker()
-        self._knowledge_bases: Dict[FrozenSet[str], _Breaker] = {}
+        self._service = Breaker()
+        self._knowledge_bases: Dict[FrozenSet[str], Breaker] = {}
 
     async def __aenter__(self):
         """Async context manager entry."""
@@ -105,9 +105,9 @@ class RAGServiceClient:
         """Anything but a failure to connect shows the service is up; the outcome counts for or against these collections."""
         if self._service.failures:
             self.logger.info(f"RAG service recovered after {self._service.failures} failed connections")
-        self._service = _Breaker()
+        self._service = Breaker()
         if failed:
-            self._knowledge_bases.setdefault(knowledge_base, _Breaker()).record_failure()
+            self._knowledge_bases.setdefault(knowledge_base, Breaker()).record_failure()
         elif knowledge_base in self._knowledge_bases:
             failures = self._knowledge_bases.pop(knowledge_base).failures
             self.logger.info(f"RAG knowledge base recovered after {failures} failed queries")

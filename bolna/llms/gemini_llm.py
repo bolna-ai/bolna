@@ -5,7 +5,7 @@ import base64
 from typing import AsyncIterable
 from google import genai
 from google.genai import types
-from bolna.constants import TOOL_UNAVAILABLE_MESSAGE, default_thinking_level
+from bolna.constants import ENGINE_TOOL_CALL_MESSAGE, TOOL_UNAVAILABLE_MESSAGE, default_thinking_level
 from bolna.helpers.function_calling_helpers import (
     dispatchable_tool_names,
     record_unresolved_tool_call,
@@ -25,6 +25,14 @@ from .tool_call_accumulator import words_after_tool_call
 from .types import LLMStreamChunk, LatencyData, FunctionCallPayload
 
 logger = configure_logger(__name__)
+
+# Gemini 3 refuses a call without a signature; Google documents this one for calls the model did not make.
+UNSIGNED_CALL = b"skip_thought_signature_validator"
+
+
+def _is_gemini_3(model: str) -> bool:
+    """The 3.x family: it thinks in levels and checks the signature of every tool call in a request."""
+    return model.startswith("gemini-3")
 
 
 def _usage_kwargs(usage) -> dict:
@@ -166,6 +174,8 @@ class GeminiLLM(BaseLLM):
                             has_sig = bool(tc.get("thought_signature"))
                             if has_sig:
                                 part_kwargs["thought_signature"] = base64.b64decode(tc["thought_signature"])
+                            elif msg.get("message_category") == ENGINE_TOOL_CALL_MESSAGE and _is_gemini_3(self.model):
+                                part_kwargs["thought_signature"] = UNSIGNED_CALL
                             parts.append(types.Part(**part_kwargs))
                             logger.info(
                                 f"[GeminiLLM] _prepare_history: native Part cache MISS for call_id={call_id} fn={fn['name']} reconstructed=True thought_signature={has_sig}"
@@ -221,7 +231,7 @@ class GeminiLLM(BaseLLM):
         if self.thinking_budget and self.thinking_budget > 0 and "2.5" in m:
             return types.ThinkingConfig(thinking_budget=self.thinking_budget, include_thoughts=True)
 
-        if m.startswith("gemini-3"):
+        if _is_gemini_3(m):
             return types.ThinkingConfig(thinking_level=default_thinking_level(m), include_thoughts=True)
 
         if "2.5" in m:

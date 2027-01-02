@@ -34,6 +34,7 @@ from .enums import (
     ExpressionLogic,
     EdgeConditionType,
     EdgeOrder,
+    KnowledgeRetrieval,
     NodeType,
     VariableType,
 )
@@ -694,6 +695,7 @@ class RagConfig(BaseModel):
     vector_store: VectorStore
     similarity_top_k: Optional[int] = None
     used_sources: Optional[List[UsedSource]] = None
+    retrieval: Optional[KnowledgeRetrieval] = None  # None is PROMPT
 
 
 class Llm(BaseModel):
@@ -1059,6 +1061,11 @@ class KnowledgeAgentConfig(Llm):
     llm_provider: Optional[str] = "openai"
     context_data: Optional[dict] = None
     memory_variables: Optional[MemoryVariables] = None
+
+    @field_validator("rag_config")
+    def check_retrieval(cls, value):
+        KnowledgeRetrieval((value or {}).get("retrieval") or KnowledgeRetrieval.PROMPT)
+        return value
 
 
 class AgentRouteConfig(BaseModel):

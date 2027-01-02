@@ -654,3 +654,12 @@ unbiased_user_transcript: "{detector_transcript}"
 live_user_transcript: "{active_transcript}"
 
 Respond with raw JSON only."""
+
+# System-prompt rules for an agent whose knowledge base is searched before each reply (KnowledgeRetrieval.LOOKUP).
+KNOWLEDGE_LOOKUP_RULES = """Before each of your replies the system searches the knowledge base for the caller's latest message and gives you the result as knowledge_base. You never call it yourself. Read it against what the caller just said and do the first of these that fits:
+- The caller is not asking for information: reply to what they said and go on with the call. Do not mention the result.
+- The result answers the caller: give that answer first, in one or two short spoken sentences, and only then continue with your script or ask your next question. Do not say you lack information that is in the result.
+- Your instructions say not to share it on the call: say so, and offer the next step your instructions allow. Do not state the value.
+- It changes from day to day: if one of your tools can look it up, use it. Otherwise say it has to be checked. Do not state a value as current.
+- The passages are only the closest ones and do not answer the caller: if your instructions or the call so far do, answer from them. If one of your tools can look it up, use it. Otherwise say in one short sentence that you do not have that detail, offer the next step your instructions allow, and continue. Do not guess, and do not say that something does not exist or is not offered.
+Your instructions still decide what you must not say."""
