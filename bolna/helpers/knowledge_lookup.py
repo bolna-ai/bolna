@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from bolna.constants import KNOWLEDGE_BASE_FUNCTION_NAME, LOOKUP_CALL_ID
 from bolna.enums import ChatRole, KnowledgeRetrieval
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.rag_service_client import _Breaker
+from bolna.helpers.rag_service_client import Breaker
 from bolna.llms.types import LatencyData
 
 logger = configure_logger(__name__)
@@ -100,7 +100,7 @@ class KnowledgeLookup:
     """One call's searches against the service at KNOWLEDGE_SEARCH_URL. All calls share its connections and breaker."""
 
     _session: Optional[aiohttp.ClientSession] = None
-    _breaker = _Breaker()
+    _breaker = Breaker()
 
     def __init__(self, used_sources: Optional[List[dict]] = None):
         self.url = os.getenv("KNOWLEDGE_SEARCH_URL", "http://localhost:8002").rstrip("/")
@@ -138,7 +138,7 @@ class KnowledgeLookup:
             reason = f"{type(error).__name__} {error}"
             logger.error(f"Knowledge search failed after {1000 * (time.perf_counter() - started):.0f} ms: {reason}")
             return [], None
-        cls._breaker = _Breaker()
+        cls._breaker = Breaker()
         latency = {
             "total_query_time_ms": 1000 * (time.perf_counter() - started),
             "server_processing_time_ms": answer.milliseconds.get("total"),

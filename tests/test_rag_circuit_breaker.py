@@ -14,7 +14,7 @@ import time
 import aiohttp
 from aiohttp.client_reqrep import ConnectionKey
 
-from bolna.helpers.rag_service_client import COOLDOWN_SECONDS, FAILURE_THRESHOLD, RAGServiceClient, _Breaker
+from bolna.helpers.rag_service_client import COOLDOWN_SECONDS, FAILURE_THRESHOLD, RAGServiceClient, Breaker
 
 SLOW = ["kb-slow"]
 HEALTHY = ["kb-healthy"]
@@ -75,7 +75,7 @@ def _client(session=None):
 
 
 def _open(at=None):
-    return _Breaker(failures=FAILURE_THRESHOLD, last_failure_time=time.time() if at is None else at)
+    return Breaker(failures=FAILURE_THRESHOLD, last_failure_time=time.time() if at is None else at)
 
 
 async def _query(client, collections):
@@ -83,11 +83,11 @@ async def _query(client, collections):
 
 
 def test_a_fresh_breaker_admits():
-    assert _Breaker().admits(time.time()) is True
+    assert Breaker().admits(time.time()) is True
 
 
 def test_failures_below_the_threshold_do_not_open_the_breaker():
-    assert _Breaker(failures=FAILURE_THRESHOLD - 1, last_failure_time=time.time()).admits(time.time()) is True
+    assert Breaker(failures=FAILURE_THRESHOLD - 1, last_failure_time=time.time()).admits(time.time()) is True
 
 
 def test_the_breaker_opens_at_the_threshold():
@@ -168,7 +168,7 @@ async def test_a_slow_probe_after_an_outage_does_not_keep_other_knowledge_bases_
 
 async def test_a_success_closes_the_knowledge_base_breaker():
     client = _client()
-    client._knowledge_bases[frozenset(SLOW)] = _Breaker(failures=FAILURE_THRESHOLD - 1, last_failure_time=time.time())
+    client._knowledge_bases[frozenset(SLOW)] = Breaker(failures=FAILURE_THRESHOLD - 1, last_failure_time=time.time())
 
     response = await _query(client, SLOW)
 

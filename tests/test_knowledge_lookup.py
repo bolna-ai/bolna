@@ -15,7 +15,7 @@ from bolna.agent_types.graph_agent import GraphAgent
 from bolna.agent_types.knowledgebase_agent import KnowledgeBaseAgent
 from bolna.constants import KNOWLEDGE_BASE_TOOL_DEFINITION
 from bolna.helpers.knowledge_lookup import KnowledgeLookup, recent_messages
-from bolna.helpers.rag_service_client import FAILURE_THRESHOLD, RAGContext, RAGResponse, _Breaker
+from bolna.helpers.rag_service_client import FAILURE_THRESHOLD, RAGContext, RAGResponse, Breaker
 from bolna.llms.gemini_llm import GeminiLLM
 from bolna.llms.openai_llm import OpenAiLLM
 from bolna.llms.types import FunctionCallPayload, LatencyData, LLMStreamChunk
@@ -65,7 +65,7 @@ async def search_service(monkeypatch):
     await server.start_server()
     monkeypatch.setenv("KNOWLEDGE_SEARCH_URL", str(server.make_url("")))
     monkeypatch.setenv("KNOWLEDGE_SEARCH_KEY", "secret")
-    monkeypatch.setattr(KnowledgeLookup, "_breaker", _Breaker())
+    monkeypatch.setattr(KnowledgeLookup, "_breaker", Breaker())
     yield service
     if KnowledgeLookup._session:
         await KnowledgeLookup._session.close()
