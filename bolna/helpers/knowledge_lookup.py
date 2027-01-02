@@ -4,7 +4,8 @@ import asyncio
 import json
 import os
 import time
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import AsyncGenerator, AsyncIterator, Dict, List, NamedTuple, Optional, Tuple
 
 import aiohttp
 from pydantic import BaseModel
@@ -13,7 +14,7 @@ from bolna.constants import ENGINE_TOOL_CALL_MESSAGE, KNOWLEDGE_BASE_FUNCTION_NA
 from bolna.enums import ChatRole, KnowledgeRetrieval
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.rag_service_client import Breaker
-from bolna.llms.types import LatencyData
+from bolna.llms.types import FunctionCallPayload, LatencyData, LLMStreamChunk
 
 logger = configure_logger(__name__)
 
@@ -36,6 +37,13 @@ class SearchAnswer(BaseModel):
 
     passages: List[Passage]
     milliseconds: Dict[str, float]
+
+
+class Found(NamedTuple):
+    """Passages, best first, and the latency record of the search that found them on this turn, if one ran."""
+
+    passages: List[Passage]
+    latency: Optional[dict] = None
 
 
 def _rag_configs(llm_config: dict) -> List[dict]:
@@ -85,6 +93,27 @@ def _as_text(passages: List[Passage]) -> str:
     return "\n".join(line for n, passage in enumerate(passages, 1) for line in (f"Context {n}:", passage.text, ""))
 
 
+def _call_message(query: str) -> dict:
+    call = {
+        "id": LOOKUP_CALL_ID,
+        "type": "function",
+        "function": {
+            "name": KNOWLEDGE_BASE_FUNCTION_NAME,
+            "arguments": json.dumps({"query": query}, ensure_ascii=False),
+        },
+    }
+    return {
+        "role": ChatRole.ASSISTANT.value,
+        "content": None,
+        "tool_calls": [call],
+        "message_category": ENGINE_TOOL_CALL_MESSAGE,
+    }
+
+
+def _result_message(call_id: str, passages: List[Passage]) -> dict:
+    return {"role": ChatRole.TOOL.value, "tool_call_id": call_id, "content": _as_text(passages) or NOTHING_FOUND}
+
+
 def _is_outage(error: Exception) -> bool:
     """The service gave no answer or failed to serve, as opposed to refusing this one request."""
     unreachable = isinstance(error, (aiohttp.ClientConnectionError, asyncio.TimeoutError))
@@ -98,49 +127,111 @@ def _later(latency: LatencyData, by_ms: float) -> LatencyData:
     return latency.model_copy(update={name: value + by_ms for name, value in known.items()})
 
 
-class KnowledgeLookup:
-    """One call's searches against the service at KNOWLEDGE_SEARCH_URL. All calls share its connections and breaker."""
+@dataclass
+class _OwnCall:
+    """The model's own call of the lookup made in place of a reply, and the tokens its request spent."""
 
-    _session: Optional[aiohttp.ClientSession] = None
-    _breaker = Breaker()
+    payload: Optional[FunctionCallPayload] = None
+    spent: Dict[str, Optional[int]] = field(default_factory=lambda: dict.fromkeys(TOKEN_COUNTS))
 
-    def __init__(self, used_sources: Optional[List[dict]] = None):
-        self.url = os.getenv("KNOWLEDGE_SEARCH_URL", "http://localhost:8002").rstrip("/")
-        self.key = os.getenv("KNOWLEDGE_SEARCH_KEY")
-        self.sources = {source.get("vector_id"): source for source in used_sources or []}
-        self._last_question: Optional[tuple] = None
-        self._last_passages: List[Passage] = []
 
-    async def _search(self, question: Tuple[str, List[dict], List[str]]) -> Tuple[List[Passage], Optional[dict]]:
-        """The passages found and how long it took. A failed search finds nothing, so the reply still goes out."""
-        latest, earlier, kb_ids = question
-        cls = KnowledgeLookup
+async def _without_own_call(reply: AsyncIterator[LLMStreamChunk], own: _OwnCall) -> AsyncIterator[LLMStreamChunk]:
+    """The reply without the model's own call of the lookup, which it makes now and then though told not to."""
+    said = dropped = False
+    async for chunk in reply:
+        if chunk.function_name == KNOWLEDGE_BASE_FUNCTION_NAME:
+            continue
+        if chunk.is_function_call and chunk.data.called_fun == KNOWLEDGE_BASE_FUNCTION_NAME:
+            # After a spoken reply the call adds nothing and is dropped; in place of one it is kept to be answered.
+            if chunk.data.textual_response:
+                dropped = True
+            else:
+                own.payload = chunk.data
+            chunk = chunk.model_copy(update={"data": "", "end_of_stream": said, "is_function_call": False})
+        elif dropped and said and not chunk.is_function_call:
+            # A chat reply is repeated whole at the end, for a reader that stopped at the call.
+            chunk = chunk.model_copy(update={"data": ""})
+        if own.payload is None:
+            said = said or bool(chunk.data)
+            yield chunk
+            continue
+        for name in TOKEN_COUNTS:
+            if getattr(chunk, name) is not None:
+                own.spent[name] = getattr(chunk, name)
+
+
+def _tools_after_own_call(llm, tools, tool_choice) -> dict:
+    """The tool settings of the request that follows the model's own call."""
+    offered = tools if tools is not None else llm.tools
+    offered = json.loads(offered) if isinstance(offered, str) else offered
+    others = [tool for tool in offered if tool["function"]["name"] != KNOWLEDGE_BASE_FUNCTION_NAME]
+    # Not offered again, so it cannot be called in a loop; a provider rejects tool calls with no tools at all.
+    return {"tool_choice": tool_choice, "tools": others} if others else {"tool_choice": "none", "tools": tools}
+
+
+def _as_one_reply(chunk: LLMStreamChunk, spent: Dict[str, Optional[int]], waited_ms: float) -> LLMStreamChunk:
+    """The chunk with the first request's tokens added and its latency counted from the start of the turn."""
+    for name in TOKEN_COUNTS:
+        if getattr(chunk, name) is not None and spent[name]:
+            setattr(chunk, name, getattr(chunk, name) + spent[name])
+    if chunk.latency:
+        chunk.latency = _later(chunk.latency, waited_ms)
+    return chunk
+
+
+class KnowledgeSearchClient:
+    """The search service at one address. Every call that uses it shares its connections and its breaker."""
+
+    _clients: Dict[Tuple[str, Optional[str]], "KnowledgeSearchClient"] = {}
+
+    def __init__(self, url: str, key: Optional[str] = None, timeout: aiohttp.ClientTimeout = SEARCH_TIMEOUT):
+        self.url = url.rstrip("/")
+        self.headers = {"Authorization": f"Bearer {key}"} if key else {}
+        self.timeout = timeout
+        self.breaker = Breaker()
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    @classmethod
+    def shared(cls) -> "KnowledgeSearchClient":
+        """The process's one client for the service the environment names."""
+        address = (os.getenv("KNOWLEDGE_SEARCH_URL", "http://localhost:8002"), os.getenv("KNOWLEDGE_SEARCH_KEY"))
+        if address not in cls._clients:
+            cls._clients[address] = cls(*address)
+        return cls._clients[address]
+
+    async def close(self) -> None:
+        if self._session:
+            await self._session.close()
+            self._session = None
+
+    async def search(self, latest: str, earlier: List[dict], kb_ids: List[str]) -> Optional[Found]:
+        """What the service found, or None when it was not asked or gave no answer, so the reply still goes out."""
         if not latest.strip() or not kb_ids:
-            return [], None
-        if not cls._breaker.admits(time.time()):
+            return None
+        now = time.time()
+        if not self.breaker.admits(now):
             logger.warning("Knowledge search skipped: the service is not answering")
-            return [], None
-        cls._breaker.claim_probe(time.time())
-        if cls._session is None or cls._session.closed:
-            cls._session = aiohttp.ClientSession(timeout=SEARCH_TIMEOUT)
-        headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
+            return None
+        self.breaker.claim_probe(now)
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=self.timeout)
         started = time.perf_counter()
         try:
-            async with cls._session.post(
+            async with self._session.post(
                 f"{self.url}/v1/search",
                 json={"latest": latest, "earlier": earlier, "kb_ids": kb_ids},
-                headers=headers,
+                headers=self.headers,
             ) as response:
                 response.raise_for_status()
                 answer = SearchAnswer.model_validate_json(await response.read())
         except Exception as error:
             if _is_outage(error):
-                cls._breaker.record_failure()
+                self.breaker.record_failure()
             # The repr of a refused request carries its headers, and so the key.
             reason = f"{type(error).__name__} {error}"
             logger.error(f"Knowledge search failed after {1000 * (time.perf_counter() - started):.0f} ms: {reason}")
-            return [], None
-        cls._breaker = Breaker()
+            return None
+        self.breaker = Breaker()
         latency = {
             "total_query_time_ms": 1000 * (time.perf_counter() - started),
             "server_processing_time_ms": answer.milliseconds.get("total"),
@@ -148,132 +239,71 @@ class KnowledgeLookup:
             "results_count": len(answer.passages),
         }
         logger.info(f"Knowledge search: {len(answer.passages)} passages in {latency['total_query_time_ms']:.0f} ms")
-        return answer.passages, latency
+        return Found(answer.passages, latency)
 
-    def _describe(self, passages: List[Passage], latency: Optional[dict]) -> Dict[str, Any]:
-        if not passages:
-            found = {"status": "error", "message": "No knowledgebase contexts found"}
-        else:
-            found_in = {passage.kb_id for passage in passages}
-            contexts = []
-            for passage in passages:
-                source = self.sources.get(passage.kb_id, {})
-                contexts.append(
-                    {
-                        "text": passage.text,
-                        "score": passage.score,
-                        "vector_id": passage.kb_id,
-                        "rag_id": source.get("rag_id"),
-                        "source": source.get("source"),
-                    }
-                )
-            found = {
-                "status": "success",
-                "retrieved_sources": [source for kb_id, source in self.sources.items() if kb_id in found_in],
-                "contexts": contexts,
-            }
-        return {**found, "latency": latency} if latency else found
 
-    async def add_result(self, history: List[dict], kb_ids: List[str], limit: int) -> Tuple[List[dict], Dict[str, Any]]:
-        """The last messages with the search for the caller's latest words right after them, and what it found.
+class KnowledgeLookup:
+    """One call's lookups. The last result stands until the caller says something new."""
 
-        A tool follow-up or a silent caller brings no new words, so the last result stands and nothing is searched.
-        """
+    def __init__(self):
+        self.client = KnowledgeSearchClient.shared()
+        self._last_question: Optional[tuple] = None
+        self._last_passages: List[Passage] = []
+
+    async def add_result(
+        self, history: List[dict], kb_ids: List[str], limit: int
+    ) -> Tuple[List[dict], Optional[Found]]:
+        """The last messages with the lookup for the caller's latest words right after them, and what it found."""
         recent = recent_messages(history, limit)
         at = _latest_caller_index(recent)
         if at is None:
-            return recent, {}
+            return recent, None
         latest = recent[at]["content"]
         # From the whole call: what the cut leaves out changes with every message added.
-        earlier = _spoken_turns(history[: len(history) - len(recent) + at])
-        question = (latest, earlier, kb_ids)
-        latency = None
+        question = (latest, _spoken_turns(history[: len(history) - len(recent) + at]), kb_ids)
+        searched = None
+        # A tool follow-up or a silent caller brings no new words, so nothing is searched.
         if question != self._last_question:
-            passages, latency = await self._search(question)
-            self._last_question, self._last_passages = question if latency else None, passages
-        passages = self._last_passages
-        call = {
-            "id": LOOKUP_CALL_ID,
-            "type": "function",
-            "function": {
-                "name": KNOWLEDGE_BASE_FUNCTION_NAME,
-                "arguments": json.dumps({"query": latest}, ensure_ascii=False),
-            },
-        }
-        lookup = [
-            {
-                "role": ChatRole.ASSISTANT.value,
-                "content": None,
-                "tool_calls": [call],
-                "message_category": ENGINE_TOOL_CALL_MESSAGE,
-            },
-            self._result(LOOKUP_CALL_ID, passages),
-        ]
-        return [*recent[: at + 1], *lookup, *recent[at + 1 :]], self._describe(passages, latency)
+            searched = await self.client.search(*question)
+            # An unanswered search is not kept, so the next turn asks again.
+            self._last_question = question if searched else None
+            self._last_passages = searched.passages if searched else []
+        found = Found(self._last_passages, searched.latency if searched else None)
+        lookup = [_call_message(latest), _result_message(LOOKUP_CALL_ID, found.passages)]
+        return [*recent[: at + 1], *lookup, *recent[at + 1 :]], found
 
-    @staticmethod
-    def _result(call_id: str, passages: List[Passage]) -> dict:
-        return {
-            "role": ChatRole.TOOL.value,
-            "tool_call_id": call_id,
-            "content": _as_text(passages) or NOTHING_FOUND,
-        }
+    async def _with_own_call_answered(
+        self, messages: List[dict], own_call: FunctionCallPayload, kb_ids: List[str]
+    ) -> List[dict]:
+        """The request with the model's own call and the result of searching for what it asked."""
+        query = own_call.arguments.get("query") or ""
+        logger.info(f"The model called the knowledge lookup itself: {query!r}")
+        found = await self.client.search(query, _spoken_turns(messages), kb_ids)
+        passages = (found.passages if found else []) or self._last_passages
+        # Only the calls answered here: a provider rejects one left without a result.
+        answered = [part for part in own_call.model_response if part.get("id") in (None, own_call.tool_call_id)]
+        return [
+            *messages,
+            {"role": ChatRole.ASSISTANT.value, "content": None, "tool_calls": answered},
+            _result_message(own_call.tool_call_id, passages),
+        ]
 
     async def stream(
         self, llm, messages: List[dict], kb_ids: List[str], tool_choice=None, tools=None, **kwargs
     ) -> AsyncGenerator:
-        """The reply to a request that carries a lookup.
-
-        Told not to, the model still calls the lookup itself now and then. After a spoken reply that call adds
-        nothing and is dropped; in place of one it is answered here, so the caller is not left in silence.
-        """
+        """The reply to a request that carries a lookup. The model's own call in place of a reply is answered here."""
         # On a chain, the results of every earlier turn would stay in the request.
         llm.restart_response_chain()
         started = time.perf_counter()
-        own_call, dropped, said, spent = None, False, False, dict.fromkeys(TOKEN_COUNTS)
-        async for chunk in llm.generate_stream(messages, tool_choice=tool_choice, tools=tools, **kwargs):
-            if chunk.function_name == KNOWLEDGE_BASE_FUNCTION_NAME:
-                continue
-            if chunk.is_function_call and chunk.data.called_fun == KNOWLEDGE_BASE_FUNCTION_NAME:
-                if chunk.data.textual_response:
-                    dropped = True
-                else:
-                    own_call = chunk.data
-                chunk = chunk.model_copy(update={"data": "", "end_of_stream": said, "is_function_call": False})
-            elif dropped and said and not chunk.is_function_call:
-                # A chat reply is repeated whole at the end, for a reader that stopped at the call.
-                chunk = chunk.model_copy(update={"data": ""})
-            if own_call is None:
-                said = said or bool(chunk.data)
-                yield chunk
-                continue
-            for name in TOKEN_COUNTS:
-                if getattr(chunk, name) is not None:
-                    spent[name] = getattr(chunk, name)
-        if own_call is None:
+        own = _OwnCall()
+        first = llm.generate_stream(messages, tool_choice=tool_choice, tools=tools, **kwargs)
+        async for chunk in _without_own_call(first, own):
+            yield chunk
+        if own.payload is None:
             return
-
-        query = own_call.arguments.get("query") or ""
-        logger.info(f"The model called the knowledge lookup itself: {query!r}")
-        passages, _ = await self._search((query, _spoken_turns(messages), kb_ids))
-        # Only the calls answered here: a provider rejects one left without a result.
-        answered = [part for part in own_call.model_response if part.get("id") in (None, own_call.tool_call_id)]
-        messages = [
-            *messages,
-            {"role": ChatRole.ASSISTANT.value, "content": None, "tool_calls": answered},
-            self._result(own_call.tool_call_id, passages or self._last_passages),
-        ]
+        messages = await self._with_own_call_answered(messages, own.payload, kb_ids)
         yield {"messages": messages}
-        offered = tools if tools is not None else llm.tools
-        offered = json.loads(offered) if isinstance(offered, str) else offered
-        others = [tool for tool in offered if tool["function"]["name"] != KNOWLEDGE_BASE_FUNCTION_NAME]
-        # Not offered again, so it cannot be called in a loop; a provider rejects tool calls with no tools at all.
-        rest = {"tool_choice": tool_choice, "tools": others} if others else {"tool_choice": "none", "tools": tools}
+        rest = _tools_after_own_call(llm, tools, tool_choice)
         waited_ms = 1000 * (time.perf_counter() - started)
         async for chunk in llm.generate_stream(messages, **rest, **kwargs):
-            for name in TOKEN_COUNTS:
-                if getattr(chunk, name) is not None and spent[name]:
-                    setattr(chunk, name, getattr(chunk, name) + spent[name])
-            if chunk.latency:
-                chunk.latency = _later(chunk.latency, waited_ms)
-            yield chunk
+            yield _as_one_reply(chunk, own.spent, waited_ms)

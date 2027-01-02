@@ -6,7 +6,7 @@ from typing import List, Tuple, AsyncGenerator, Optional, Dict
 
 from bolna.models import *
 from bolna.agent_types.base_agent import BaseAgent
-from bolna.helpers.knowledge_lookup import KnowledgeLookup, uses_lookup
+from bolna.helpers.knowledge_lookup import Found, KnowledgeLookup, uses_lookup
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.rag_service_client import RAGServiceClientSingleton
 from bolna.helpers.function_calling_helpers import guard_llm_base_url
@@ -57,7 +57,7 @@ class KnowledgeBaseAgent(BaseAgent):
         self.rag_config = self._initialize_rag_config()
         self.rag_server_url = self.config.get("rag_server_url") or os.getenv("RAG_SERVER_URL", "http://localhost:8000")
         if uses_lookup(self.config.get("rag_config")):
-            self.knowledge_lookup = KnowledgeLookup(self.rag_config.get("used_sources"))
+            self.knowledge_lookup = KnowledgeLookup()
 
         logger.info(f"KnowledgeBaseAgent initialized with RAG collections: {self.rag_config.get('collections', [])}")
 
@@ -211,7 +211,32 @@ class KnowledgeBaseAgent(BaseAgent):
         recent, found = await self.knowledge_lookup.add_result(
             messages, self.rag_config["collections"], MAX_MESSAGES - 1
         )
-        return [system, *recent], found
+        return [system, *recent], self._lookup_report(found)
+
+    def _lookup_report(self, found: Optional[Found]) -> dict:
+        """What a lookup found, in the shape _add_rag_context reports it."""
+        if found is None:
+            return {}
+        if not found.passages:
+            report = {"status": "error", "message": "No knowledgebase contexts found"}
+        else:
+            sources = {source.get("vector_id"): source for source in self.rag_config.get("used_sources") or []}
+            found_in = {passage.kb_id for passage in found.passages}
+            report = {
+                "status": "success",
+                "retrieved_sources": [source for kb_id, source in sources.items() if kb_id in found_in],
+                "contexts": [
+                    {
+                        "text": passage.text,
+                        "score": passage.score,
+                        "vector_id": passage.kb_id,
+                        "rag_id": sources.get(passage.kb_id, {}).get("rag_id"),
+                        "source": sources.get(passage.kb_id, {}).get("source"),
+                    }
+                    for passage in found.passages
+                ],
+            }
+        return {**report, "latency": found.latency} if found.latency else report
 
     async def _add_rag_context(self, messages: List[dict]) -> Tuple[List[dict], dict]:
         """

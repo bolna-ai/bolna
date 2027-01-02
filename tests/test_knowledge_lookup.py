@@ -14,8 +14,8 @@ from bolna.agent_manager.task_manager import TaskManager
 from bolna.agent_types.graph_agent import GraphAgent
 from bolna.agent_types.knowledgebase_agent import KnowledgeBaseAgent
 from bolna.constants import KNOWLEDGE_BASE_TOOL_DEFINITION
-from bolna.helpers.knowledge_lookup import KnowledgeLookup, recent_messages
-from bolna.helpers.rag_service_client import FAILURE_THRESHOLD, RAGContext, RAGResponse, Breaker
+from bolna.helpers.knowledge_lookup import KnowledgeLookup, KnowledgeSearchClient, recent_messages
+from bolna.helpers.rag_service_client import FAILURE_THRESHOLD, RAGContext, RAGResponse
 from bolna.llms.gemini_llm import GeminiLLM
 from bolna.llms.openai_llm import OpenAiLLM
 from bolna.llms.types import FunctionCallPayload, LatencyData, LLMStreamChunk
@@ -65,11 +65,9 @@ async def search_service(monkeypatch):
     await server.start_server()
     monkeypatch.setenv("KNOWLEDGE_SEARCH_URL", str(server.make_url("")))
     monkeypatch.setenv("KNOWLEDGE_SEARCH_KEY", "secret")
-    monkeypatch.setattr(KnowledgeLookup, "_breaker", Breaker())
+    service.client = KnowledgeSearchClient.shared()
     yield service
-    if KnowledgeLookup._session:
-        await KnowledgeLookup._session.close()
-    KnowledgeLookup._session = None
+    await service.client.close()
     await server.close()
 
 
@@ -206,8 +204,8 @@ async def test_an_opening_with_no_caller_words_is_not_searched(search_service):
         {"answer": {"passages": [{"kb_id": "kb-1", "text": None, "score": 1}], "milliseconds": {}}},
     ],
 )
-async def test_a_failed_search_still_gets_a_reply_and_is_tried_again(search_service, monkeypatch, fault):
-    monkeypatch.setattr("bolna.helpers.knowledge_lookup.SEARCH_TIMEOUT", aiohttp.ClientTimeout(total=0.1))
+async def test_a_failed_search_still_gets_a_reply_and_is_tried_again(search_service, fault):
+    search_service.client.timeout = aiohttp.ClientTimeout(total=0.1)
     search_service.configure_mock(**fault)
     llm = ScriptedLLM(says("Let me check."), says("It costs 400."))
     agent = kb_agent(llm)
@@ -237,7 +235,7 @@ async def test_a_service_that_is_down_is_left_alone_for_a_while(search_service, 
         await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
     assert len(search_service.asked) == asked
 
-    KnowledgeLookup._breaker.last_failure_time = 0
+    search_service.client.breaker.last_failure_time = 0
     search_service.configure_mock(status=200)
     for _ in range(2):
         messages, _ = await KnowledgeLookup().add_result(CALL, ["kb-1"], 50)
