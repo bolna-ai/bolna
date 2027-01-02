@@ -117,6 +117,9 @@ class GraphAgent(BaseAgent):
         self.context_data = self.config.get("context_data") or {}
         # Edge-parameter values collected during the call, latest value per variable.
         self.node_extracted_data: Dict[str, Any] = {}
+        # What prompts and static messages fill from on top of recipient_data: edge-parameter values and event
+        # properties, latest value per variable. Separate because node_extracted_data is reported in the call output.
+        self._prompt_values: Dict[str, Any] = {}
         execution_id = self.config.get("execution_id")
         if execution_id and isinstance(self.context_data.get("recipient_data"), dict):
             self.context_data["recipient_data"]["execution_id"] = execution_id
@@ -858,6 +861,7 @@ class GraphAgent(BaseAgent):
         # Always merge properties into context_data
         if properties:
             self.context_data.update(properties)
+            self._prompt_values.update(properties)
         self.context_data["_last_event"] = event_name
 
         current_node = self.get_node_by_id(self.current_node_id)
@@ -1175,6 +1179,7 @@ class GraphAgent(BaseAgent):
         if extracted_params:
             self.context_data.update(extracted_params)
             self.node_extracted_data.update(extracted_params)
+            self._prompt_values.update(extracted_params)
 
     def _should_hold_for_first_delivery(self, node: Optional[dict]) -> bool:
         return (
@@ -1611,7 +1616,7 @@ class GraphAgent(BaseAgent):
 
         prompt_vars = set(_PROMPT_VAR_PATTERN.findall(node.get("prompt", "") or ""))
         referenced = prompt_vars & required
-        variables = self._with_extracted_values(self.context_data).get("recipient_data") or {}
+        variables = self._with_prompt_values(self.context_data).get("recipient_data") or {}
         return sorted(v for v in referenced if not variables.get(v))
 
     def _forced_function_already_called(self, fn: str, history: List[dict]) -> bool:
@@ -1683,19 +1688,20 @@ class GraphAgent(BaseAgent):
                 self._frozen_time_vars = {k: recipient[k] for k in _TIME_VAR_KEYS if k in recipient}
             if self._frozen_time_vars:
                 context = {**context, "recipient_data": {**recipient, **self._frozen_time_vars}}
-        return self._with_extracted_values(context)
+        return self._with_prompt_values(context)
 
-    def _with_extracted_values(self, context: dict) -> dict:
-        """context with edge-parameter values laid over recipient_data, the only part prompt substitution reads."""
-        if not self.node_extracted_data:
+    def _with_prompt_values(self, context: dict) -> dict:
+        """context with edge-parameter values and event properties laid over recipient_data, the only part
+        prompt substitution reads."""
+        if not self._prompt_values:
             return context
         recipient = context.get("recipient_data")
         recipient = recipient if isinstance(recipient, dict) else {}
-        return {**context, "recipient_data": {**recipient, **self.node_extracted_data}}
+        return {**context, "recipient_data": {**recipient, **self._prompt_values}}
 
     def render_static_text(self, text: str) -> str:
-        """Static message text with call variables filled in, edge-parameter values included."""
-        context = self._with_extracted_values(self.context_data)
+        """Static message text with call variables filled in, edge-parameter values and event properties included."""
+        context = self._with_prompt_values(self.context_data)
         return update_prompt_with_context(text, context) if context else text
 
     def _without_tags(self, text):

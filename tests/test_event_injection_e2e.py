@@ -954,3 +954,79 @@ class TestEventEdgesDoNotInterfereWithNormalRouting:
             # LLM edge should be present
             assert "go_to_help" in tool_names
             assert "stay_on_current_node" in tool_names
+
+
+# ---------------------------------------------------------------------------
+# 10. Event properties fill prompts and static messages
+# ---------------------------------------------------------------------------
+
+
+class TestEventPropertiesReachPrompts:
+    async def test_llm_node_prompt_renders_event_property(self):
+        """The awaiting_payment prompt names {method}, which only the event supplies."""
+        agent = _make_graph_agent({"current_node_id": "select_payment"})
+        tm = _make_task_manager(agent=agent)
+        tm._proactive_generate_for_event = AsyncMock()
+
+        await _run_listener_and_process(tm, [{"event": "payment_initiated", "properties": {"method": "UPI"}}])
+
+        messages = await agent._build_messages([])
+        assert "Payment initiated via UPI." in messages[0]["content"]
+
+    async def test_static_message_renders_event_properties(self):
+        """A static node reached by an event speaks the event's values alongside the caller's own."""
+        nodes = [
+            {
+                "id": "start",
+                "prompt": "Help the caller.",
+                "edges": [{"to_node_id": "paid", "condition_type": "event", "event_name": "payment_completed"}],
+            },
+            {
+                "id": "paid",
+                "node_type": "static",
+                "prompt": "",
+                "static_message": "Thanks {customer_name}, payment {ref} is confirmed.",
+                "edges": [],
+            },
+        ]
+        agent = _make_graph_agent(
+            {
+                "nodes": nodes,
+                "current_node_id": "start",
+                "context_data": {"recipient_data": {"customer_name": "Rahul"}},
+            }
+        )
+        tm = _make_task_manager(agent=agent)
+        tm._TaskManager__play_static_clip = AsyncMock()
+
+        await _run_listener_and_process(tm, [{"event": "payment_completed", "properties": {"ref": "TXN-12345"}}])
+
+        packet = tm._TaskManager__play_static_clip.await_args.args[0]
+        assert packet["meta_info"]["text"] == "Thanks Rahul, payment TXN-12345 is confirmed."
+
+    def test_latest_value_wins_between_events_and_edge_parameters(self):
+        agent = _make_graph_agent()
+
+        agent._apply_extracted_params({"method": "card"})
+        agent.process_event({"event": "method_changed", "properties": {"method": "UPI"}})
+        assert agent.render_static_text("{method}") == "UPI"
+
+        agent._apply_extracted_params({"method": "cash"})
+        assert agent.render_static_text("{method}") == "cash"
+
+    def test_forced_function_sees_event_property(self):
+        """A forced tool whose required argument came from an event is not dropped as missing it."""
+        agent = _make_graph_agent()
+        agent.llm.tools = [{"function": {"name": "check_payment", "parameters": {"required": ["ref"]}}}]
+        node = {"id": "check", "prompt": "Look up {ref}."}
+        assert agent._missing_forced_function_vars(node, "check_payment") == ["ref"]
+
+        agent.process_event({"event": "payment_completed", "properties": {"ref": "TXN-12345"}})
+        assert agent._missing_forced_function_vars(node, "check_payment") == []
+
+    def test_event_properties_are_not_reported_as_extracted_data(self):
+        """node_extracted_data goes into the call output as what the edges collected."""
+        agent = _make_graph_agent()
+        agent._apply_extracted_params({"slot": "3pm"})
+        agent.process_event({"event": "payment_completed", "properties": {"ref": "TXN-12345"}})
+        assert agent.node_extracted_data == {"slot": "3pm"}
