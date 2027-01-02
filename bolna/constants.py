@@ -444,6 +444,8 @@ NON_EVIDENCE_MARK_TYPES = ("pre_mark_message", "backchanneling")
 # message_category of the "are you still there" prompt. The playout estimate and
 # final_chunk_played_observable must exclude the same value or the two silence clocks disagree.
 IS_USER_ONLINE_MESSAGE = "is_user_online_message"
+# message_category of a tool call the engine wrote into the request itself: no model made it.
+ENGINE_TOOL_CALL_MESSAGE = "engine_tool_call"
 
 # Formats whose byte length maps directly to playback time. Compressed audio does not.
 UNCOMPRESSED_AUDIO_FORMATS = ("pcm", "wav", "mulaw", "ulaw")
@@ -463,8 +465,6 @@ TOOL_UNAVAILABLE_MESSAGE = (
 WEB_SEARCH_FUNCTION_NAME = "web_search"
 UPDATE_MEMORY_FUNCTION_NAME = "update_memory"
 KNOWLEDGE_BASE_FUNCTION_NAME = "knowledge_base"
-# The lookup the engine writes into a request itself; a call the model makes has the provider's own id.
-LOOKUP_CALL_ID = "call_kb"
 MEMORY_VARIABLES_MAX = 20
 
 END_CALL_TOOL_DEFINITION = {

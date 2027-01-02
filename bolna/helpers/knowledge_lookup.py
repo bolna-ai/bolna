@@ -9,7 +9,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 import aiohttp
 from pydantic import BaseModel
 
-from bolna.constants import KNOWLEDGE_BASE_FUNCTION_NAME, LOOKUP_CALL_ID
+from bolna.constants import ENGINE_TOOL_CALL_MESSAGE, KNOWLEDGE_BASE_FUNCTION_NAME
 from bolna.enums import ChatRole, KnowledgeRetrieval
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.rag_service_client import Breaker
@@ -18,6 +18,8 @@ from bolna.llms.types import LatencyData
 logger = configure_logger(__name__)
 
 SEARCH_TIMEOUT = aiohttp.ClientTimeout(total=0.4)
+# The id of the lookup written into a request here. A call the model makes has the provider's own id.
+LOOKUP_CALL_ID = "call_kb"
 NOTHING_FOUND = "The search did not return anything."
 SPEAKERS = {ChatRole.USER: "caller", ChatRole.ASSISTANT: "agent"}
 TOKEN_COUNTS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens")
@@ -199,7 +201,12 @@ class KnowledgeLookup:
             },
         }
         lookup = [
-            {"role": ChatRole.ASSISTANT.value, "content": None, "tool_calls": [call]},
+            {
+                "role": ChatRole.ASSISTANT.value,
+                "content": None,
+                "tool_calls": [call],
+                "message_category": ENGINE_TOOL_CALL_MESSAGE,
+            },
             self._result(LOOKUP_CALL_ID, passages),
         ]
         return [*recent[: at + 1], *lookup, *recent[at + 1 :]], self._describe(passages, latency)

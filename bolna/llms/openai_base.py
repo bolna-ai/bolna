@@ -6,8 +6,8 @@ from openai import BadRequestError, APIError
 
 from bolna.constants import (
     END_CALL_FUNCTION_PREFIX,
+    ENGINE_TOOL_CALL_MESSAGE,
     IS_USER_ONLINE_MESSAGE,
-    LOOKUP_CALL_ID,
     ROUTING_REASONING_ALLOWANCE,
     is_reasoning_model,
 )
@@ -149,11 +149,10 @@ def _written_end_call(offered):
 def _new_items_start(messages):
     """Index of the first message after the last assistant message, where a chained request begins."""
     for i in range(len(messages) - 1, -1, -1):
-        # The "are you still there" nudge and the engine's own lookup never came from the model.
-        if (
-            messages[i].get("role") == ChatRole.ASSISTANT
-            and messages[i].get("message_category") != IS_USER_ONLINE_MESSAGE
-            and not any(call.get("id") == LOOKUP_CALL_ID for call in messages[i].get("tool_calls") or [])
+        # The "are you still there" nudge and a tool call the engine wrote never came from the model.
+        if messages[i].get("role") == ChatRole.ASSISTANT and messages[i].get("message_category") not in (
+            IS_USER_ONLINE_MESSAGE,
+            ENGINE_TOOL_CALL_MESSAGE,
         ):
             return i + 1
     return 0

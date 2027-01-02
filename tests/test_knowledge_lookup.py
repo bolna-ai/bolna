@@ -147,6 +147,7 @@ async def test_the_result_follows_the_callers_words_as_a_finished_tool_call(sear
                     "function": {"name": "knowledge_base", "arguments": '{"query": "How much is the small shed?"}'},
                 }
             ],
+            "message_category": "engine_tool_call",
         },
         {"role": "tool", "tool_call_id": "call_kb", "content": PASSAGES},
     ]
