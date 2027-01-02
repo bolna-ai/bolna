@@ -416,7 +416,8 @@ DEFAULT_OPENAI_MODEL = "gpt-6-luna"
 
 LLM_DEFAULT_CONFIGS = {
     "summarization": {"model": DEFAULT_OPENAI_MODEL, "provider": "openai"},
-    "extraction": {"model": DEFAULT_OPENAI_MODEL, "provider": "openai"},
+    # At its default effort, none, the model often returns null for a date the call agreed on.
+    "extraction": {"model": DEFAULT_OPENAI_MODEL, "provider": "openai", "reasoning_effort": RE.LOW.value},
     "google": {"model": "gemini-2.5-flash", "provider": "google"},
 }
 

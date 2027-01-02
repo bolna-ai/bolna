@@ -17,6 +17,7 @@ from bolna.agent_types.knowledgebase_agent import KnowledgeBaseAgent
 from bolna.constants import LLM_DEFAULT_CONFIGS, MODEL_REASONING_EFFORT_MAP
 from bolna.helpers.language_detector import LanguageDetector
 from bolna.llms.openai_llm import OpenAiLLM
+from bolna.prompts import SUMMARIZATION_PROMPT
 
 REPLACEMENT = "gpt-6-luna"
 ENV = {
@@ -138,6 +139,10 @@ class TestDefaults:
         assert KnowledgeBaseAgent({"provider": "openai"}).llm.model == REPLACEMENT
 
 
+# Extraction at 'none' leaves out dates the call agreed on.
+POST_CALL_EFFORT = {"summarization": "none", "extraction": "low"}
+
+
 class TestPostCallTasks:
     @pytest.mark.parametrize("task_type", ["summarization", "extraction"])
     @pytest.mark.parametrize("configured", ["minimal", "high"])
@@ -146,9 +151,23 @@ class TestPostCallTasks:
         llm = _followup_llm(task_type, reasoning_effort=configured)
         accepted = [effort.value for effort in MODEL_REASONING_EFFORT_MAP[REPLACEMENT]]
         assert llm.model == REPLACEMENT
-        assert llm.model_args["reasoning_effort"] == "none"
+        assert llm.model_args["reasoning_effort"] == POST_CALL_EFFORT[task_type]
         assert llm.model_args["reasoning_effort"] in accepted
 
-    def test_an_effort_passed_by_the_caller_does_not_follow_it_either(self):
-        llm = _followup_llm("summarization", kwargs={"reasoning_effort": "minimal"})
-        assert llm.model_args["reasoning_effort"] == "none"
+    @pytest.mark.parametrize("task_type", ["summarization", "extraction"])
+    def test_an_effort_passed_by_the_caller_does_not_follow_it_either(self, task_type):
+        llm = _followup_llm(task_type, kwargs={"reasoning_effort": "minimal"})
+        assert llm.model_args["reasoning_effort"] == POST_CALL_EFFORT[task_type]
+
+    async def test_reasoning_is_not_cut_off_by_the_agents_reply_limit(self):
+        """The Responses API path caps output at the agent's max_tokens, and reasoning counts towards it."""
+        llm = _followup_llm("extraction", use_responses_api=True, max_tokens=100)
+        create = _answering(llm)
+        await llm.generate([{"role": "user", "content": "hi"}], request_json=True)
+        create.assert_awaited_once()
+        assert create.call_args.kwargs["reasoning_effort"] == "low"
+        assert not {"max_tokens", "max_completion_tokens"} & create.call_args.kwargs.keys()
+
+    def test_summaries_are_asked_for_in_english(self):
+        """The replacement answers in the language of the call unless told otherwise."""
+        assert "Write the summary in English." in SUMMARIZATION_PROMPT

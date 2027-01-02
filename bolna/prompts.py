@@ -35,6 +35,8 @@ Instructions:
    - Do NOT infer user mood, attitude, or intent unless it is clearly and explicitly stated in the transcript.
    - If the outcome or next steps are not clearly stated, do NOT guess or imply them.
 4. The beginning of the summary should highlight the participants of the conversation.
+
+Write the summary in English.
 """
 
 CHECK_FOR_COMPLETION_PROMPT = """
