@@ -155,7 +155,7 @@ async def main():
         agent_flow_type="streaming",
         llm_config=SimpleLlmAgent(
             provider="openai",
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             temperature=0.3,
         ),
     )
@@ -221,7 +221,7 @@ async def main():
         agent_flow_type="streaming",
         llm_config=SimpleLlmAgent(
             provider="openai",
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             temperature=0.2,
         ),
     )

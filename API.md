@@ -42,7 +42,7 @@ Creates a new agent with specified configuration.
             "agent_flow_type": "streaming",
             "llm_config": {
               "provider": "openai",
-              "model": "gpt-4o-mini",
+              "model": "gpt-6-luna",
               "request_json": true
             }
           },

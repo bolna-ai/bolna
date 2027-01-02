@@ -101,7 +101,7 @@ def test_the_cache_is_bounded():
 
 
 def test_a_gpt5_override_gets_a_reasoning_effort_and_a_non_gpt5_one_does_not():
-    with _agent() as agent:  # agent routes on gpt-4.1-mini: no effort at agent level
+    with _agent(routing_model="gpt-4.1-mini") as agent:  # no effort at agent level
         assert agent._routing_reasoning_effort_used is None
         five, _, effort5 = agent._routing_llm_for({"id": "a", "routing_model": "gpt-5-mini"})
         four, _, effort4 = agent._routing_llm_for({"id": "b", "routing_model": "gpt-4o"})
@@ -223,7 +223,7 @@ async def test_a_routing_call_cancelled_before_a_decision_warns_only_after_a_lon
 
 
 def test_a_turn_that_makes_no_routing_call_reports_the_agent_model():
-    with _agent() as agent:
+    with _agent(routing_model="gpt-4.1-mini") as agent:
         agent._last_routing_model, agent._last_routing_effort = "gpt-4.1", "low"  # left over from an override
         agent._reset_routing_identity()
         assert (agent._last_routing_model, agent._last_routing_effort) == (agent.routing_model, None)

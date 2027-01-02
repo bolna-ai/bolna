@@ -44,9 +44,11 @@ from bolna.llms.routing_stream import STAY_TOOL
 from bolna.providers import SUPPORTED_LLM_PROVIDERS
 from bolna.prompts import VOICEMAIL_DETECTION_PROMPT
 from bolna.constants import (
+    DEFAULT_OPENAI_MODEL,
     END_CALL_FUNCTION_PREFIX,
     HANGUP_AFTER_REPLY,
     LANGUAGE_NAMES,
+    MODEL_REASONING_EFFORT_MAP,
     LLM_VENDOR_ENDPOINTS,
     NODE_LLM_MODEL,
     RESPONSES_API_MODEL_PREFIXES,
@@ -202,7 +204,7 @@ class GraphAgent(BaseAgent):
                 llm_kwargs["provider"] = aux_provider
                 llm_kwargs["extra_body"] = self.config.get("extra_body")
         self.conversation_completion_llm = OpenAiLLM(
-            model=os.getenv("CHECK_FOR_COMPLETION_LLM", aux_model or "gpt-4o-mini"), **llm_kwargs
+            model=os.getenv("CHECK_FOR_COMPLETION_LLM", aux_model or DEFAULT_OPENAI_MODEL), **llm_kwargs
         )
         self.voicemail_llm = AzureLLM(
             model=os.getenv("VOICEMAIL_DETECTION_LLM", "gpt-4.1-mini"),
@@ -255,7 +257,7 @@ class GraphAgent(BaseAgent):
         except Exception as e:
             logger.error(f"Failed to create LLM: {e}, falling back to default OpenAiLLM")
             fallback_kwargs = {
-                "model": self.llm_model or "gpt-4o-mini",
+                "model": self.llm_model or DEFAULT_OPENAI_MODEL,
                 "llm_key": self.llm_key or os.getenv("OPENAI_API_KEY"),
             }
             self._conversation_provider = "openai"
@@ -532,7 +534,9 @@ class GraphAgent(BaseAgent):
         elif not self.routing_provider:
             self.routing_provider = "openai"
         if not self.routing_model:
-            self.routing_model = os.getenv("DEFAULT_ROUTING_MODEL_OPENAI", "gpt-4.1-mini")
+            # Other providers keep the old name: on Azure it has to be a deployment the account already has.
+            default_model = DEFAULT_OPENAI_MODEL if self.routing_provider == "openai" else "gpt-4.1-mini"
+            self.routing_model = os.getenv("DEFAULT_ROUTING_MODEL_OPENAI", default_model)
 
         self.routing_model = self._qualify_routing_model(self.routing_model)
 
@@ -585,15 +589,19 @@ class GraphAgent(BaseAgent):
             return f"{self.routing_provider}/{model}"
         return model
 
-    def _routing_kwargs_for_model(self, model: str) -> dict:
+    def _routing_kwargs_for_model(self, model: str, effort: Optional[str] = None) -> dict:
         kwargs = {**self._routing_base_kwargs, "model": model}
         # Only reasoning models take an effort; resolve deployment names to the model family first.
         family = canonical_model(model)
         if is_reasoning_model(family):
-            kwargs["reasoning_effort"] = (
-                self.routing_reasoning_effort
-                or os.getenv("GPT5_ROUTING_REASONING_EFFORT")
-                or default_routing_reasoning_effort(family, self._routing_base_kwargs["provider"])
+            effort = effort or self.routing_reasoning_effort or os.getenv("GPT5_ROUTING_REASONING_EFFORT")
+            supported = MODEL_REASONING_EFFORT_MAP.get(family)
+            if effort and supported and effort not in supported:
+                # Likely saved for another model: the config check reads the conversation model when no routing one is set.
+                logger.warning(f"Routing model {model} does not take reasoning_effort {effort!r}, using its default")
+                effort = None
+            kwargs["reasoning_effort"] = effort or default_routing_reasoning_effort(
+                family, self._routing_base_kwargs["provider"]
             )
         return kwargs
 
@@ -613,10 +621,8 @@ class GraphAgent(BaseAgent):
             return self.routing_llm, self.routing_model, self._routing_reasoning_effort_used
 
         model = self._qualify_routing_model(model_override) if model_override else self.routing_model
-        kwargs = self._routing_kwargs_for_model(model)
-        if effort_override is not None and is_reasoning_model(canonical_model(model)):
-            # A non-reasoning model would reject the effort, so it only lands where it applies.
-            kwargs["reasoning_effort"] = getattr(effort_override, "value", effort_override)
+        # A non-reasoning model would reject the effort, so it only lands where it applies.
+        kwargs = self._routing_kwargs_for_model(model, getattr(effort_override, "value", effort_override))
 
         # Keyed on both: the same model at two efforts is two different clients.
         cache_key = (model, kwargs.get("reasoning_effort"))

@@ -259,8 +259,8 @@ def test_a_graph_routed_on_a_decision_model_keeps_its_llm_router_behind_it():
 
     assert isinstance(agent.routing_llm, DecisionRouter)
     # Behind it, the router the agent would have had without one: the platform's default on its own provider.
-    assert (built[0]["provider"], built[0]["model"]) == ("openai", "gpt-4.1-mini")
-    assert agent.routing_llm.llm_router_identity == ("openai", "gpt-4.1-mini", None)
+    assert (built[0]["provider"], built[0]["model"]) == ("openai", "gpt-6-luna")
+    assert agent.routing_llm.llm_router_identity == ("openai", "gpt-6-luna", "low")
     assert (agent.routing_provider, agent.routing_model) == ("openai-decisions", "gpt-6-luna")
 
 
