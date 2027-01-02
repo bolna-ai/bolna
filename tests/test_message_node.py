@@ -20,7 +20,7 @@ def graph_agent(node):
     agent.current_node_id = node
     agent.get_node_by_id = lambda node_id: None
     agent.context_data = {}
-    agent.node_extracted_data = {}
+    agent._prompt_values = {}
     return agent
 
 
@@ -289,7 +289,7 @@ async def test_an_events_static_line_names_the_node_the_event_moved_to():
 async def test_an_events_static_line_fills_in_an_extracted_value():
     agent = graph_agent("payment_received")
     agent.context_data = {"recipient_data": {"name": "Asha"}}
-    agent.node_extracted_data = {"amount": "500"}
+    agent._prompt_values = {"amount": "500"}
     tm = task_manager(agent)
     tm.language = "en"
     tm.repeat_after_silence_seconds = None
