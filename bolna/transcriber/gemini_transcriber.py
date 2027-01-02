@@ -12,6 +12,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from .base_transcriber import BaseTranscriber
 from bolna.enums import TelephonyProvider
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.ssl_context import get_ssl_context
 from bolna.helpers.utils import create_ws_data_packet, resample, timestamp_ms, ulaw_to_pcm
 
 logger = configure_logger(__name__)
@@ -160,7 +161,9 @@ class GeminiTranscriber(BaseTranscriber):
             raise ConnectionError("No Gemini API key: set GEMINI_API_KEY or pass transcriber_key")
         url = f"{GEMINI_LIVE_URL}?key={self.api_key}"
         try:
-            gemini_ws = await asyncio.wait_for(websockets.connect(url, max_size=None), timeout=10.0)
+            gemini_ws = await asyncio.wait_for(
+                websockets.connect(url, max_size=None, ssl=get_ssl_context(url)), timeout=10.0
+            )
             await gemini_ws.send(json.dumps({"setup": self._build_setup()}))
             raw = await asyncio.wait_for(gemini_ws.recv(), timeout=10.0)
             message = json.loads(raw)
