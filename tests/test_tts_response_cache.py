@@ -10,32 +10,35 @@ import pytest
 from botocore.exceptions import ClientError
 
 from bolna.agent_manager.task_manager import TaskManager
-from bolna.helpers import tts_clips, utils
+from bolna.helpers import utils
 from bolna.helpers import tts_response_cache as cache_module
+from bolna.helpers.tts_clips import ClipMemory
 from bolna.helpers.tts_response_cache import Capture, TtsResponseCache, decode_clip, encode_clip
 
 TEXT = "Sure, which day suits you for the test drive?"
 CHUNKS = [(b"\x7f" * 8000, "Sure, which day"), (b"\x7e" * 16000, " suits you for the test drive?")]
 
 
-def _forget():
-    cache_module._manifests.clear()
-    cache_module._loading.clear()
-    cache_module._recent_loads_fast.clear()
-    tts_clips._clips.clear()
-    tts_clips._clip_bytes = 0
+# The worker process the test runs in: every cache a test makes shares its clip memory.
+_process = SimpleNamespace(memory=None)
+
+
+def _new_process():
+    _process.memory = ClipMemory()
 
 
 @pytest.fixture(autouse=True)
-def fresh_pod_state():
-    _forget()
-    yield
-    _forget()
+def fresh_process():
+    _new_process()
 
 
 def _cache(plays=20, min_plays=20):
     return TtsResponseCache(
-        scope="org-1", min_plays=min_plays, max_age_days=30, record_play=AsyncMock(return_value=plays)
+        scope="org-1",
+        min_plays=min_plays,
+        max_age_days=30,
+        record_play=AsyncMock(return_value=plays),
+        memory=_process.memory,
     )
 
 
@@ -83,7 +86,7 @@ async def test_line_is_stored_once_it_reaches_min_plays():
     assert client.put_object.await_args.kwargs["Key"] == key
     assert client.put_object.await_args.kwargs["IfNoneMatch"] == "*", "only the first take of a line is stored"
     assert at.has(key, prefix)
-    assert cache_module._manifests[prefix].keys[key] == '"take1"'
+    assert _process.memory.manifests[prefix].keys[key] == '"take1"'
     assert await at.fetch(key, prefix) == ("mulaw", CHUNKS)
 
     await _store(_cache(plays=21), client)
@@ -94,8 +97,8 @@ async def test_line_is_stored_once_it_reaches_min_plays():
 async def test_a_line_another_process_stored_first_keeps_that_take():
     cache = _cache(plays=20)
     prefix, key = await _store(cache, _s3("PreconditionFailed"))
-    assert cache_module._manifests[prefix].keys[key] == '"abc"'
-    assert tts_clips.recall_clip(key) is None, "its own take would play alongside the stored one"
+    assert _process.memory.manifests[prefix].keys[key] == '"abc"'
+    assert _process.memory.recall(key) is None, "its own take would play alongside the stored one"
 
 
 @pytest.mark.asyncio
@@ -103,7 +106,7 @@ async def test_a_line_still_being_stored_by_another_process_is_left_to_it():
     cache = _cache(plays=20)
     prefix, key = await _store(cache, _s3("ConditionalRequestConflict"))
     assert not cache.has(key, prefix), "the next listing or play settles which take landed"
-    assert tts_clips.recall_clip(key) is None
+    assert _process.memory.recall(key) is None
 
 
 @pytest.mark.asyncio
@@ -112,17 +115,17 @@ async def test_an_expired_take_is_replaced_only_while_it_is_still_stored():
     client = _s3("PreconditionFailed", None, modified=expired)
     cache = _cache(plays=20)
     key = cache.object_key(cache.prefix("voice", "mulaw"), TEXT)
-    tts_clips.remember_clip(key, encode_clip("mulaw", CHUNKS[:1]))
+    _process.memory.remember(key, encode_clip("mulaw", CHUNKS[:1]))
     prefix, key = await _store(cache, client)
     assert client.put_object.await_args.kwargs["IfMatch"] == '"abc"'
     assert await cache.fetch(key, prefix) == ("mulaw", CHUNKS), "the process that relearned the line plays its new take"
 
-    _forget()
+    _new_process()
     beaten = _s3("PreconditionFailed", "PreconditionFailed", modified=expired)
     cache = _cache(plays=20)
     prefix, key = await _store(cache, beaten)
     assert beaten.put_object.await_count == 2
-    assert tts_clips.recall_clip(key) is None, "another process replaced it first"
+    assert _process.memory.recall(key) is None, "another process replaced it first"
     assert not cache.has(key, prefix), "the next listing records the take that replaced it"
 
 
@@ -135,9 +138,9 @@ async def test_listing_drops_held_takes_that_were_replaced_or_expired():
     )
     now, day_ago = time.time(), time.time() - 86400
     held = {kept: '"a"', replaced: '"b"', expired: '"c"', overwritten: '"d"'}
-    cache_module._manifests[prefix] = cache_module.Manifest(keys=dict(held))
+    _process.memory.manifests[prefix] = cache_module.Manifest(keys=dict(held))
     for key in held:
-        tts_clips.remember_clip(key, encode_clip("mulaw", CHUNKS))
+        _process.memory.remember(key, encode_clip("mulaw", CHUNKS))
     listing = [
         (kept, day_ago, '"a"'),
         (replaced, now, '"b2"'),
@@ -146,12 +149,12 @@ async def test_listing_drops_held_takes_that_were_replaced_or_expired():
         (overwritten, day_ago, '"d2"'),
     ]
     with patch.object(cache_module, "list_s3_objects", AsyncMock(return_value=listing)):
-        await cache._load_manifest(prefix, cache_module._manifests[prefix])
+        await cache._load_manifest(prefix, _process.memory.manifests[prefix])
 
-    assert tts_clips.recall_clip(kept) is not None
-    assert tts_clips.recall_clip(replaced) is None, "another process relearned the line"
-    assert tts_clips.recall_clip(overwritten) is None
-    assert tts_clips.recall_clip(expired) is None
+    assert _process.memory.recall(kept) is not None
+    assert _process.memory.recall(replaced) is None, "another process relearned the line"
+    assert _process.memory.recall(overwritten) is None
+    assert _process.memory.recall(expired) is None
     assert cache.has(replaced, prefix) and cache.has(overwritten, prefix) and not cache.has(expired, prefix)
 
 
@@ -160,7 +163,7 @@ async def test_failed_store_is_not_recorded_and_a_later_play_retries():
     cache = _cache(plays=20)
     prefix, key = await _store(cache, _s3("AccessDenied"))
     assert not cache.has(key, prefix)
-    assert tts_clips.recall_clip(key) is None
+    assert _process.memory.recall(key) is None
 
     cache.record_play.return_value = 21
     client = _s3(None)
@@ -212,14 +215,14 @@ async def test_a_reported_finish_still_needs_a_plausible_length():
 @pytest.mark.parametrize("blob", [b"\x00\x00\x01\x00garbage", encode_clip("mulaw", [])])
 async def test_unreadable_clip_reads_as_missing(blob):
     cache = _cache()
-    tts_clips.remember_clip("key", blob)
+    _process.memory.remember("key", blob)
     assert await cache.fetch("key", "prefix") is None
 
 
 def _listed(cache, version='"a"'):
     prefix = cache.prefix("voice", "mulaw")
     key = cache.object_key(prefix, TEXT)
-    cache_module._manifests[prefix] = cache_module.Manifest(keys={key: version})
+    _process.memory.manifests[prefix] = cache_module.Manifest(keys={key: version})
     return prefix, key
 
 
@@ -234,7 +237,7 @@ def _read_taking(seconds, on_read=None):
 
 
 async def _loads_settle():
-    await asyncio.gather(*(load for load, _ in cache_module._loading.values()))
+    await asyncio.gather(*(load for load, _ in _process.memory._loads.values()))
 
 
 @pytest.mark.asyncio
@@ -279,25 +282,25 @@ async def test_a_reply_abandoned_mid_wait_leaves_the_shared_read_running():
 async def test_slow_recent_loads_skip_the_wait():
     cache = _cache()
     prefix, key = _listed(cache)
-    cache_module._recent_loads_fast.extend([False] * 2)
+    _process.memory.recent_loads_fast.extend([False] * 2)
     cache._read = _read_taking(0.05)
 
     started = time.perf_counter()
     assert await cache.fetch(key, prefix) is None
     assert time.perf_counter() - started < 0.02, "the reply went live without waiting"
     await _loads_settle()
-    assert tts_clips.recall_clip(key) is not None, "the clip still loads for the next play"
+    assert _process.memory.recall(key) is not None, "the clip still loads for the next play"
 
 
 @pytest.mark.asyncio
 async def test_a_stalled_read_counts_as_slow_and_holds_no_later_reply():
     cache = _cache()
     prefix, key = _listed(cache)
-    cache_module._recent_loads_fast.extend([True] * 10)
+    _process.memory.recent_loads_fast.extend([True] * 10)
     cache._read = _read_taking(cache_module.MISS_WAIT_S * 3)
 
     assert await cache.fetch(key, prefix) is None
-    assert cache_module._recent_loads_fast[-1] is False, "counted slow before the read ends"
+    assert _process.memory.recent_loads_fast[-1] is False, "counted slow before the read ends"
     started = time.perf_counter()
     assert await cache.fetch(key, prefix) is None
     assert time.perf_counter() - started < 0.02, "a later reply does not wait on the stalled read"
@@ -311,31 +314,31 @@ async def test_a_take_replaced_while_it_loads_is_not_kept():
     prefix, key = _listed(cache)
 
     def replaced(object_key):
-        cache_module._manifests[prefix].keys[object_key] = '"b"'
+        _process.memory.manifests[prefix].keys[object_key] = '"b"'
 
     cache._read = _read_taking(0.01, replaced)
 
     assert await cache.fetch(key, prefix) is None
-    assert tts_clips.recall_clip(key) is None, "the next play loads the take now listed"
+    assert _process.memory.recall(key) is None, "the next play loads the take now listed"
 
 
 @pytest.mark.asyncio
 async def test_a_take_stored_while_the_listing_is_in_flight_is_kept():
     cache = _cache()
     prefix = cache.prefix("voice", "mulaw")
-    manifest = cache_module._manifests[prefix] = cache_module.Manifest(keys={})
+    manifest = _process.memory.manifests[prefix] = cache_module.Manifest(keys={})
     key = f"{prefix}new.clip"
 
     async def listing_that_misses_the_write(bucket, listed_prefix):
         manifest.keys[key] = '"a"'
-        tts_clips.remember_clip(key, encode_clip("mulaw", CHUNKS))
+        _process.memory.remember(key, encode_clip("mulaw", CHUNKS))
         return []
 
     with patch.object(cache_module, "list_s3_objects", listing_that_misses_the_write):
         await cache._load_manifest(prefix, manifest)
 
     assert manifest.keys == {key: '"a"'}
-    assert tts_clips.recall_clip(key) is not None
+    assert _process.memory.recall(key) is not None
 
 
 @pytest.mark.asyncio
@@ -346,7 +349,7 @@ async def test_manifest_drops_clips_older_than_max_age():
     listing = [(fresh, time.time() - 86400, '"a"'), (stale, time.time() - 31 * 86400, '"b"')]
     with patch.object(cache_module, "list_s3_objects", AsyncMock(return_value=listing)):
         cache.warm(prefix)
-        await cache_module._manifests[prefix].loading
+        await _process.memory.manifests[prefix].loading
     assert cache.has(fresh, prefix)
     assert not cache.has(stale, prefix)
 
@@ -358,15 +361,16 @@ async def test_failed_listing_waits_out_the_refresh_interval():
     listing = AsyncMock(side_effect=OSError("denied"))
     with patch.object(cache_module, "list_s3_objects", listing):
         cache.warm(prefix)
-        await cache_module._manifests[prefix].loading
+        await _process.memory.manifests[prefix].loading
         cache.warm(prefix)
-        await cache_module._manifests[prefix].loading
+        await _process.memory.manifests[prefix].loading
     listing.assert_awaited_once()
 
 
 def _tm(cache):
     tm = TaskManager.__new__(TaskManager)
     tm.tts_response_cache = cache
+    tm.clip_memory = cache.memory
     tm._response_captures = {}
     tm._synth_pushed_sequences = set()
     tm._replayed_reply_keys = set()
@@ -396,8 +400,8 @@ def _reply_meta(sequence_id=3, **extra):
 def _stored(cache):
     prefix = cache.prefix("voice", "mulaw")
     key = cache.object_key(prefix, TEXT)
-    cache_module._manifests[prefix] = cache_module.Manifest(keys={key: '"stored"'}, loaded_at=time.time())
-    tts_clips.remember_clip(key, encode_clip("mulaw", CHUNKS))
+    _process.memory.manifests[prefix] = cache_module.Manifest(keys={key: '"stored"'}, loaded_at=time.time())
+    _process.memory.remember(key, encode_clip("mulaw", CHUNKS))
     return key
 
 
@@ -420,7 +424,7 @@ async def test_stored_reply_replays_its_chunks_then_ends_the_turn():
 async def test_unreadable_stored_reply_goes_live():
     cache = _cache()
     key = _stored(cache)
-    tts_clips._clips[key] = b"\x00\x00\x01\x00garbage"
+    _process.memory.remember(key, b"\x00\x00\x01\x00garbage")
     tm = _tm(cache)
     assert not await tm._TaskManager__replay_cached_reply(TEXT, _reply_meta())
     tm._TaskManager__enqueue_synthesized.assert_not_called()

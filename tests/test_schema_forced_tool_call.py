@@ -136,7 +136,7 @@ async def test_a_forced_function_comes_back_as_a_tool_call_with_its_filler():
     chunks = await forced_turn(bolna_llm(Backend(constrained_reply('{"user_id": "u-42"}')), api_tools=API_TOOLS))
 
     calls = [c.data for c in chunks if isinstance(c.data, FunctionCallPayload)]
-    assert [(p.called_fun, p.user_id) for p in calls] == [(FETCH, "u-42")]
+    assert [(p.called_fun, p.arguments["user_id"]) for p in calls] == [(FETCH, "u-42")]
     assert [c.data for c in chunks if c.function_name == FETCH and isinstance(c.data, str)] == [FILLER]
     assert not "".join(c.data for c in chunks if isinstance(c.data, str) and not c.function_name).strip()
 
@@ -244,4 +244,4 @@ async def test_a_call_the_server_streams_natively_passes_through_untouched():
     chunks = await forced_turn(bolna_llm(backend, api_tools=API_TOOLS))
 
     calls = [c.data for c in chunks if isinstance(c.data, FunctionCallPayload)]
-    assert [(p.called_fun, p.user_id) for p in calls] == [(FETCH, "u-7")]
+    assert [(p.called_fun, p.arguments["user_id"]) for p in calls] == [(FETCH, "u-7")]

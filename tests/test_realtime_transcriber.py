@@ -373,6 +373,13 @@ def test_an_agent_config_cannot_choose_the_endpoint(monkeypatch):
     assert t.url == "wss://asr.example/nemotron-asr-hi"
 
 
+def test_a_model_in_the_host_must_be_a_hostname_label(monkeypatch):
+    monkeypatch.setenv("REALTIME_TRANSCRIBER_URL", "wss://{model}.asr.example/v1/realtime")
+    assert _transcriber(model="nemotron-asr-hi").url == "wss://nemotron-asr-hi.asr.example/v1/realtime"
+    with pytest.raises(ValueError, match="model"):
+        _transcriber(model="other.example/")
+
+
 def test_the_caller_stopped_when_the_speech_ended_not_when_its_frame_was_sent():
     t = _transcriber()
     t.record_audio_frame(0.2, 1_000_000.0)  # audio 0.0-0.2 s, sent at t=1000 s

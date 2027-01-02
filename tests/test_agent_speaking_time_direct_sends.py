@@ -65,7 +65,6 @@ def speaking_task_manager(output_provider="plivo"):
     tm.conversation_start_init_ts = T0 * 1000
     tm.run_id = "run-1"
     tm.sampling_rate = 8000
-    tm.should_record = False
     tm.synthesizer_provider = "elevenlabs"
     tm.expressive_tags = False
     tm._synthesizer_turn_ended = True

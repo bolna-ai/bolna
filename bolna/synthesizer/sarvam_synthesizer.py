@@ -19,6 +19,7 @@ from bolna.helpers.utils import (
     create_ws_data_packet,
     get_synth_audio_format,
     resample,
+    url_part,
     wav_bytes_to_pcm,
 )
 from bolna.constants import (
@@ -79,7 +80,7 @@ class SarvamSynthesizer(StreamSynthesizer):
         self.flushed_sequences = deque()
         self.cut_turn_flush = None  # held so the task is not collected mid-send
         self.api_url = "https://api.sarvam.ai/text-to-speech"
-        self.ws_url = f"wss://api.sarvam.ai/text-to-speech/ws?model={model}&send_completion_event=true"
+        self.ws_url = f"wss://api.sarvam.ai/text-to-speech/ws?model={url_part(model)}&send_completion_event=true"
 
         self.language = language
         self.loudness = float(loudness)

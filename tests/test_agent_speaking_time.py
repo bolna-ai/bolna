@@ -78,7 +78,6 @@ def speaking_task_manager(clock, seconds_per_send=0.0):
     tm._synthesis_awaiting_first_audio = False
     tm.asked_if_user_is_still_there = False
     tm.sampling_rate = 8000
-    tm.should_record = False
     return tm
 
 

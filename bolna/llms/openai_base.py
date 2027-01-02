@@ -1,28 +1,125 @@
-import copy
 import json
 import re
 from typing import Optional
 
 from openai import BadRequestError, APIError
 
-from bolna.constants import IS_USER_ONLINE_MESSAGE, ROUTING_REASONING_ALLOWANCE, is_reasoning_model
+from bolna.constants import (
+    END_CALL_FUNCTION_PREFIX,
+    IS_USER_ONLINE_MESSAGE,
+    ROUTING_REASONING_ALLOWANCE,
+    is_reasoning_model,
+)
 from bolna.enums import ChatRole, ReasoningEffort, ResponseStreamEvent, ResponseItemType, LogComponent, LogDirection
 from bolna.helpers.utils import (
     convert_to_request_log,
     compute_function_pre_call_message,
     now_ms,
-    SERVER_OWNED_CALL_IDENTIFIERS,
 )
 from .first_chunk_deadline import responses_event_has_output
 from .llm import BaseLLM
 from .message_models import MessageFormatAdapter, strip_internal_keys
 from .routing_stream import read_routing_stream, responses_as_chat_chunks
 from .schema_forced_tool_call import force_tools_by_schema
+from .tool_call_accumulator import words_after_tool_call
 from .types import APIParams, LLMStreamChunk, LatencyData, FunctionCallPayload
-from bolna.helpers.function_calling_helpers import record_unresolved_tool_call, redacted_url, resolve_tool_name
+from bolna.helpers.function_calling_helpers import (
+    dispatchable_tool_names,
+    record_unresolved_tool_call,
+    redacted_url,
+    resolve_tool_name,
+    strip_server_owned_ids,
+)
 from bolna.helpers.logger_config import configure_logger
 
 logger = configure_logger(__name__)
+
+_NARRATED_PREFIX = "functions."
+# Where reading a narrated call's name has got to: no prefix read, the prefix read, in the name, in the whitespace
+# after the name.
+_NO_PREFIX, _NAME_DUE, _IN_NAME, _AFTER_NAME = range(4)
+
+
+class NarratedCallEnd:
+    """Where a narrated tool call closes, functions.x(...) or a leading {...}, reading a streamed reply once."""
+
+    def __init__(self):
+        self._read = 0
+        # How much of the prefix the reply's last characters spell.
+        self._spelled = 0
+        self._stage = _NO_PREFIX
+        self._named = False
+        self._only_whitespace = True
+        self._counting = False
+        self._depth = 0
+        self._in_string = self._escaped = False
+
+    def feed(self, piece):
+        """Index in the whole reply just past the call's closing bracket, or -1 while the call is still open."""
+        start = 0
+        if not self._named:
+            bracket = self._opening_bracket(piece)
+            if bracket != -1:
+                # A named call outranks a leading object, so the count starts over at its bracket.
+                start = bracket
+                self._named = self._counting = True
+                self._depth, self._in_string, self._escaped = 0, False, False
+            elif self._only_whitespace and (ink := piece.lstrip()):
+                self._only_whitespace = False
+                if ink[0] == "{":
+                    start = len(piece) - len(ink)
+                    self._counting = True
+        end = self._count(piece, start) if self._counting else -1
+        self._read += len(piece)
+        return end
+
+    def _opening_bracket(self, piece):
+        """Index in the piece of the bracket that follows functions.x and any whitespace, or -1."""
+        spelled, stage = self._spelled, self._stage
+        bracket = -1
+        for i, char in enumerate(piece):
+            if stage >= _IN_NAME and char in "({":
+                bracket = i
+                break
+            if stage in (_NAME_DUE, _IN_NAME) and (char == "_" or char.isalnum()):
+                stage = _IN_NAME
+            elif stage >= _IN_NAME and char.isspace():
+                stage = _AFTER_NAME
+            else:
+                stage = _NO_PREFIX
+            spelled = spelled + 1 if char == _NARRATED_PREFIX[spelled] else int(char == _NARRATED_PREFIX[0])
+            if spelled == len(_NARRATED_PREFIX):
+                spelled, stage = 0, _NAME_DUE
+        self._spelled, self._stage = spelled, stage
+        return bracket
+
+    def _count(self, piece, start):
+        """Brackets inside double-quoted strings are not counted."""
+        depth, in_string, escaped = self._depth, self._in_string, self._escaped
+        end = -1
+        for i in range(start, len(piece)):
+            char = piece[i]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif char in "({":
+                depth += 1
+            elif char in ")}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    if end < len(piece) and piece[end] == ";":
+                        end += 1
+                    end += self._read
+                    break
+        self._depth, self._in_string, self._escaped = depth, in_string, escaped
+        return end
 
 
 def _clean_rescue_answer(answer: str) -> str | None:
@@ -31,23 +128,21 @@ def _clean_rescue_answer(answer: str) -> str | None:
     return cleaned if cleaned else None
 
 
-def _strip_server_injected_params(tools):
-    """Drop server-owned ids (call_sid/stream_sid) from each tool schema so the model can't echo them."""
-    cleaned = []
-    for tool in tools:
-        params = tool.get("function", {}).get("parameters")
-        props = params.get("properties") if isinstance(params, dict) else None
-        if not props or not any(k in props for k in SERVER_OWNED_CALL_IDENTIFIERS):
-            cleaned.append(tool)
-            continue
-        tool = copy.deepcopy(tool)
-        params = tool["function"]["parameters"]
-        for key in SERVER_OWNED_CALL_IDENTIFIERS:
-            params["properties"].pop(key, None)
-            if isinstance(params.get("required"), list) and key in params["required"]:
-                params["required"].remove(key)
-        cleaned.append(tool)
-    return cleaned
+# end_call written into the reply instead of called: its name in any form, or its reason argument as a JSON key.
+_END_CALL_NAME_AS_TEXT = re.compile(
+    rf"(?:[\[(`][^\[\]()`\n]{{0,40}}?)?(?:\bdef\s+)?(?:\bfunctions\.|(?<![\w.]))(?:{END_CALL_FUNCTION_PREFIX}|endCall)(?!\w)"
+)
+_END_CALL_AS_TEXT = re.compile(rf'{_END_CALL_NAME_AS_TEXT.pattern}|[{{`]?\s*"reason"\s*:')
+
+
+def _written_end_call(offered):
+    """How end_call reads when written as text: a bare "reason" key is end_call's only if no other tool takes one."""
+    for tool in offered:
+        function = tool.get("function") or {}
+        properties = (function.get("parameters") or {}).get("properties") or {}
+        if function.get("name") != END_CALL_FUNCTION_PREFIX and "reason" in properties:
+            return _END_CALL_NAME_AS_TEXT
+    return _END_CALL_AS_TEXT
 
 
 def _new_items_start(messages):
@@ -92,6 +187,9 @@ class OpenAICompatibleLLM(BaseLLM):
     # Set by subclasses whose router thinks on the Responses API (routes_thinking_on_responses).
     _routes_on_responses = False
 
+    # Set by subclasses whose provider traces a routing request by another id header (AzureLLM).
+    _client_request_id_headers = ("X-Client-Request-Id",)
+
     # The system prompt the Responses chain was built on; None until a request records one.
     _chain_system_prompt = None
 
@@ -112,9 +210,9 @@ class OpenAICompatibleLLM(BaseLLM):
     @staticmethod
     def _find_tool_call_end(text):
         """Return the index after the closing brace/paren of a text tool call
-        (functions.x(...) or a bare {...} object), or -1 if incomplete. Brackets inside
-        double-quoted strings are not counted."""
-        m = re.search(r"functions\.\w+\s*[({]", text)
+        (functions.x(...), a leading name(...) or name{...}, or a bare {...} object), or -1 if
+        incomplete. Brackets inside double-quoted strings are not counted."""
+        m = re.search(r"functions\.\w+\s*[({]", text) or re.match(r"[\s`\[(]*\w+\s*[({]", text)
         if m:
             start = m.end() - 1
         elif text.lstrip().startswith("{"):
@@ -139,7 +237,7 @@ class OpenAICompatibleLLM(BaseLLM):
                 depth -= 1
                 if depth == 0:
                     end = i + 1
-                    if end < len(text) and text[end] == ";":
+                    while end < len(text) and text[end] in ";]`":
                         end += 1
                     return end
         return -1
@@ -267,6 +365,10 @@ class OpenAICompatibleLLM(BaseLLM):
         if isinstance(offered, str):
             offered = json.loads(offered)
 
+        if re.search(r"\bdef\s+\w+\s*\(", text):
+            logger.warning(f"Text tool call rescue: a tool definition was written out, dropping: {text[:60]!r}")
+            return None
+
         parsed = self._parse_text_tool_call(text)
         forced = None if parsed else self._parse_forced_arguments(text, model_args.get("tool_choice"))
         if parsed or forced:
@@ -277,6 +379,8 @@ class OpenAICompatibleLLM(BaseLLM):
             # or a mangled wrapper. Recover by matching any offered tool name; fire only if it needs
             # no model args (the required-args gate below).
             func_name = self._find_offered_tool_name(text, offered)
+            if not func_name and _written_end_call(offered).search(text):
+                func_name = END_CALL_FUNCTION_PREFIX
             if not func_name:
                 return None
             args_str, args_recovered = "{}", True
@@ -290,6 +394,12 @@ class OpenAICompatibleLLM(BaseLLM):
         if tool_spec is None:
             logger.warning(f"Text tool call rescue: '{func_name}' not offered this turn, falling back to TTS")
             return None
+
+        # end_call needs only its reason; hanging up beats leaving a goodbye with an open call.
+        if func_name == END_CALL_FUNCTION_PREFIX and '"reason"' not in args_str:
+            reason = re.search(r"reason\W{1,8}(\w+)", text)
+            args_str = json.dumps({"reason": reason.group(1) if reason else "written_as_text"})
+            args_recovered = False
 
         if args_recovered and (tool_spec["function"].get("parameters") or {}).get("required"):
             logger.warning(f"Text tool call rescue: '{func_name}' recovered by name but needs model args, dropping")
@@ -338,14 +448,67 @@ class OpenAICompatibleLLM(BaseLLM):
                     return LLMStreamChunk(
                         data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True
                     )
-            for k, v in parsed_args.items():
-                setattr(api_call_payload, k, v)
+            api_call_payload.arguments = dict(parsed_args)
             logger.info(f"Text tool call rescue succeeded: {func_name}")
         except Exception as e:
             logger.error(f"Text tool call rescue: failed to apply args for {func_name}: {e}")
             api_call_payload.resp = None
 
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
+
+    async def _hold_written_end_call(self, chunks, tools, synthesize, meta_info):
+        """Pass a turn's chunks on, keeping an end_call the model wrote into its words out of speech, and run it.
+
+        Words from a written end_call on are held to the end of the turn, where end_call runs with the reason they
+        give, unless the stream made a tool call itself. The task manager stops reading at a call, so the words
+        passed on are ended with end_of_stream first, and only those words go into the turn's history."""
+        offered = self._parse_tools(tools)
+        if not any((t.get("function") or {}).get("name") == END_CALL_FUNCTION_PREFIX for t in offered):
+            async for chunk in chunks:
+                yield chunk
+            return
+        written = _written_end_call(offered)
+        spoken, held, turn_open, last, called = "", None, False, None, False
+        async for chunk in chunks:
+            if chunk.is_function_call and not called:
+                if turn_open:
+                    yield LLMStreamChunk(data="", end_of_stream=True, latency=chunk.latency)
+                if synthesize and (held is not None or str(chunk.data.tool_call_id or "").startswith("rescued_")):
+                    chunk.data.textual_response = _clean_rescue_answer(spoken)
+                held, called = None, True
+            if called or chunk.function_name or not isinstance(chunk.data, str):
+                yield chunk
+                continue
+            last, text = chunk, chunk.data
+            if held is None and (m := written.search(text)):
+                held, text = text[m.start() :], text[: m.start()]
+            elif held is not None:
+                held, text = f"{held} {text}", ""
+            spoken = f"{spoken} {text}" if text else spoken
+            if held is None:
+                turn_open = (turn_open or bool(text)) and not chunk.end_of_stream
+                yield chunk
+            elif text and synthesize:
+                turn_open = True
+                yield chunk.model_copy(update={"data": text, "end_of_stream": False})
+        if held is None:
+            return
+        end = self._find_tool_call_end(held)
+        call, after = (held, "") if end == -1 else (held[:end], held[end:])
+        if m := written.search(after):
+            after = after[: m.start()]
+        rescue = self._try_rescue_text_tool_call(call, {"tools": offered}, meta_info, f"{spoken} {after}", last.latency)
+        if rescue is None:
+            logger.warning(f"Written end_call could not run, dropping it: {call[:80]!r}")
+            yield last.model_copy(update={"data": "" if synthesize else spoken.strip(), "end_of_stream": True})
+            return
+        if synthesize:
+            yield LLMStreamChunk(data=after, end_of_stream=True, latency=last.latency)
+        if self.use_responses_api:
+            # The stored response never made this call, so the next request cannot chain from it.
+            self.invalidate_response_chain()
+        usage = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "reasoning_content")
+        yield rescue.model_copy(update={field: getattr(last, field) for field in usage})
 
     def _init_first_chunk_deadline(self):
         """Reasoning models think before their first chunk, so they never get the deadline."""
@@ -452,13 +615,15 @@ class OpenAICompatibleLLM(BaseLLM):
             return []
         src = tools if tools is not None else self.tools
         parsed = json.loads(src) if isinstance(src, str) else src
-        return _strip_server_injected_params(parsed)
+        return strip_server_owned_ids(parsed)
 
     async def _route_completion(self, model_args):
         """Issue the routing completion. Returns (completion, overflowed). Azure overrides for PTU overflow."""
         return await self.async_client.chat.completions.create(**model_args), False
 
     async def route(self, messages, tools, tool_choice="required", meta_info=None):
+        # Sent so the provider can trace a routing call that never answered; the graph agent logs the same id.
+        client_request_id = (meta_info or {}).get("client_request_id")
         # Same SSRF guard the streaming path runs before reaching a customer base_url.
         guard = getattr(self, "_ensure_base_url_allowed", None)
         if guard:
@@ -473,6 +638,8 @@ class OpenAICompatibleLLM(BaseLLM):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if client_request_id:
+            model_args["extra_headers"] = dict.fromkeys(self._client_request_id_headers, client_request_id)
         if self._routes_on_responses and model_args.get("reasoning_effort") not in (None, ReasoningEffort.NONE.value):
             return await read_routing_stream(await self._route_responses(model_args), parsed_tools)
         if "reasoning_effort" in model_args:  # gpt-5 family fixes temperature, so leave it unset
@@ -497,6 +664,7 @@ class OpenAICompatibleLLM(BaseLLM):
             "reasoning": {"effort": model_args["reasoning_effort"]},
             "store": False,
             "stream": True,
+            "extra_headers": model_args.get("extra_headers"),
         }
         if model_args.get("service_tier"):
             create_kwargs["service_tier"] = model_args["service_tier"]
@@ -542,7 +710,7 @@ class OpenAICompatibleLLM(BaseLLM):
         call_id = func_call_ids[first_item_id]
         arguments_str = func_call_args[first_item_id]
 
-        if func_name not in self.api_params:
+        if func_name not in dispatchable_tool_names(responses_tools, self.api_params):
             record_unresolved_tool_call(func_name, meta_info, self.model)
             return None
 
@@ -576,29 +744,25 @@ class OpenAICompatibleLLM(BaseLLM):
             textual_response=answer.strip() if received_textual else None,
         )
 
-        tool_spec = next((t for t in responses_tools if t["name"] == func_name), None)
-        if tool_spec:
-            try:
-                parsed_args = json.loads(arguments_str)
-                required_keys = tool_spec.get("parameters", {}).get("required", [])
-                if tool_spec.get("parameters") is not None and all(k in parsed_args for k in required_keys):
-                    convert_to_request_log(
-                        arguments_str,
-                        meta_info,
-                        self.request_log_model,
-                        LogComponent.LLM,
-                        direction=LogDirection.RESPONSE,
-                        is_cached=False,
-                        run_id=self.run_id,
-                    )
-                    for k, v in parsed_args.items():
-                        setattr(api_call_payload, k, v)
-                else:
-                    api_call_payload.resp = None
-            except (json.JSONDecodeError, KeyError) as e:
-                logger.error(f"Error parsing function arguments: {e}")
+        tool_spec = next(t for t in responses_tools if resolve_tool_name(t["name"], self.api_params) == func_name)
+        try:
+            parsed_args = json.loads(arguments_str)
+            required_keys = tool_spec.get("parameters", {}).get("required", [])
+            if tool_spec.get("parameters") is not None and all(k in parsed_args for k in required_keys):
+                convert_to_request_log(
+                    arguments_str,
+                    meta_info,
+                    self.request_log_model,
+                    LogComponent.LLM,
+                    direction=LogDirection.RESPONSE,
+                    is_cached=False,
+                    run_id=self.run_id,
+                )
+                api_call_payload.arguments = dict(parsed_args)
+            else:
                 api_call_payload.resp = None
-        else:
+        except (json.JSONDecodeError, KeyError) as e:
+            logger.error(f"Error parsing function arguments: {e}")
             api_call_payload.resp = None
 
         return LLMStreamChunk(data=api_call_payload, end_of_stream=False, latency=latency_data, is_function_call=True)
@@ -682,6 +846,9 @@ class OpenAICompatibleLLM(BaseLLM):
         func_call_ids = {}
         gave_pre_call_msg = False
         received_textual = False
+        spoke_before_call = False
+        filler_given = False
+        sent_after_call = False
         reasoning_summary_parts = []
 
         start_time = started_at if started_at is not None else now_ms()
@@ -777,6 +944,7 @@ class OpenAICompatibleLLM(BaseLLM):
                 buffer += event.delta
                 if synthesize and len(buffer) >= self.buffer_size:
                     split = buffer.rsplit(" ", 1)
+                    sent_after_call = sent_after_call or bool(func_call_args and split[0].strip())
                     yield LLMStreamChunk(data=split[0], end_of_stream=False, latency=latency_data)
                     buffer = split[1] if len(split) > 1 else ""
 
@@ -784,19 +952,22 @@ class OpenAICompatibleLLM(BaseLLM):
                 item = event.item
                 if item.type == ResponseItemType.FUNCTION_CALL:
                     if buffer:
+                        sent_after_call = sent_after_call or bool(func_call_args and buffer.strip())
                         yield LLMStreamChunk(data=buffer, end_of_stream=True, latency=latency_data)
                         buffer = ""
+                    if not func_call_args:
+                        spoke_before_call = bool(answer.strip())
                     func_call_args[item.id] = ""
                     func_name = resolve_tool_name(item.name, self.api_params)
                     func_call_names[item.id] = func_name
                     func_call_ids[item.id] = item.call_id
 
-                    # An unconfigured tool is dropped later, so a filler would promise a reply that never comes.
+                    # A tool not offered this turn is dropped later, so a filler would promise a reply that never comes.
                     if (
                         not gave_pre_call_msg
                         and not received_textual
                         and self.trigger_function_call
-                        and func_name in self.api_params
+                        and func_name in dispatchable_tool_names(responses_tools, self.api_params)
                     ):
                         gave_pre_call_msg = True
                         func_params = self.api_params.get(func_name)
@@ -808,6 +979,7 @@ class OpenAICompatibleLLM(BaseLLM):
                         pre_msg = compute_function_pre_call_message(
                             active_language, func_name, api_tool_pre_call_message
                         )
+                        filler_given = pre_msg is not None
                         if pre_msg:
                             yield LLMStreamChunk(
                                 data=pre_msg,
@@ -867,6 +1039,12 @@ class OpenAICompatibleLLM(BaseLLM):
             latency_data,
         )
         if fc_chunk:
+            words = (
+                words_after_tool_call(buffer, spoke_before_call, filler_given, sent_after_call) if synthesize else None
+            )
+            if words:
+                yield LLMStreamChunk(data=words, end_of_stream=True, latency=latency_data)
+                buffer = ""
             if response_usage:
                 fc_chunk.input_tokens = getattr(response_usage, "input_tokens", None)
                 fc_chunk.output_tokens = getattr(response_usage, "output_tokens", None)

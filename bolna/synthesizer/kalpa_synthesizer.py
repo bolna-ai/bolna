@@ -42,7 +42,7 @@ from websockets.exceptions import InvalidHandshake
 from .stream_synthesizer import StreamSynthesizer
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.ssl_context import get_ssl_context
-from bolna.helpers.utils import StreamingPcmResampler, audio_to_mulaw8k, pcm_to_ulaw, resample
+from bolna.helpers.utils import StreamingPcmResampler, audio_to_mulaw8k, pcm_to_ulaw, resample, url_part
 from bolna.memory.cache.inmemory_scalar_cache import InmemoryScalarCache
 
 logger = configure_logger(__name__)
@@ -91,12 +91,12 @@ PERMANENT_INIT_ERRORS = ACCOUNT_ERRORS | {"invalid_request", "not_found"}
 
 AUDIO_QUALITIES = {"low", "medium", "high"}
 
-# Voice display names resolve to catalog ids once per process, not once per call: the task
-# manager builds a fresh synthesizer for every call, and the GET /v1/voices round trip sits
-# on the connect path. The catalog is global (never key-scoped), so (host, model, name) is the
-# whole key; failures are never cached, so a typo keeps failing loudly and a voice added to
-# the catalog later is picked up without a restart.
-_VOICE_IDS = {}  # (host, model, lowercased display name) -> voice id
+# Voice display names resolve to catalog ids once per process and API key, not once per call:
+# the task manager builds a fresh synthesizer for every call, and the GET /v1/voices round trip
+# sits on the connect path. An entry answers only for the key that resolved it. Failures are
+# never cached, so a typo keeps failing loudly and a voice added to the catalog later is picked
+# up without a restart.
+_VOICE_IDS = {}  # (host, API key, model, lowercased display name) -> voice id
 
 
 def _retry_delay(retry_after, attempt):
@@ -335,7 +335,7 @@ class KalpaSynthesizer(StreamSynthesizer):
 
     async def _resolve_voice_id(self):
         """Return the opaque voice id, resolving a display name via GET /v1/voices?model=
-        once per process (see _VOICE_IDS).
+        once per process and API key (see _VOICE_IDS).
 
         Names match case-insensitively, on the full name ("Kiara (hindi)") or its base
         before the qualifier ("Kiara") — so agent configs don't have to carry UUIDs. With a
@@ -346,7 +346,7 @@ class KalpaSynthesizer(StreamSynthesizer):
             return self.voice_id
 
         wanted = self.voice.strip().lower()
-        cache_key = (self.kalpa_host, self.model, wanted)
+        cache_key = (self.kalpa_host, self.api_key, self.model, wanted)
         cached = _VOICE_IDS.get(cache_key)
         if cached:
             self.voice_id = cached
@@ -1070,7 +1070,7 @@ class KalpaSynthesizer(StreamSynthesizer):
         try:
             start_time = time.perf_counter()
             voice_id = await self._resolve_voice_id()
-            ws_url = f"wss://{self.kalpa_host}/v1/tts/{voice_id}/stream"
+            ws_url = f"wss://{self.kalpa_host}/v1/tts/{url_part(voice_id)}/stream"
             websocket_conn = await asyncio.wait_for(
                 websockets.connect(ws_url, ssl=get_ssl_context(ws_url)),
                 timeout=10.0,
@@ -1174,7 +1174,7 @@ class KalpaSynthesizer(StreamSynthesizer):
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        url = f"https://{self.kalpa_host}/v1/tts/{voice_id}"
+        url = f"https://{self.kalpa_host}/v1/tts/{url_part(voice_id)}"
         async with aiohttp.ClientSession() as session:
             for attempt in range(HTTP_RETRIES + 1):
                 async with session.post(url, headers=headers, json=payload) as response:

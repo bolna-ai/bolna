@@ -6,8 +6,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from bolna.agent_manager.task_manager import TaskManager
-from bolna.helpers import tts_clips
 from bolna.helpers.fallbacks import FallbackEntry
+from bolna.helpers.tts_clips import ClipMemory
 from bolna.helpers.utils import tts_voice_identity
 from bolna.synthesizer.elevenlabs_synthesizer import ElevenlabsSynthesizer, ElevenlabsV3Synthesizer
 from bolna.synthesizer.sarvam_synthesizer import SarvamSynthesizer
@@ -52,7 +52,6 @@ def test_stored_audio_is_keyed_apart_once_tags_are_on():
 def storage(monkeypatch):
     load = MagicMock()
     monkeypatch.setattr("bolna.agent_manager.task_manager.load_fixed_line_clip", load)
-    tts_clips._clips.clear()
     return load
 
 
@@ -62,6 +61,7 @@ async def test_a_fixed_line_with_tags_is_spoken_live_and_never_stored(storage):
     tm.assistant_id, tm.fixed_line_categories, tm.fixed_line_voices = "agent", {"agent_hangup"}, {None: "voice"}
     tm.tools["output"] = SimpleNamespace(get_provider=lambda: "plivo")
     tm.turn_based_conversation, tm.is_web_based_call = False, False
+    tm.clip_memory = ClipMemory()
     meta = {"message_category": "agent_hangup", "sequence_id": -1}
     assert await tm._TaskManager__play_fixed_line_clip("<<warm>> Thank you, goodbye.", meta) is False
     storage.assert_not_called()

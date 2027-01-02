@@ -32,6 +32,7 @@ from .transcriber import (
     SonioxTranscriber,
     GeminiTranscriber,
     RealtimeTranscriber,
+    ZoomScribeTranscriber,
 )
 from .input_handlers import (
     DefaultInputHandler,
@@ -55,6 +56,7 @@ from .llms import OpenAiLLM, LiteLLM, AzureLLM, GeminiLLM, BedrockLLM
 from .s2s import GeminiLiveS2S, OpenAIRealtimeS2S
 from .enums import TelephonyProvider, SynthesizerProvider, TranscriberProvider, LLMProvider, S2SProvider
 from .constants import ELEVENLABS_DIALOGUE_MODEL_PREFIXES
+from .helpers.utils import model_endpoint
 
 
 def elevenlabs_synthesizer(**kwargs):
@@ -71,8 +73,6 @@ def custom_synthesizer(**kwargs):
     endpoint = kwargs.pop("synthesizer_base_url", None)
     if not endpoint:
         raise ValueError("custom TTS needs synthesizer_base_url")
-    # An endpoint without auth still needs a key for the SDK; an explicit one keeps it off OPENAI_API_KEY.
-    kwargs["synthesizer_key"] = kwargs.get("synthesizer_key") or "none"
     return OPENAISynthesizer(endpoint=endpoint, **kwargs)
 
 
@@ -84,8 +84,8 @@ def bolna_synthesizer(**kwargs):
     model = kwargs.get("model") or ""
     if "{model}" in template and not model:
         raise ValueError("bolna TTS needs a model to pick its server")
-    endpoint = template.replace("{model}", model)
-    kwargs["synthesizer_key"] = os.getenv("SPEECH_SYNTHESIZER_KEY") or "none"
+    endpoint = model_endpoint(template, model)
+    kwargs["synthesizer_key"] = os.getenv("SPEECH_SYNTHESIZER_KEY")
     kwargs["voice"] = kwargs.pop("voice_id", None) or kwargs.get("voice")
     kwargs.pop("synthesizer_base_url", None)
     return OPENAISynthesizer(endpoint=endpoint, response_format="pcm", platform_endpoint=True, **kwargs)
@@ -125,6 +125,7 @@ SUPPORTED_TRANSCRIBER_PROVIDERS = {
     TranscriberProvider.SONIOX.value: SonioxTranscriber,
     TranscriberProvider.GEMINI.value: GeminiTranscriber,
     TranscriberProvider.BOLNA.value: RealtimeTranscriber,
+    TranscriberProvider.ZOOM_SCRIBE.value: ZoomScribeTranscriber,
 }
 
 # Backwards compatibility

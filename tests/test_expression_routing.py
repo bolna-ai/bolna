@@ -878,3 +878,67 @@ class TestVariableTypesThreading:
         with patch("bolna.helpers.expression_evaluator.logger") as mock_logger:
             agent._evaluate_deterministic_edges([self._age_edge()])
         assert mock_logger.warning.call_count == 1
+
+
+class TestRoutingArguments:
+    @staticmethod
+    def _agent():
+        agent = _make_agent(
+            {
+                "nodes": [
+                    {
+                        "id": "greeting",
+                        "prompt": "Greet.",
+                        "edges": [
+                            {
+                                "to_node_id": "booking",
+                                "condition": "user wants to book",
+                                "function_name": "go_to_booking",
+                                "parameters": {"slot": "string"},
+                            },
+                        ],
+                    },
+                    {"id": "booking", "prompt": "Book.", "edges": []},
+                ],
+            }
+        )
+        agent.context_data = {"recipient_data": {"name": "Asha"}}
+        return agent
+
+    async def test_only_declared_parameters_reach_the_call_variables(self):
+        agent = self._agent()
+        agent.routing_llm.route = AsyncMock(
+            return_value=_mock_routing_response(
+                "go_to_booking",
+                {
+                    "slot": "mon 9",
+                    "verified": True,
+                    "recipient_data": {"name": "someone else"},
+                    "reasoning": "wants to book",
+                    "confidence": 0.9,
+                },
+            )
+        )
+
+        next_node, params, *_ = await agent.decide_next_node_with_functions([{"role": "user", "content": "book"}])
+        agent._apply_extracted_params(params)
+
+        assert next_node == "booking"
+        assert params == {"slot": "mon 9"}
+        assert agent.context_data["recipient_data"] == {"name": "Asha"}
+        assert "verified" not in agent.context_data
+
+    async def test_edge_without_parameters_passes_none(self):
+        agent = self._agent()
+        agent.get_node_by_id("greeting")["edges"][0].pop("parameters")
+        agent._transition_tools_cache.clear()
+        agent.routing_llm.route = AsyncMock(
+            return_value=_mock_routing_response(
+                "go_to_booking", {"slot": "mon 9", "reasoning": "wants to book", "confidence": 0.9}
+            )
+        )
+
+        next_node, params, *_ = await agent.decide_next_node_with_functions([{"role": "user", "content": "book"}])
+
+        assert next_node == "booking"
+        assert params == {}

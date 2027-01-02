@@ -6,10 +6,12 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
+import httpx
 import pytest
 from aiohttp import web
 
 from bolna.constants import LANGUAGE_SWITCH_DECIDE_TIMEOUT_S
+from bolna.llms.http_client_pool import VendorResponse, _VendorReportingClient, set_vendor_response_listener
 from bolna.helpers.sarvam_prism_language_switcher import (
     CHAT_ENGLISH_FRAME,
     CHAT_LANGUAGE_QUESTION,
@@ -828,17 +830,24 @@ def _backup_llm(monkeypatch, usage=None):
 
 
 def _rate_limited():
-    return aiohttp.ClientResponseError(MagicMock(), (), status=429, message="Too Many Requests")
+    request = httpx.Request("POST", "https://api.sarvam.ai/v2/systemone")
+    return httpx.HTTPStatusError("Too Many Requests", request=request, response=httpx.Response(429, request=request))
 
 
-async def test_a_rate_limited_turn_is_answered_by_the_default_judge(monkeypatch):
+async def test_a_rate_limited_turn_is_answered_by_the_default_judge_and_reported(monkeypatch):
     switcher = _switcher(monkeypatch)
     llm = _backup_llm(monkeypatch)
-    switcher._post = AsyncMock(side_effect=_rate_limited())
-    with patch(f"{BASE}.LiteLLM", return_value=llm) as built, patch(REQUEST_LOG):
-        for _ in range(3):
-            assert (await switcher.decide("can you speak english", "", "hi"))["target_language"] == "en"
-    assert switcher._post.await_count == 3
+    switcher._http = _VendorReportingClient(transport=httpx.MockTransport(lambda request: httpx.Response(429)))
+    heard: list[VendorResponse] = []
+    set_vendor_response_listener(heard.append)
+    try:
+        with patch(f"{BASE}.LiteLLM", return_value=llm) as built, patch(REQUEST_LOG):
+            for _ in range(3):
+                assert (await switcher.decide("can you speak english", "", "hi"))["target_language"] == "en"
+    finally:
+        set_vendor_response_listener(None)
+    # Every turn still asked Prism: a rate limit never moves the call to the default judge.
+    assert heard == [VendorResponse("sarvam", "/v2/systemone", 429, True)] * 3
     assert built.call_count == 1 and built.call_args.kwargs["model"] == BACKUP_JUDGE
 
 
@@ -894,7 +903,6 @@ async def test_a_timed_out_prism_turn_is_still_decided_inside_the_decide_cap(mon
                 result = await asyncio.wait_for(switcher.decide("can you speak english", "", "hi"), timeout=1.0)
     finally:
         release.set()
-        await switcher.aclose()
         await runner.cleanup()
     assert result["target_language"] == "en"
     assert llm.generate.await_count == 1
@@ -934,13 +942,6 @@ async def test_usage_is_kept_per_model_when_the_default_judge_answers(monkeypatc
     assert switcher.models_used == [SARVAM_PRISM_MODEL, BACKUP_JUDGE]
 
 
-async def test_aclose_closes_the_http_session(monkeypatch):
-    switcher = _switcher(monkeypatch)
-    session = switcher._http()
-    await switcher.aclose()
-    assert session.closed
-
-
 def test_prism_judge_is_chosen_only_when_it_can_judge_the_call(monkeypatch):
     with patch("bolna.helpers.language_switcher.LiteLLM"):
         monkeypatch.setenv("SARVAM_API_KEY", "sv-test")
@@ -963,44 +964,36 @@ def test_prism_judge_is_chosen_only_when_it_can_judge_the_call(monkeypatch):
 
 
 class _Session:
-    """Stands in for the aiohttp session: records each POST and answers with `body`."""
-
-    closed = False
+    """Stands in for the shared HTTP client: records each POST and answers with `body`."""
 
     def __init__(self, body):
-        self.body, self.sent = body, []
+        self.body, self.sent, self.headers = body, [], None
 
-    def post(self, url, json, timeout):
+    async def post(self, url, headers, json):
         self.sent.append((url, json))
-        response = MagicMock()
-        response.json = AsyncMock(return_value=self.body)
-        context = MagicMock()
-        context.__aenter__ = AsyncMock(return_value=response)
-        context.__aexit__ = AsyncMock(return_value=False)
-        return context
+        self.headers = headers
+        return httpx.Response(200, json=self.body, request=httpx.Request("POST", url))
 
 
 async def test_prism_is_called_on_sarvams_api_with_the_subscription_key(monkeypatch):
     switcher = _switcher(monkeypatch)
-    assert switcher._http().headers["api-subscription-key"] == "sv-test"
-    await switcher.aclose()
-
-    switcher._session = _Session({"answers": _raw(_answers("hi", english=0.8)), "usage": {"input_tokens": 2400}})
+    switcher._http = _Session({"answers": _raw(_answers("hi", english=0.8)), "usage": {"input_tokens": 2400}})
     with patch(REQUEST_LOG):
         result = await switcher.decide("Theek hai, please send me the invoice", "", "hi")
     assert result["target_language"] == "en"
     assert result["reasoning"].startswith("prism: ")
-    ((url, sent),) = switcher._session.sent
+    ((url, sent),) = switcher._http.sent
     assert (url, sent["model"]) == ("https://api.sarvam.ai/v2/systemone", "sarvam-prism")
+    assert switcher._http.headers == {"api-subscription-key": "sv-test"}
     assert switcher.usage_totals["input_tokens"] == 2400 and switcher.models_used == [SARVAM_PRISM_MODEL]
 
 
 async def test_prism_is_sent_each_option_described_in_text(monkeypatch):
     switcher = _switcher(monkeypatch)
-    switcher._session = _Session({"answers": _raw(_answers("hi"))})
+    switcher._http = _Session({"answers": _raw(_answers("hi"))})
     with patch(REQUEST_LOG):
         await switcher.decide("namaste ji", "", "hi")
-    ((_, sent),) = switcher._session.sent
+    ((_, sent),) = switcher._http.sent
     built = build_prism_request("sarvam-prism", "namaste ji", ["hi", "en"])
     assert sent["state"] == built["state"] and sent["questions"].keys() == built["questions"].keys()
     for key, question in built["questions"].items():
@@ -1234,12 +1227,12 @@ def test_chat_request_asks_the_typed_text_questions():
 
 async def test_decide_chat_asks_sarvam_and_reports_substance(monkeypatch):
     switcher = _switcher(monkeypatch, labels=("hi", "en", "ta"))
-    switcher._session = _Session({"answers": _raw(_answers("ta")), "usage": {"input_tokens": 900}})
+    switcher._http = _Session({"answers": _raw(_answers("ta")), "usage": {"input_tokens": 900}})
     with patch(REQUEST_LOG):
         result = await switcher.decide_chat("en RC eppo varum", "hi")
     assert (result["detected_language"], result["target_language"]) == ("ta", "ta")
     assert result["substance"] == 0.95 and result["reasoning"].startswith("prism: ")
-    ((url, sent),) = switcher._session.sent
+    ((url, sent),) = switcher._http.sent
     assert url == "https://api.sarvam.ai/v2/systemone"
     assert json.loads(sent["questions"]["language"]["criteria"]["ta"]) == CHAT_LANGUAGE_QUESTION["criteria"]["ta"]
 

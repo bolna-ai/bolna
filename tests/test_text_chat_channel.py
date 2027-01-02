@@ -97,7 +97,7 @@ def test_a_chat_on_an_agent_stored_with_a_channel_bolna_has_no_handler_for_still
         "toolchain": {"pipelines": [["transcriber", "llm", "synthesizer"]]},
         "tools_config": {"input": {"provider": "trunk"}, "output": {"provider": "trunk"}},
     }
-    tm._TaskManager__setup_input_handlers(True, asyncio.Queue(), False)
+    tm._TaskManager__setup_input_handlers(True, asyncio.Queue())
     tm._TaskManager__setup_output_handlers(True, asyncio.Queue())
     assert isinstance(tm.tools["input"], DefaultInputHandler)
     assert isinstance(tm.tools["output"], DefaultOutputHandler)
@@ -370,7 +370,6 @@ async def test_audio_frames_are_dropped_in_a_text_chat():
     handler = DefaultInputHandler.__new__(DefaultInputHandler)
     handler.queues = {"transcriber": asyncio.Queue(), "llm": asyncio.Queue()}
     handler.turn_based_conversation = True
-    handler.conversation_recording = None
     handler.input_types = {"audio": 1}
     await handler.process_message({"type": "audio", "data": "AAAA"})
     assert handler.queues["transcriber"].empty()

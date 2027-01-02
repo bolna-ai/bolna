@@ -17,12 +17,13 @@ import time
 import unicodedata
 from dataclasses import dataclass
 
-import aiohttp
+import httpx
 
 from bolna.helpers.language_switcher import RUNTIME_FALLBACK_AFTER, LanguageSwitcher
 from bolna.constants import HAN_CHARACTER_RANGES
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import HAN_CHARACTER, word_tokens
+from bolna.llms.http_client_pool import get_shared_http_client
 
 logger = configure_logger(__name__)
 
@@ -1065,22 +1066,16 @@ class SarvamPrismLanguageSwitcher(LanguageSwitcher):
         self._api_key = os.getenv("SARVAM_API_KEY", "").strip()
         self.has_credentials = bool(self._api_key)
         self._is_bedrock = False
-        self._session = None
+        # The shared client, so each Prism request reaches the vendor response listener.
+        self._http = get_shared_http_client(base_url=f"{SARVAM_PRISM_API_BASE}/v2/systemone", http2=False)
+        self._headers = {"api-subscription-key": self._api_key}
         self._consecutive_failures = 0
         self._runtime_fallback_done = False
-
-    def _http(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(headers={"api-subscription-key": self._api_key})
-        return self._session
 
     def prewarm(self):
         async def _warm():
             try:
-                async with self._http().get(
-                    f"{SARVAM_PRISM_API_BASE}/v1/models", timeout=aiohttp.ClientTimeout(total=5)
-                ) as response:
-                    await response.read()
+                await self._http.get(f"{SARVAM_PRISM_API_BASE}/v1/models", headers=self._headers, timeout=5)
                 logger.info("SarvamPrismLanguageSwitcher: connection prewarmed")
             except Exception as e:
                 logger.debug(f"SarvamPrismLanguageSwitcher: prewarm skipped: {e}")
@@ -1088,13 +1083,12 @@ class SarvamPrismLanguageSwitcher(LanguageSwitcher):
         return asyncio.create_task(_warm())
 
     async def _post(self, payload: dict) -> dict:
-        async with self._http().post(
-            f"{SARVAM_PRISM_API_BASE}/v2/systemone",
-            json=criteria_as_text(payload),
-            timeout=aiohttp.ClientTimeout(total=SARVAM_PRISM_TIMEOUT_S),
-        ) as response:
-            response.raise_for_status()
-            return await response.json()
+        post = self._http.post(
+            f"{SARVAM_PRISM_API_BASE}/v2/systemone", headers=self._headers, json=criteria_as_text(payload)
+        )
+        response = await asyncio.wait_for(post, SARVAM_PRISM_TIMEOUT_S)
+        response.raise_for_status()
+        return response.json()
 
     async def decide(
         self,
@@ -1143,7 +1137,7 @@ class SarvamPrismLanguageSwitcher(LanguageSwitcher):
             logger.error(f"SarvamPrismLanguageSwitcher decision error: {error}")
             self._log_response({"error": error}, log_meta, start_time)
             # A rate limit is Prism at capacity, not broken: only this turn goes to the default judge.
-            if not (isinstance(e, aiohttp.ClientResponseError) and e.status == 429):
+            if not (isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429):
                 self._note_failure()
             return await self._backup_judge().decide(*turn)
 
@@ -1212,10 +1206,6 @@ class SarvamPrismLanguageSwitcher(LanguageSwitcher):
             f"using {self._backup_judge().model} for the rest of this call"
         )
         self._runtime_fallback_done = True
-
-    async def aclose(self):
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
 
 
 def build_sarvam_prism_language_switcher(available_labels, run_id=None, model=None, explicit_only=False):

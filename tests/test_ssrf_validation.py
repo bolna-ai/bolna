@@ -4,13 +4,15 @@ Covers ``validate_outbound_url`` directly: scheme/host/port rejection, non-publi
 IP literals (incl. the cloud metadata endpoint), and the DNS-pointed-inward case
 where a public-looking hostname resolves to an internal address. Also covers the
 connect-time checks (``outbound_connector`` for aiohttp, ``guarded_transport`` for httpx)
-and the OUTBOUND_BLOCKED_CIDRS ranges.
+and the OUTBOUND_BLOCKED_CIDRS ranges with their default.
 """
 
 import asyncio
 import errno
+import importlib.util
 import ipaddress
 import socket
+from unittest.mock import MagicMock
 
 import aiohttp
 import httpcore
@@ -110,6 +112,47 @@ def test_parse_blocked_networks_skips_invalid_entries():
         ipaddress.ip_network("44.10.0.0/16"),
         ipaddress.ip_network("10.0.0.0/8"),
     )
+
+
+def _load_guard(monkeypatch, own_address, blocked_cidrs=None):
+    """A fresh copy of the guard module, as imported on a host whose outgoing address is `own_address`."""
+    probe = MagicMock()
+    probe.__enter__.return_value.getsockname.return_value = (own_address, 40000)
+    if own_address is None:
+        probe.__enter__.return_value.connect.side_effect = OSError("Network is unreachable")
+    if blocked_cidrs is None:
+        monkeypatch.delenv("OUTBOUND_BLOCKED_CIDRS", raising=False)
+    else:
+        monkeypatch.setenv("OUTBOUND_BLOCKED_CIDRS", blocked_cidrs)
+    spec = importlib.util.spec_from_file_location("fresh_guard", fch.__file__)
+    module = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as patched:
+        patched.setattr(socket, "socket", lambda *args, **kwargs: probe)
+        spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("blocked_cidrs", [None, "", "not-a-cidr"])
+async def test_blocks_own_network_when_no_range_is_configured(monkeypatch, blocked_cidrs):
+    guard = _load_guard(monkeypatch, "44.10.7.9", blocked_cidrs)
+    for url in ("http://44.10.7.9/", "http://44.10.200.1:8000/", "http://[::ffff:44.10.1.1]/"):
+        with pytest.raises(guard.SSRFError):
+            await guard.validate_outbound_url(url)
+    await guard.validate_outbound_url("http://44.11.1.1/")
+
+
+async def test_configured_range_replaces_own_network(monkeypatch):
+    guard = _load_guard(monkeypatch, "44.10.7.9", "44.20.0.0/16")
+    await guard.validate_outbound_url("http://44.10.200.1/")
+    with pytest.raises(guard.SSRFError):
+        await guard.validate_outbound_url("http://44.20.1.1/")
+
+
+@pytest.mark.parametrize("own_address", ["10.1.2.3", "172.17.0.2", "127.0.0.1", None])
+async def test_private_or_unknown_own_address_blocks_nothing_more(monkeypatch, own_address):
+    guard = _load_guard(monkeypatch, own_address)
+    assert guard._BLOCKED_NETWORKS == ()
+    await guard.validate_outbound_url("http://8.8.8.8/")
 
 
 async def test_blocks_configured_range(blocked_range):

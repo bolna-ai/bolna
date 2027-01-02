@@ -1,10 +1,8 @@
-import io
 import uuid
 import asyncio
 import re
 import time
 
-from pydub import AudioSegment
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.utils import create_ws_data_packet
 
@@ -193,7 +191,8 @@ class BaseSynthesizer:
                 self._finish_chunk_timing(
                     meta_info, len(text), started, time.perf_counter(), clip_received=bool(fetched)
                 )
-                audio = self._process_http_audio(fetched)
+                # A decode shells out to ffmpeg and resamples the whole clip, so it stays off the event loop.
+                audio = await asyncio.to_thread(self._process_http_audio, fetched)
             # A failed render still terminates the turn: a None packet crashes the output handler.
             if not audio:
                 audio = b"\x00"
@@ -258,15 +257,3 @@ class BaseSynthesizer:
 
     def normalize_text(self, s):
         return re.sub(r"\s+", " ", s.strip())
-
-    # ------------------------------------------------------------------
-    # Audio utilities
-    # ------------------------------------------------------------------
-
-    def resample(self, audio_bytes):
-        audio = AudioSegment.from_file(io.BytesIO(audio_bytes))
-        if audio.frame_rate != 8000:
-            audio = audio.set_frame_rate(8000)
-        buffer = io.BytesIO()
-        audio.export(buffer, format="wav")
-        return buffer.getvalue()

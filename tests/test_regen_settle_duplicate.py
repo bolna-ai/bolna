@@ -327,6 +327,7 @@ def _live_manager():
     tm.tools = {"input": MagicMock()}
     tm.tools["input"].welcome_message_played.return_value = True
     tm._speech_started_before_welcome = False
+    tm.answer_speech_over_welcome = False
     tm.conversation_history = ConversationHistory()
     tm.voicemail_handler = SimpleNamespace(detected=False, trigger_check=lambda *args, **kwargs: None)
     tm.language_detector = SimpleNamespace(collect_transcript=AsyncMock())

@@ -59,6 +59,9 @@ CALLER_VOICED_RUNS_KEPT = 64
 # ElevenLabs realtime (scribe_v2_realtime) accepts up to 50 keyterms for biasing.
 ELEVENLABS_REALTIME_MAX_KEYTERMS = 50
 
+# Zoom Scribe Live inline vocabulary limit.
+ZOOM_SCRIBE_MAX_PHRASES = 100
+
 # Past these the engine rejects the session rather than truncating.
 ASSEMBLYAI_MAX_KEYTERMS = 100
 ASSEMBLYAI_MAX_PROMPT_CHARACTERS = 1750
@@ -135,6 +138,8 @@ LLM_GENERATION_TIMEOUT_S = 60.0
 # next fallback model. Sits above the healthy first-token tail of every model it is armed for; the
 # LLM_FIRST_CHUNK_TIMEOUT_S env overrides it and 0 turns it off.
 LLM_FIRST_CHUNK_TIMEOUT_S = 3.0
+# The caller hears nothing while their speech is judged for voicemail, so a slow check is not waited out.
+WELCOME_SPEECH_VOICEMAIL_WAIT_S = 3.0
 
 # LLM-driven language-switch defaults, all overridable by the matching LANGUAGE_SWITCH_* env.
 # Read via os.getenv(..., CONSTANT) at call time, never frozen at import (load_dotenv runs later).
@@ -238,6 +243,8 @@ GPT5_4_MODEL_PREFIX = "gpt-5.4"
 GPT5_5_MODEL_PREFIX = "gpt-5.5"
 GPT5_6_MODEL_PREFIX = "gpt-5.6"
 GPT6_MODEL_PREFIX = "gpt-6"
+# More tokens than any single LLM response reports.
+MAX_RESPONSE_TOKENS = 10_000_000
 # Families that fix temperature at 1, take max_completion_tokens rather than max_tokens,
 # reject stop, and carry a reasoning_effort.
 REASONING_MODEL_PREFIXES = (GPT5_MODEL_PREFIX, GPT6_MODEL_PREFIX)
@@ -384,12 +391,31 @@ LANGUAGE_NAMES = {
 RESERVED_LLM_REQUEST_KEYS = frozenset(
     {"model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls", "response_format"}
 )
+# Key for an endpoint whose key was not given and may not come from the environment, so no SDK fills one in itself.
+NO_API_KEY = "none"
+# OpenAI's own APIs, regional ones included.
+OPENAI_API_URLS = (
+    "https://api.openai.com",
+    "https://us.api.openai.com",
+    "https://eu.api.openai.com",
+    "https://in.api.openai.com",
+)
+# Each provider's own API: with the endpoint the environment names, the only place its environment key goes.
+LLM_PROVIDER_API_URLS = {
+    LLMProvider.OPENAI.value: "https://api.openai.com/v1",
+    LLMProvider.ANTHROPIC.value: "https://api.anthropic.com",
+    LLMProvider.DEEPSEEK.value: "https://api.deepseek.com",
+    LLMProvider.OPENROUTER.value: "https://openrouter.ai/api/v1",
+    LLMProvider.GROQ.value: "https://api.groq.com/openai/v1",
+    LLMProvider.DEEPINFRA.value: "https://api.deepinfra.com/v1/openai",
+    LLMProvider.FIREWORKS.value: "https://api.fireworks.ai/inference/v1",
+}
 # OpenAI-compatible LLM vendors: (base URL, env var holding the platform key).
 LLM_VENDOR_ENDPOINTS = {
     LLMProvider.SARVAM.value: ("https://api.sarvam.ai/v1", "SARVAM_API_KEY"),
 }
 # Speech request fields that shape what bolna sends and gets back; a custom TTS's extra_body may not set them.
-RESERVED_TTS_REQUEST_KEYS = frozenset({"model", "voice", "input", "response_format", "stream_format"})
+RESERVED_TTS_REQUEST_KEYS = frozenset({"model", "voice", "input", "stream_format"})
 
 LLM_DEFAULT_CONFIGS = {
     "summarization": {"model": "gpt-4.1-mini", "provider": "openai"},
@@ -432,10 +458,14 @@ UNCOMPRESSED_AUDIO_FORMATS = ("pcm", "wav", "mulaw", "ulaw")
 AUDIO_STREAM_END_SENTINELS = (b"\x00", b"\x00\x00")
 
 END_CALL_FUNCTION_PREFIX = "end_call"
+TRANSFER_CALL_FUNCTION_PREFIX = "transfer_call"
 # meta_info flag a graph end node sets so the task manager hangs up once its reply has played.
 HANGUP_AFTER_REPLY = "hangup_after_reply"
 # meta_info key: the model a graph node's own LLM served the turn on; None when the agent's LLM did.
 NODE_LLM_MODEL = "node_llm_model"
+TOOL_UNAVAILABLE_MESSAGE = (
+    "This tool is not available right now. Tell the caller you cannot do this at the moment. Do not guess an answer."
+)
 WEB_SEARCH_FUNCTION_NAME = "web_search"
 UPDATE_MEMORY_FUNCTION_NAME = "update_memory"
 MEMORY_VARIABLES_MAX = 20
@@ -667,6 +697,10 @@ ROUTING_THINKING_PROVIDERS = frozenset({LLMProvider.OPENAI.value})
 
 # Reasoning a router on the Responses API may write before its call, allowed on top of the routing cap.
 ROUTING_REASONING_ALLOWANCE = 4096
+
+# Only sets the log level of a routing call cancelled before its decision: warning past this wait, info below.
+# Healthy routing answers well within it, so a later cancel was likely stuck rather than barged in on.
+ROUTING_CANCEL_WARN_AFTER_S = 5.0
 
 
 def routes_thinking_on_responses(model: str, provider: str) -> bool:

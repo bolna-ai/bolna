@@ -1,4 +1,4 @@
-from bolna.input_handlers.telephony import TelephonyInputHandler
+from bolna.input_handlers.telephony import TelephonyInputHandler, plain_call_id
 from dotenv import load_dotenv
 from bolna.helpers.logger_config import configure_logger
 
@@ -30,7 +30,7 @@ class TwilioInputHandler(TelephonyInputHandler):
 
     async def call_start(self, packet):
         start = packet["start"]
-        self.call_sid = start["callSid"]
+        self.call_sid = plain_call_id(start["callSid"])
         self.stream_sid = start["streamSid"]
 
     def get_mark_event_meta_data_obj(self, packet):

@@ -1,16 +1,26 @@
 """One-shot renders of fixed agent lines in a call's wire format, and the clips a process keeps in memory."""
 
 import asyncio
-from collections import OrderedDict
+import time
+from collections import OrderedDict, deque
 
 from bolna.constants import WEBCALL_TTS_SAMPLE_RATE
 from bolna.helpers.logger_config import configure_logger
-from bolna.helpers.utils import audio_to_mulaw8k, audio_to_pcm, get_raw_audio_bytes, store_raw_audio_bytes
+from bolna.helpers.utils import (
+    audio_to_mulaw8k,
+    audio_to_pcm,
+    get_raw_audio_bytes,
+    mp3_bytes_to_pcm,
+    pcm_to_ulaw,
+    store_raw_audio_bytes,
+)
 
 logger = configure_logger(__name__)
 
 # Stored clip bytes a worker process keeps across calls, least recently played evicted first.
 CLIP_MEMORY_BYTES = 32 * 1024 * 1024
+# Reply clip loads kept to judge whether waiting for one pays off.
+RECENT_LOADS = 20
 # Spoken length per character outside which a render is a bad take, not a clip worth storing.
 MIN_SECONDS_PER_CHAR = 0.03
 MAX_SECONDS_PER_CHAR = 0.2
@@ -18,37 +28,55 @@ MAX_SECONDS_PER_CHAR = 0.2
 CLIP_PIECE_SECONDS = 1.0
 RENDER_TIMEOUT_S = 30
 
-_clips: OrderedDict[str, bytes] = OrderedDict()
-_clip_bytes = 0
-_loading: set[str] = set()
-_background: set[asyncio.Task] = set()
+
+class ClipMemory:
+    """Stored clips a worker process holds across calls, the loads bringing more in, and the reply clips listed."""
+
+    def __init__(self, max_bytes=CLIP_MEMORY_BYTES):
+        self.max_bytes = max_bytes
+        self._clips: OrderedDict[str, bytes] = OrderedDict()
+        self._bytes = 0
+        # Each load in flight, with when it started.
+        self._loads: dict[str, tuple[asyncio.Task, float]] = {}
+        # The reply clips stored under each prefix, as last listed.
+        self.manifests: dict = {}
+        # Whether each recent reply clip load finished in time to be waited for.
+        self.recent_loads_fast: deque[bool] = deque(maxlen=RECENT_LOADS)
+
+    def recall(self, key):
+        """Clip bytes held for key, or None."""
+        clip = self._clips.get(key)
+        if clip is not None:
+            self._clips.move_to_end(key)
+        return clip
+
+    def remember(self, key, clip):
+        """Hold clip for key, replacing any clip held for it."""
+        self.forget(key)
+        self._clips[key] = clip
+        self._bytes += len(clip)
+        while self._bytes > self.max_bytes and len(self._clips) > 1:
+            evicted_key, evicted = self._clips.popitem(last=False)
+            self._bytes -= len(evicted)
+            logger.info(f"Evicted clip {evicted_key} ({len(evicted)} bytes) to keep clip memory under {self.max_bytes}")
+
+    def forget(self, key):
+        clip = self._clips.pop(key, None)
+        if clip is not None:
+            self._bytes -= len(clip)
+
+    def load(self, key, loader):
+        """(task, started) running loader to bring key in, shared by every caller while it runs."""
+        entry = self._loads.get(key)
+        if entry is None:
+            task = asyncio.create_task(loader())
+            task.add_done_callback(lambda _: self._loads.pop(key, None))
+            entry = self._loads[key] = (task, time.perf_counter())
+        return entry
 
 
-def recall_clip(key):
-    """Clip bytes this process already holds for key, or None."""
-    clip = _clips.get(key)
-    if clip is not None:
-        _clips.move_to_end(key)
-    return clip
-
-
-def remember_clip(key, clip):
-    """Hold clip for key, replacing any clip held for it."""
-    global _clip_bytes
-    forget_clip(key)
-    _clips[key] = clip
-    _clip_bytes += len(clip)
-    while _clip_bytes > CLIP_MEMORY_BYTES and len(_clips) > 1:
-        evicted_key, evicted = _clips.popitem(last=False)
-        _clip_bytes -= len(evicted)
-        logger.info(f"Evicted clip {evicted_key} ({len(evicted)} bytes) to keep clip memory under {CLIP_MEMORY_BYTES}")
-
-
-def forget_clip(key):
-    global _clip_bytes
-    clip = _clips.pop(key, None)
-    if clip is not None:
-        _clip_bytes -= len(clip)
+# The clip memory a worker process shares across its calls.
+clip_memory = ClipMemory()
 
 
 def wire_seconds(audio, mulaw_wire):
@@ -63,6 +91,13 @@ def clip_pieces(clip, mulaw_wire):
     """The clip cut into transport-sized pieces on sample boundaries."""
     size = int(CLIP_PIECE_SECONDS * (8000 if mulaw_wire else 2 * WEBCALL_TTS_SAMPLE_RATE))
     return [clip[i : i + size] for i in range(0, len(clip), size)]
+
+
+def mp3_clip_to_wire(mp3, mulaw_wire):
+    """Decode a stored MP3 clip into the wire format; raises when it is not MP3. Blocking, so run it off the event loop."""
+    if mulaw_wire:
+        return pcm_to_ulaw(mp3_bytes_to_pcm(mp3, target_sample_rate=8000))
+    return mp3_bytes_to_pcm(mp3, target_sample_rate=WEBCALL_TTS_SAMPLE_RATE)
 
 
 def convert_clip(synth, audio, mulaw_wire):
@@ -113,17 +148,12 @@ async def render_clip(synth, text, mulaw_wire):
     return clip
 
 
-def load_fixed_line_clip(synth, text, key, mulaw_wire, storage):
-    """Bring a fixed line's clip into this process in the background: read it from the store, or render and store it."""
-    if key in _loading:
-        return
-    _loading.add(key)
-    task = asyncio.create_task(_load_or_render(synth, text, key, mulaw_wire, storage))
-    _background.add(task)
-    task.add_done_callback(_background.discard)
+def load_fixed_line_clip(memory, synth, text, key, mulaw_wire, storage):
+    """Bring a fixed line's clip into memory in the background: read it from the store, or render and store it."""
+    memory.load(key, lambda: _load_or_render(memory, synth, text, key, mulaw_wire, storage))
 
 
-async def _load_or_render(synth, text, key, mulaw_wire, storage):
+async def _load_or_render(memory, synth, text, key, mulaw_wire, storage):
     try:
         clip = await get_raw_audio_bytes(key, **storage)
         if not clip:
@@ -154,8 +184,6 @@ async def _load_or_render(synth, text, key, mulaw_wire, storage):
                         f"{'playing that take' if stored_take else 'could not read it, playing this one'}"
                     )
                     clip = stored_take or clip
-        remember_clip(key, clip)
+        memory.remember(key, clip)
     except Exception as e:
         logger.error(f"Could not load or render fixed-line clip {key}: {e}")
-    finally:
-        _loading.discard(key)

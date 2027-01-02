@@ -3,12 +3,14 @@ one-language pool, each entry is built only when needed and never with the prima
 is recorded against the provider that failed."""
 
 import asyncio
+import math
 from unittest.mock import AsyncMock, MagicMock
 
 import bolna.agent_manager.task_manager as tmmod
 from bolna.agent_manager.task_manager import TaskManager
 from bolna.helpers.fallbacks import FallbackRecorder
 from bolna.llms.fallback_llm import FallbackLLM
+from bolna.llms.types import LLMStreamChunk
 
 
 def bind(tm, *names):
@@ -302,6 +304,31 @@ def test_each_llm_fallback_is_credited_with_the_turns_logged_after_it_took_over(
     second, third = recorder.with_usage()
     assert second["served_usage"] == {"input_tokens": 200, "output_tokens": 2, "cached_tokens": 0, "turns": 2}
     assert third["served_usage"] == {"input_tokens": 200, "output_tokens": 2, "cached_tokens": 0, "turns": 2}
+
+
+def test_a_fallback_reporting_malformed_token_counts_is_credited_with_none_of_them():
+    turns = []
+    recorder = FallbackRecorder(0, lambda: turns)
+    recorder.record("llm", {}, {"model": "second"}, "http_429", "", meta_info={"sequence_id": 1})
+    text_turn = LLMStreamChunk(
+        data="Sure.", end_of_stream=True, input_tokens="abc", output_tokens=7, cached_tokens=10**8
+    )
+    tool_turn = LLMStreamChunk(data="{}", is_function_call=True)
+    # The tool-call path sets its counts after the chunk is built.
+    tool_turn.input_tokens, tool_turn.output_tokens, tool_turn.cached_tokens = -100_000, math.nan, "abc"
+    for sequence_id, chunk in enumerate((text_turn, tool_turn), start=1):
+        # Turn rows carry the chunk's counts as they are.
+        turns.append(
+            {
+                "sequence_id": sequence_id,
+                "input_tokens": chunk.input_tokens,
+                "output_tokens": chunk.output_tokens,
+                "cached_tokens": chunk.cached_tokens,
+            }
+        )
+
+    (event,) = recorder.with_usage()
+    assert event["served_usage"] == {"input_tokens": 0, "output_tokens": 7, "cached_tokens": 0, "turns": 2}
 
 
 async def test_a_tts_switch_names_both_voices_as_request_logs_do_and_the_call_speaks_as_the_new_one():

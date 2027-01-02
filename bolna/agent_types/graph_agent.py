@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import time
+import uuid
 from dotenv import load_dotenv
 import json
 import math
@@ -49,6 +50,7 @@ from bolna.constants import (
     LLM_VENDOR_ENDPOINTS,
     NODE_LLM_MODEL,
     RESPONSES_API_MODEL_PREFIXES,
+    ROUTING_CANCEL_WARN_AFTER_S,
     canonical_model,
     default_routing_reasoning_effort,
     is_reasoning_model,
@@ -121,8 +123,8 @@ class GraphAgent(BaseAgent):
         self.variable_types = self.config.get("variable_types") or {}
         self.llm_model = self.config.get("model")
 
-        # Get credentials from config (injected by task_manager) or fall back to env vars
-        self.llm_key = self.config.get("llm_key") or os.getenv("OPENAI_API_KEY")
+        # From task_manager only; an env key here would reach a custom provider's endpoint.
+        self.llm_key = self.config.get("llm_key")
         self.base_url = self.config.get("base_url")
         self._base_url_validated = False
 
@@ -139,7 +141,7 @@ class GraphAgent(BaseAgent):
         self._frozen_time_vars: Optional[Dict[str, Any]] = None
         self.rag_configs = self.initialize_rag_configs()
         self.global_rag_config = self._initialize_global_rag_config()
-        self.rag_server_url = os.getenv("RAG_SERVER_URL", "http://localhost:8000")
+        self.rag_server_url = self.config.get("rag_server_url") or os.getenv("RAG_SERVER_URL", "http://localhost:8000")
 
         # Cache transition tools per node for faster routing (bounded to prevent unbounded growth)
         self._transition_tools_cache: Dict[str, List[dict]] = {}
@@ -696,6 +698,15 @@ class GraphAgent(BaseAgent):
         if spec.get("allowed_values"):
             schema["enum"] = list(spec["allowed_values"])
         return schema
+
+    @staticmethod
+    def _declared_edge_params(edge: dict, arguments: dict) -> dict:
+        """The routing call's arguments that the edge declares; the call's variables take no others."""
+        declared = edge.get("parameters") or {}
+        undeclared = sorted(name for name in arguments if name not in declared)
+        if undeclared:
+            logger.warning(f"Dropping routing arguments the edge does not declare: {undeclared}")
+        return {name: value for name, value in arguments.items() if name in declared}
 
     def _build_transition_tools_for_edges(self, edges: list, allow_stay: bool = True) -> list:
         """allow_stay=False omits stay_on_current_node so the model must pick a real edge."""
@@ -1327,10 +1338,17 @@ class GraphAgent(BaseAgent):
             if user_message:
                 messages.append({"role": "user", "content": user_message})
 
+        client_request_id = str(uuid.uuid4())
         try:
             routing_llm, self._last_routing_model, self._last_routing_effort = self._routing_llm_for(node)
             self._last_routing_provider = self.routing_provider
-            result = await routing_llm.route(messages, tools)
+            request = (
+                f"provider={self._last_routing_provider} model={self._last_routing_model} "
+                f"node={node.get('id')} client_request_id={client_request_id}"
+            )
+            logger.info(f"Routing request sent {request}")
+            sent_at = time.perf_counter()
+            result = await routing_llm.route(messages, tools, meta_info={"client_request_id": client_request_id})
             latency_ms = (time.perf_counter() - start_time) * 1000
 
             if result is None:
@@ -1368,7 +1386,7 @@ class GraphAgent(BaseAgent):
             if edge:
                 return (
                     edge["to_node_id"],
-                    function_args,
+                    self._declared_edge_params(edge, function_args),
                     latency_ms,
                     messages,
                     tools,
@@ -1379,9 +1397,14 @@ class GraphAgent(BaseAgent):
             logger.warning(f"Function {function_name} not found in edges")
             return None, None, latency_ms, messages, tools, reasoning, confidence, usage_info
 
+        except asyncio.CancelledError:
+            waited = time.perf_counter() - sent_at
+            log = logger.warning if waited > ROUTING_CANCEL_WARN_AFTER_S else logger.info
+            log(f"Routing cancelled before a decision after {waited:.1f}s {request}")
+            raise
         except Exception as e:
             latency_ms = (time.perf_counter() - start_time) * 1000
-            logger.error(f"Routing error: {e} (latency: {latency_ms:.1f}ms)")
+            logger.error(f"Routing error: {e} (latency: {latency_ms:.1f}ms) client_request_id={client_request_id}")
             return None, None, latency_ms, messages, tools, None, None, None
 
     async def decide_next_node_with_functions(
@@ -1633,7 +1656,7 @@ class GraphAgent(BaseAgent):
                 if chunk.is_function_call:
                     ends_call = False  # another tool ran first; the follow-up turn on this node closes
                     if str(getattr(chunk.data, "called_fun", "")).startswith(END_CALL_FUNCTION_PREFIX):
-                        # The model ended the call itself (Gemini ignores tool_choice); never close a second time.
+                        # The model ended the call itself; never close a second time.
                         self._end_node_closed = True
                 elif isinstance(chunk.data, str) and chunk.data.strip():
                     spoke = True

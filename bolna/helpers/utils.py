@@ -1,6 +1,7 @@
 from datetime import datetime
 from functools import lru_cache
 from typing import Union, Optional
+from urllib.parse import quote, urlsplit
 import json
 import asyncio
 import time
@@ -29,15 +30,18 @@ from bolna.constants import (
     CARTESIA_PRONUNCIATION_DICT_MODEL_PREFIXES,
     CONTENT_POLICY_ERROR_MARKERS,
     HAN_CHARACTER_RANGES,
+    MAX_RESPONSE_TOKENS,
     PREPROCESS_DIR,
     PRE_FUNCTION_CALL_MESSAGE,
     SONIOX_REGION_HOSTS,
     SONIOX_WEBSOCKET_HOST,
     TRANSFERING_CALL_FILLER,
     END_CALL_FUNCTION_PREFIX,
+    TRANSFER_CALL_FUNCTION_PREFIX,
     UPDATE_MEMORY_FUNCTION_NAME,
 )
 from bolna.enums import LogComponent, LogDirection, NodeType, SynthesizerProvider, UsageSource
+from bolna.helpers.limits import OVERSIZED_FORMAT_NUMBER
 from bolna.prompts import DATE_PROMPT
 from pydub import AudioSegment
 import audioop
@@ -45,8 +49,6 @@ import audioop
 logger = configure_logger(__name__)
 load_dotenv()
 BUCKET_NAME = os.getenv("BUCKET_NAME")
-RECORDING_BUCKET_NAME = os.getenv("RECORDING_BUCKET_NAME")
-RECORDING_BUCKET_URL = os.getenv("RECORDING_BUCKET_URL")
 # Requests one process may have open to S3 at once, shared by every call it serves.
 S3_MAX_CONNECTIONS = 50
 # Each event loop's S3 client, as a future so concurrent first uses share one.
@@ -92,6 +94,9 @@ VARIABLE_PATH = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+|\[[^\[\]{}]+\])*"
 PROMPT_TOKEN_PATTERN = re.compile(
     r"\{\{\s*(?P<double>" + VARIABLE_PATH + r")\s*\}\}|\{(?P<single>" + VARIABLE_PATH + r")(?P<spec>:[^{}]*)?\}"
 )
+
+# A rendered prompt past this is more than any model reads. Values stop filling in once it is reached.
+MAX_RENDERED_PROMPT_CHARS = 4_000_000
 
 
 def parse_json_container(value):
@@ -178,13 +183,17 @@ def render_prompt(template, data, missing=""):
     missing=None is partial-fill mode: substitute only what resolves and leave every
     other token byte-identical. Agent template seeding needs this, because its leftover
     placeholders are the runtime variables and must survive to the live call.
+
+    The result never passes MAX_RENDERED_PROMPT_CHARS (or the template's own length when that
+    is longer): a token whose value would cross it stays as written.
     """
     if not template or not isinstance(template, str):
         return template
     if not isinstance(data, dict):
         data = {}
 
-    def substitute(match):
+    def rendered(match):
+        """The text a token becomes, or None when it stays as written."""
         double = match.group("double")
         path = double if double is not None else match.group("single")
         spec = match.group("spec")
@@ -192,18 +201,40 @@ def render_prompt(template, data, missing=""):
         if not found:
             # Unresolved spec tokens stay literal — more likely pseudo-JSON like "{name: string}" than a variable.
             if missing is None or spec:
-                return match.group(0)
+                return None
             return "{" + path + "}" if double is not None else missing
         if spec:
             # Partial fill leaves specs alone; applying one here would bake a seed-time value into the template.
-            if missing is None:
-                return match.group(0)
+            if missing is None or OVERSIZED_FORMAT_NUMBER.search(spec):
+                return None
             try:
                 return format(value, spec[1:])
             except Exception:
                 # Broad on purpose: an escaping error upstream would lose every variable, as format_map did.
-                return match.group(0)
+                return None
         return render_variable_value(value, as_json=double is not None)
+
+    room = max(MAX_RENDERED_PROMPT_CHARS - len(template), 0)
+    # One render per distinct variable, however often the prompt names it. A text too long to fit keeps its length only.
+    texts, oversize = {}, {}
+
+    def substitute(match):
+        nonlocal room
+        token = match.group(0)
+        variable = (match.group("double"), match.group("single"), match.group("spec"))
+        if oversize.get(variable, 0) - len(token) > room:
+            return token
+        text = texts[variable] if variable in texts else rendered(match)
+        if text is None:
+            texts[variable] = None
+            return token
+        growth = len(text) - len(token)
+        if growth > room:
+            oversize[variable] = len(text)
+            return token
+        texts[variable] = text
+        room -= growth
+        return text
 
     try:
         return PROMPT_TOKEN_PATTERN.sub(substitute, template)
@@ -238,6 +269,12 @@ def resolve_deepgram_mip_opt_out(value=None):
 def safe_log_text(text, limit=120):
     """Strip control chars from caller text and truncate — blocks forged log entries."""
     return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))[:limit]
+
+
+def url_part(value) -> str:
+    """A value as one URL path segment or one query value: it adds no segment, parameter or fragment."""
+    # A colon separates nothing in either place, and model names carry one.
+    return quote(str(value), safe=":")
 
 
 def create_ws_data_packet(data, meta_info=None, is_md5_hash=False, llm_generated=False):
@@ -840,7 +877,7 @@ def resample(audio_bytes, target_sample_rate, format="mp3", pcm_channels=1, orig
 
 class StreamingPcmResampler:
     """resample(format="pcm") for audio arriving in pieces: output equals resampling the whole stream,
-    so piece edges don't click. The last few samples wait for the next piece; reset() drops them."""
+    so piece edges don't click. flush() emits the held tail and resets the stream. reset() alone discards it."""
 
     def __init__(self, original_sample_rate, target_sample_rate):
         divisor = math.gcd(original_sample_rate, target_sample_rate)
@@ -857,6 +894,14 @@ class StreamingPcmResampler:
         # Absolute input index of history[0]; kept a multiple of down so outputs land on whole indices.
         self.history_start = 0
         self.next_output = 0
+
+    def flush(self):
+        """Finish the stream with zero padding, returning only samples due for real input."""
+        input_samples = self.history_start + len(self.history)
+        remaining = (input_samples * self.up + self.down - 1) // self.down - self.next_output
+        tail = self.process(bytes(2 * self.margin))[: 2 * remaining] if remaining > 0 else b""
+        self.reset()
+        return tail
 
     def process(self, pcm_bytes):
         if self.up == self.down:
@@ -1153,74 +1198,6 @@ async def write_request_logs(message, run_id):
             await log_file.write(log_string)
 
 
-async def save_audio_file_to_s3(conversation_recording, sampling_rate=24000, assistant_id=None, run_id=None):
-    last_frame_end_time = conversation_recording["output"][0]["start_time"]
-    logger.info(f"LENGTH OF OUTPUT AUDIO {len(conversation_recording['output'])}")
-    initial_gap = (last_frame_end_time - conversation_recording["metadata"]["started"]) * 1000
-    logger.info(f"Initial gap {initial_gap}")
-    combined_audio = AudioSegment.silent(duration=initial_gap, frame_rate=sampling_rate)
-    for i, frame in enumerate(conversation_recording["output"]):
-        frame_start_time = frame["start_time"]
-        logger.info(
-            f"Processing frame {i}, fram start time = {last_frame_end_time}, frame start time= {frame_start_time}"
-        )
-        if last_frame_end_time < frame_start_time:
-            gap_duration_samples = frame_start_time - last_frame_end_time
-            silence = AudioSegment.silent(duration=gap_duration_samples * 1000, frame_rate=sampling_rate)
-            combined_audio += silence
-        last_frame_end_time = frame_start_time + frame["duration"]
-        frame_as = AudioSegment.from_file(io.BytesIO(frame["data"]), format="wav")
-        combined_audio += frame_as
-
-    webm_segment = AudioSegment.from_file(io.BytesIO(conversation_recording["input"]["data"]))
-    wav_bytes = io.BytesIO()
-    webm_segment.export(wav_bytes, format="wav")
-    wav_bytes.seek(0)  # Reset the pointer to the start
-    waveform, sample_rate = torchaudio.load(wav_bytes)
-    resampler = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=sampling_rate)
-    downsampled_waveform = resampler(waveform)
-    torchaudio_wavio = io.BytesIO()
-    torchaudio.save(torchaudio_wavio, downsampled_waveform, sampling_rate, format="wav")
-    audio_segment_bytes = io.BytesIO()
-    combined_audio.export(audio_segment_bytes, format="wav")
-    audio_segment_bytes.seek(0)
-    waveform_audio_segment, sample_rate = torchaudio.load(audio_segment_bytes)
-
-    if waveform_audio_segment.shape[0] > 1:
-        waveform_audio_segment = waveform_audio_segment[:1, :]
-
-    # Adjust shapes to be [1, N] if not already
-    downsampled_waveform = (
-        downsampled_waveform.unsqueeze(0) if downsampled_waveform.dim() == 1 else downsampled_waveform
-    )
-    waveform_audio_segment = (
-        waveform_audio_segment.unsqueeze(0) if waveform_audio_segment.dim() == 1 else waveform_audio_segment
-    )
-
-    # Ensure both waveforms have the same length
-    max_length = max(downsampled_waveform.size(1), waveform_audio_segment.size(1))
-    downsampled_waveform_padded = torch.nn.functional.pad(
-        downsampled_waveform, (0, max_length - downsampled_waveform.size(1))
-    )
-    waveform_audio_segment_padded = torch.nn.functional.pad(
-        waveform_audio_segment, (0, max_length - waveform_audio_segment.size(1))
-    )
-    stereo_waveform = torch.cat((downsampled_waveform_padded, waveform_audio_segment_padded), 0)
-
-    # Verify the stereo waveform shape is [2, M]
-    assert stereo_waveform.shape[0] == 2, "Stereo waveform should have 2 channels."
-    key = f"{assistant_id + run_id}.wav"
-
-    audio_buffer = io.BytesIO()
-    torchaudio.save(audio_buffer, stereo_waveform, 24000, format="wav")
-    audio_buffer.seek(0)
-
-    logger.info(f"Storing in {RECORDING_BUCKET_URL}{key}")
-    await store_file(bucket_name=RECORDING_BUCKET_NAME, file_key=key, file_data=audio_buffer, content_type="wav")
-
-    return f"{RECORDING_BUCKET_URL}{key}"
-
-
 def list_number_of_wav_files_in_directory(directory):
     count = 0
     for filename in os.listdir(directory):
@@ -1270,6 +1247,17 @@ def format_error_message(component, provider, error_str):
     return f"{display} service{provider_str} error: {truncated}"
 
 
+def token_count(count):
+    """count as a whole number of tokens, or 0 if it is negative, not a number or above MAX_RESPONSE_TOKENS; None stays None."""
+    if count is None:
+        return None
+    try:
+        tokens = float(count)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return int(tokens) if 0 <= tokens <= MAX_RESPONSE_TOKENS else 0
+
+
 def convert_to_request_log(
     message,
     meta_info,
@@ -1288,6 +1276,10 @@ def convert_to_request_log(
     latency=None,
     tool_name=None,
 ):
+    # Counts come from the endpoint and may be malformed.
+    input_tokens, output_tokens, reasoning_tokens, cached_tokens = map(
+        token_count, (input_tokens, output_tokens, reasoning_tokens, cached_tokens)
+    )
     log = dict()
     log["direction"] = direction.value if isinstance(direction, Enum) else direction
     log["data"] = message
@@ -1310,6 +1302,8 @@ def convert_to_request_log(
                 llm_metadata = log.get("llm_metadata") or {}
                 if not isinstance(llm_metadata, dict):
                     llm_metadata = {}
+                # A copy: meta_info's dict is shared with the turn's follow-up calls.
+                llm_metadata = {k: v for k, v in llm_metadata.items() if k not in ("reasoning_tokens", "cached_tokens")}
                 if reasoning_tokens:
                     llm_metadata["reasoning_tokens"] = reasoning_tokens
                 if cached_tokens:
@@ -1449,6 +1443,21 @@ def static_start_node(task: dict) -> Optional[dict]:
     start_node_id = llm_config.get("current_node_id")
     start_node = next((n for n in llm_config.get("nodes") or [] if n.get("id") == start_node_id), None)
     return start_node if start_node and start_node.get("node_type") == NodeType.STATIC else None
+
+
+_HOSTNAME_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def model_endpoint(template: str, model) -> str:
+    """A server's endpoint for one model: `{model}` takes a hostname label in the host, one escaped segment in the path."""
+    if "{model}" not in template:
+        return template
+    model = model if isinstance(model, str) else ""
+    if "{model}" not in urlsplit(template).netloc:
+        return template.replace("{model}", url_part(model))
+    if not _HOSTNAME_LABEL.fullmatch(model):
+        raise ValueError(f"model {model!r} is not a valid model name")
+    return template.replace("{model}", model)
 
 
 # Bolna's language codes that differ from ISO 639-1.
@@ -1622,7 +1631,7 @@ def compute_function_pre_call_message(language, function_name, api_tool_pre_call
     if function_name and function_name.startswith(END_CALL_FUNCTION_PREFIX):
         return None
 
-    if function_name and function_name.startswith("transfer_call"):
+    if function_name and function_name.startswith(TRANSFER_CALL_FUNCTION_PREFIX):
         default_message = TRANSFERING_CALL_FILLER
     else:
         default_message = PRE_FUNCTION_CALL_MESSAGE

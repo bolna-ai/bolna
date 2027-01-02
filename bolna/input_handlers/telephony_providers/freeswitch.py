@@ -1,5 +1,4 @@
 import json
-import time
 
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
@@ -76,10 +75,8 @@ class FreeSwitchInputHandler(DefaultInputHandler):
         await super().stop_handler()
 
     def ingest_audio(self, data):
-        if self.conversation_recording:
-            if self.conversation_recording["metadata"]["started"] == 0:
-                self.conversation_recording["metadata"]["started"] = time.time()
-            self.conversation_recording["input"]["data"] += data
+        if not self._admit_audio(data):
+            return
         self.ingest_buffer += data
         if len(self.ingest_buffer) < self.INGEST_CHUNK_BYTES:
             return
