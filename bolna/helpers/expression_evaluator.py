@@ -95,13 +95,19 @@ def _resolve_declared_type(
 def _coerce_operands(actual: Any, expected: Any, operator: str, declared_type: Optional[VariableType]):
     """Bring actual/expected into the same domain before the operator runs.
 
-    A declared type coerces both operands (list elements too, for membership) into that
+    A declared type coerces both operands (list elements too, on either side) into that
     type, so every operator compares in the declared domain. Without one, only scalar
     comparisons get inference coercion (same type as-is, a boolean literal vs a
     boolean-like value -> boolean, else numeric); membership/substring keep raw values.
     """
     if declared_type is not None:
-        actual = _coerce_value(actual, declared_type)
+        # A list variable is coerced item by item, so `contains` still checks its items.
+        # Coercing the whole list made it a string like "['premium_user']", where
+        # `contains "premium"` matched by substring, and a number type failed outright.
+        if isinstance(actual, (list, tuple)):
+            actual = [_coerce_value(item, declared_type) for item in actual]
+        else:
+            actual = _coerce_value(actual, declared_type)
         if isinstance(expected, list):
             expected = [_coerce_value(item, declared_type) for item in expected]
         elif expected is not None:
