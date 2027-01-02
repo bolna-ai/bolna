@@ -6,6 +6,7 @@ from typing import List, Tuple, AsyncGenerator, Optional, Dict
 
 from bolna.models import *
 from bolna.agent_types.base_agent import BaseAgent
+from bolna.constants import DEFAULT_OPENAI_MODEL
 from bolna.helpers.logger_config import configure_logger
 from bolna.helpers.rag_service_client import RAGServiceClientSingleton
 from bolna.helpers.function_calling_helpers import guard_llm_base_url
@@ -33,7 +34,7 @@ class KnowledgeBaseAgent(BaseAgent):
         self.config = config
         self.agent_information = self.config.get("agent_information", "Knowledge-based AI assistant")
         self.context_data = self.config.get("context_data", {})
-        self.llm_model = self.config.get("model", "gpt-4o")
+        self.llm_model = self.config.get("model", DEFAULT_OPENAI_MODEL)
         self._base_url_validated = False
 
         # Main LLM for conversation

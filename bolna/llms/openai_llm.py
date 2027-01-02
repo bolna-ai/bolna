@@ -582,11 +582,14 @@ class OpenAiLLM(OpenAICompatibleLLM):
 
     async def _generate_chat(self, messages, request_json=False, ret_metadata=False):
         response_format = self.get_response_format(request_json)
+        # A reasoning model takes an effort; its temperature is fixed, so leave it unset.
+        effort = self.model_args.get("reasoning_effort")
+        sampling = {"reasoning_effort": effort} if effort else {"temperature": 0.0}
 
         try:
             completion = await self.async_client.chat.completions.create(
                 model=self.model,
-                temperature=0.0,
+                **sampling,
                 # Same guarantee as the streaming path: bookkeeping keys never reach the wire.
                 messages=strip_internal_keys(messages),
                 stream=False,
@@ -634,7 +637,13 @@ class OpenAiLLM(OpenAICompatibleLLM):
             raise
 
     def get_response_format(self, is_json_format: bool):
-        if is_json_format and self.model in ("gpt-4-1106-preview", "gpt-3.5-turbo-1106", "gpt-4o-mini", "gpt-4.1-mini"):
+        if is_json_format and self.model in (
+            "gpt-4-1106-preview",
+            "gpt-3.5-turbo-1106",
+            "gpt-4o-mini",
+            "gpt-4.1-mini",
+            "gpt-6-luna",
+        ):
             return {"type": "json_object"}
         else:
             return {"type": "text"}

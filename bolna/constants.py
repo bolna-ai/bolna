@@ -411,9 +411,12 @@ LLM_VENDOR_ENDPOINTS = {
 # Speech request fields that shape what bolna sends and gets back; a custom TTS's extra_body may not set them.
 RESERVED_TTS_REQUEST_KEYS = frozenset({"model", "voice", "input", "stream_format"})
 
+# The OpenAI model bolna uses where a config names none.
+DEFAULT_OPENAI_MODEL = "gpt-6-luna"
+
 LLM_DEFAULT_CONFIGS = {
-    "summarization": {"model": "gpt-4.1-mini", "provider": "openai"},
-    "extraction": {"model": "gpt-4.1-mini", "provider": "openai"},
+    "summarization": {"model": DEFAULT_OPENAI_MODEL, "provider": "openai"},
+    "extraction": {"model": DEFAULT_OPENAI_MODEL, "provider": "openai"},
     "google": {"model": "gemini-2.5-flash", "provider": "google"},
 }
 

@@ -3,6 +3,7 @@ import json
 import time
 import asyncio
 import uuid
+from bolna.constants import DEFAULT_OPENAI_MODEL
 from bolna.llms import OpenAiLLM
 from bolna.prompts import LANGUAGE_DETECTION_PROMPT
 from bolna.enums import LogComponent, LogDirection
@@ -30,7 +31,7 @@ class LanguageDetector:
         self.detected_at_epoch_ms = None
 
         if self.turns_threshold > 0:
-            self._llm = OpenAiLLM(model=os.getenv("LANGUAGE_DETECTION_LLM", "gpt-4.1-mini"))
+            self._llm = OpenAiLLM(model=os.getenv("LANGUAGE_DETECTION_LLM", DEFAULT_OPENAI_MODEL))
 
     @property
     def dominant_language(self) -> str | None:

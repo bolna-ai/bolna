@@ -2702,6 +2702,9 @@ class TaskManager(BaseManager):
                 if self._is_summarization_task() or self._is_extraction_task():
                     llm_config["model"] = LLM_DEFAULT_CONFIGS["summarization"]["model"]
                     llm_config["provider"] = LLM_DEFAULT_CONFIGS["summarization"]["provider"]
+                    # Chosen for the agent's own model, and the one above may not accept it.
+                    llm_config.pop("reasoning_effort", None)
+                    self.kwargs.pop("reasoning_effort", None)
 
             if llm_config["provider"] in SUPPORTED_LLM_PROVIDERS.keys():
                 llm_class = SUPPORTED_LLM_PROVIDERS.get(llm_config["provider"])
