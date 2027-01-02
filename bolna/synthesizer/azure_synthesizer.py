@@ -66,6 +66,9 @@ class AzureSynthesizer(BaseSynthesizer):
             "max_latency": 0.0,
         }
         self.connection_requested_at = None
+        # Text of the current turn whose audio went out before any packet could carry it.
+        self._uncredited_text = ""
+        self._uncredited_sequence = None
 
     def supports_websocket(self):
         return False
@@ -138,6 +141,20 @@ class AzureSynthesizer(BaseSynthesizer):
     # generate / push
     # ------------------------------------------------------------------
 
+    def _take_uncredited_text(self):
+        text, self._uncredited_text = self._uncredited_text, ""
+        return text
+
+    def _closing_packet(self, meta_info, text):
+        """The turn's end marker, sent whether or not Azure returned audio: without it the call stays marked as playing."""
+        self._stamp_end_of_stream(meta_info)
+        meta_info["is_first_chunk"] = False
+        meta_info["text"] = text
+        meta_info["format"] = "wav"
+        meta_info["text_synthesized"] = self._take_uncredited_text()
+        self._stamp_mark_id(meta_info)
+        return create_ws_data_packet(b"\x00", meta_info)
+
     async def generate(self):
         try:
             while True:
@@ -148,6 +165,17 @@ class AzureSynthesizer(BaseSynthesizer):
                 if not self.should_synthesize_response(meta_info.get("sequence_id")):
                     logger.info(f"Not synthesizing: sequence_id {meta_info.get('sequence_id')} not current")
                     return
+
+                final = bool(meta_info.get("end_of_llm_stream"))
+                if meta_info.get("sequence_id") != self._uncredited_sequence:
+                    self._uncredited_sequence = meta_info.get("sequence_id")
+                    self._uncredited_text = ""
+
+                # A bare end_of_llm_stream marker carries no text and only closes the turn.
+                if not text or not text.strip():
+                    if final:
+                        yield self._closing_packet(meta_info, text)
+                    continue
 
                 # Cache path
                 if self.caching and self.cache.get(text):
@@ -168,6 +196,8 @@ class AzureSynthesizer(BaseSynthesizer):
                 except Exception as e:
                     logger.error(f"Failed to create Azure TTS synthesizer: {e}")
                     logger.error(f"Check subscription key and region configuration - Region: {self.region}")
+                    if final:
+                        yield self._closing_packet(meta_info, text)
                     continue
 
                 chunk_queue = asyncio.Queue()
@@ -214,14 +244,20 @@ class AzureSynthesizer(BaseSynthesizer):
                         synthesizer.speak_text_async(text)
                 except Exception as e:
                     logger.error(f"Failed to start Azure TTS synthesis: {e}")
+                    if final:
+                        yield self._closing_packet(meta_info, text)
                     continue
 
                 logger.info(f"Azure TTS request sent for {len(text)} chars")
                 full_audio = bytearray()
+                received_audio = False
+                text_credited = False
 
                 while not done_event.is_set() or not chunk_queue.empty():
                     try:
                         chunk = await asyncio.wait_for(chunk_queue.get(), timeout=0.01)
+
+                        received_audio = True
 
                         if self.caching:
                             full_audio.extend(chunk)
@@ -250,20 +286,25 @@ class AzureSynthesizer(BaseSynthesizer):
 
                         self._stamp_first_chunk(meta_info)
 
+                        # Known only when Azure's completion beat this chunk here; otherwise the text goes out later.
                         is_last_chunk_of_text = done_event.is_set() and chunk_queue.empty()
-                        if is_last_chunk_of_text:
-                            self._stamp_end_of_stream(meta_info)
 
                         meta_info["text"] = text
                         meta_info["format"] = "wav"
-                        # Only the closing chunk carries the text: the heard-text accumulator
+                        # Only one packet carries the text: the heard-text accumulator
                         # concatenates text_synthesized per acked mark.
-                        meta_info["text_synthesized"] = f"{text} " if is_last_chunk_of_text else ""
+                        meta_info["text_synthesized"] = ""
+                        if is_last_chunk_of_text:
+                            meta_info["text_synthesized"] = f"{self._take_uncredited_text()}{text} "
+                            text_credited = True
                         self._stamp_mark_id(meta_info)
                         yield create_ws_data_packet(chunk, meta_info)
 
                     except asyncio.TimeoutError:
                         continue
+
+                if received_audio and not text_credited:
+                    self._uncredited_text += f"{text} "
 
                 if self.caching and full_audio:
                     logger.info(f"Caching audio for text: {text}")
@@ -277,6 +318,9 @@ class AzureSynthesizer(BaseSynthesizer):
                     )
                 except Exception:
                     pass
+
+                if final:
+                    yield self._closing_packet(meta_info, text)
 
         except asyncio.CancelledError:
             logger.info("Azure synthesizer task was cancelled - shutting down cleanly")
